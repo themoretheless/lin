@@ -6074,3 +6074,52 @@ fn declared_column_mirror_matches_row_pipeline() {
     decl.declare_columns("ev", &[]).unwrap();
     check(&mut plain, &mut decl, "undeclared");
 }
+
+#[test]
+fn fused_insert_batch_replays_exact_vectors_before_checkpoint() {
+    use lin::{Cell, OpenOpts, RecordBatch, SyncMode};
+
+    let names = ["id", "uri", "body", "title", "layer"].map(String::from);
+    let mut batch = RecordBatch::with_capacity(names.to_vec(), 512);
+    for i in 0..512 {
+        batch.push_cells([
+            Cell::from_text(format!("fused-{i}")),
+            Cell::from_text(format!("raw://fused/{i}")),
+            Cell::from_text(format!("Σώμα {i}")),
+            Cell::from_text(format!("Straße 🧪 {i}")),
+            Cell::from_text("raw"),
+        ]);
+    }
+
+    let path = tmp();
+    let mut db = Db::open_with(
+        &path,
+        OpenOpts { sync: SyncMode::Full, cold: false },
+    ).unwrap();
+    assert_eq!(db.insert_batch("docs", &batch).unwrap().n, 512);
+    let expected = db.store.collection("docs").to_vec();
+    let generation = db.r#gen();
+    let log = lin::persist::log_path(&path);
+    let log_len = fs::metadata(&log).unwrap().len();
+    assert!(log_len > 0);
+
+    let err = db.insert_batch("docs", &batch).unwrap_err();
+    assert!(err.to_string().contains("duplicate id"));
+    assert_eq!(db.r#gen(), generation);
+    assert_eq!(fs::metadata(&log).unwrap().len(), log_len);
+
+    let reader = Db::open_read(&path).unwrap();
+    let replayed = &reader.run("docs | take all").unwrap().rows;
+    assert_eq!(replayed.len(), expected.len());
+    for (actual, expected) in replayed.iter().zip(&expected) {
+        for field in ["id", "uri", "body", "title", "layer", "hash"] {
+            assert_eq!(actual.get(field).and_then(Cell::text), expected.get(field).and_then(Cell::text));
+        }
+        assert!(actual.get("embedding").and_then(Cell::as_vec).unwrap()
+            .iter().map(|v| v.to_bits())
+            .eq(expected.get("embedding").and_then(Cell::as_vec).unwrap().iter().map(|v| v.to_bits())));
+    }
+    drop(reader);
+    db.close().unwrap();
+    fs::remove_dir_all(path).unwrap();
+}
