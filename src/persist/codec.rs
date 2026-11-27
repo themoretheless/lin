@@ -1834,6 +1834,13 @@ pub(super) fn encode_insert_rows_lcol(rows: &[Row], buf: &mut Vec<u8>) -> bool {
     true
 }
 
+// 255 signals a literal. Nonzero IEEE bit patterns occupy the remaining cache slots.
+#[cfg(feature = "wal-delta-trial")]
+fn sparse_value_slot(bits: u32) -> usize {
+    let slot = (bits.wrapping_mul(0x9e37_79b1) >> 24) as usize;
+    if slot == 255 { 0 } else { slot }
+}
+
 fn encode_insert_rows_direct_at(
     start_off: usize,
     rec_gen: u64,
@@ -1945,10 +1952,36 @@ fn encode_insert_rows_direct_at(
     let mut dictionary_codec = false;
     let mut sparse_decoded_bytes = 0usize;
 
+    #[cfg(feature = "wal-delta-trial")]
+    let mut prefix_budget = MAX_RECORD as usize;
     for (fi, f) in fields.iter().enumerate() {
         put_str(buf, f);
         match col_types[fi] {
             DirectColType::Text => {
+                #[cfg(feature = "wal-delta-trial")]
+                if start_off == 9 && rows.len() >= 128 {
+                    let mark = buf.len();
+                    let mut previous = &[][..];
+                    let mut decoded = 0usize;
+                    buf.push(11);
+                    for row in rows {
+                        let text = row.cells_slice()[fi].text()?.as_bytes();
+                        decoded = decoded.checked_add(text.len() + 4)?;
+                        if text.len() > 127 || decoded > prefix_budget {
+                            buf.truncate(mark);
+                            break;
+                        }
+                        let common = text.iter().zip(previous).take_while(|(a,b)| a == b).count();
+                        buf.push(common as u8);
+                        buf.push((text.len() - common) as u8);
+                        buf.extend_from_slice(&text[common..]);
+                        previous = text;
+                    }
+                    if buf.len() > mark {
+                        prefix_budget -= decoded;
+                        continue;
+                    }
+                }
                 buf.push(1);
                 for r in rows {
                     if let Some(s) = r.cells_slice()[fi].text() {
@@ -2122,6 +2155,51 @@ fn encode_insert_rows_direct_at(
                         if !has_empty && (!sparse_ok || sparse_bytes >= dense) {
                             buf.truncate(mark);
                         } else {
+                            #[cfg(feature = "wal-delta-trial")]
+                            if start_off == 9 && rows.iter().all(|r| matches!(&r.cells_slice()[fi], Cell::Vec(v) if v.len() < (1 << 21))) {
+                                let mut read = payload_start;
+                                let mut write = payload_start;
+                                let mut cache = [0u32; 255];
+                                for _ in rows {
+                                    let dim = u32::from_le_bytes(buf[read..read+4].try_into().ok()?);
+                                    let header = if dim == 0 { 4 } else { 8 };
+                                    let count = if dim == 0 { 0 } else {
+                                        u32::from_le_bytes(buf[read+4..read+8].try_into().ok()?)
+                                    };
+                                    buf.copy_within(read..read+header, write);
+                                    read += header;
+                                    write += header;
+                                    let mut last = 0;
+                                    for _ in 0..count {
+                                        let idx = u32::from_le_bytes(buf[read..read+4].try_into().ok()?);
+                                        let mut gap = idx - last;
+                                        last = idx;
+                                        let bits: [u8;4] = buf[read+4..read+8].try_into().ok()?;
+                                        while gap >= 128 {
+                                            buf[write] = gap as u8 | 128;
+                                            write += 1;
+                                            gap >>= 7;
+                                        }
+                                        buf[write] = gap as u8;
+                                        write += 1;
+                                        let value = u32::from_le_bytes(bits);
+                                        let slot = sparse_value_slot(value);
+                                        if cache[slot] == value {
+                                            buf[write] = slot as u8;
+                                            write += 1;
+                                        } else {
+                                            cache[slot] = value;
+                                            buf[write] = 255;
+                                            buf[write+1..write+5].copy_from_slice(&bits);
+                                            write += 5;
+                                        }
+                                        read += 8;
+                                    }
+                                }
+                                debug_assert_eq!(read, buf.len());
+                                buf.truncate(write);
+                                buf[mark] = 10;
+                            }
                             accepted_sparse = true;
                         }
                     }
@@ -2514,6 +2592,8 @@ pub(super) fn decode_column_record_mode(
                 return Err(());
             }
             let mut sparse_decoded_bytes = 0usize;
+            #[cfg(feature = "wal-delta-trial")]
+            let mut prefix_budget = MAX_RECORD as usize;
             let mut fields = Vec::with_capacity(nf);
             let mut cols = Vec::with_capacity(nf);
             for _ in 0..nf {
@@ -2525,6 +2605,30 @@ pub(super) fn decode_column_record_mode(
                 i += 1;
                 let col = match ct {
                     0 => ColData::Null,
+                    #[cfg(feature = "wal-delta-trial")]
+                    11 => {
+                        if n as usize > (buf.len() - i) / 2 || n as usize > prefix_budget / 4 {
+                            return Err(());
+                        }
+                        let mut values: Vec<Arc<str>> = Vec::with_capacity(n as usize);
+                        let mut scratch = [0u8; 127];
+                        let mut previous_len = 0usize;
+                        for _ in 0..n {
+                            let header = buf.get(i..i + 2).ok_or(())?;
+                            i += 2;
+                            let common = usize::from(header[0]);
+                            let suffix = usize::from(header[1]);
+                            let len = common + suffix;
+                            if common > previous_len || len > scratch.len() { return Err(()); }
+                            prefix_budget = prefix_budget.checked_sub(len + 4).ok_or(())?;
+                            scratch[common..len].copy_from_slice(buf.get(i..i + suffix).ok_or(())?);
+                            i += suffix;
+                            let text = std::str::from_utf8(&scratch[..len]).map_err(|_| ())?;
+                            values.push(Arc::from(text));
+                            previous_len = len;
+                        }
+                        ColData::Text(values)
+                    }
                     1 => {
                         let mut v: Vec<Arc<str>> = Vec::with_capacity(n as usize);
                         if n < 8 {
@@ -2683,7 +2787,7 @@ pub(super) fn decode_column_record_mode(
                             &mut sparse_decoded_bytes,
                         )?)
                     }
-                    7 if allow_sparse => {
+                    tag @ (7 | 9 | 10) if allow_sparse && (tag == 7 || cfg!(feature = "wal-delta-trial")) => {
                         saw_sparse = true;
                         let storage = (n as usize)
                             .checked_mul(std::mem::size_of::<Option<Vec<f32>>>())
@@ -2695,6 +2799,8 @@ pub(super) fn decode_column_record_mode(
                         if n as usize > buf.len().saturating_sub(i) / 4 {
                             return Err(());
                         }
+                        #[cfg(feature = "wal-delta-trial")]
+                        let mut cache = [0u32; 255];
                         let mut rows = Vec::with_capacity(n as usize);
                         for _ in 0..n {
                             let code = take_u32(buf, &mut i)?;
@@ -2704,7 +2810,7 @@ pub(super) fn decode_column_record_mode(
                             }
                             let dim = (code - 1) as usize;
                             let count = take_u32(buf, &mut i)? as usize;
-                            if count > dim || count > buf.len().saturating_sub(i) / 8 {
+                            if count > dim || count > buf.len().saturating_sub(i) / match tag { 10 => 2, 9 => 5, _ => 8 } {
                                 return Err(());
                             }
                             sparse_decoded_bytes = sparse_decoded_bytes
@@ -2714,7 +2820,35 @@ pub(super) fn decode_column_record_mode(
                             let mut values = vec![0.0f32; dim];
                             let mut previous = None;
                             for _ in 0..count {
-                                let pos = take_u32(buf, &mut i)? as usize;
+                                let pos = if tag != 7 {
+                                    let mut gap = 0u32;
+                                    let mut shift = 0;
+                                    loop {
+                                        let byte = *buf.get(i).ok_or(())?;
+                                        i += 1;
+                                        if shift == 28 && byte > 15 { return Err(()); }
+                                        gap |= u32::from(byte & 127) << shift;
+                                        if byte < 128 { break; }
+                                        shift += 7;
+                                    }
+                                    (previous.unwrap_or(0usize)).checked_add(gap as usize).ok_or(())?
+                                } else { take_u32(buf, &mut i)? as usize };
+                                #[cfg(feature = "wal-delta-trial")]
+                                let bits = if tag == 10 {
+                                    let code = *buf.get(i).ok_or(())?;
+                                    i += 1;
+                                    if code == 255 {
+                                        let value = take_u32(buf, &mut i)?;
+                                        if value == 0 { return Err(()); }
+                                        cache[sparse_value_slot(value)] = value;
+                                        value
+                                    } else {
+                                        let value = cache[usize::from(code)];
+                                        if value == 0 { return Err(()); }
+                                        value
+                                    }
+                                } else { take_u32(buf, &mut i)? };
+                                #[cfg(not(feature = "wal-delta-trial"))]
                                 let bits = take_u32(buf, &mut i)?;
                                 if pos >= dim || previous.is_some_and(|last| pos <= last) {
                                     return Err(());
