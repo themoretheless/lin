@@ -2449,3 +2449,24 @@ pub fn cols_to_rows(fields: &[String], cols: &[ColData], n: usize) -> Vec<crate:
     rows
 }
 
+
+#[test]
+fn sparse_dictionary_matches_reference_at_format_boundaries() {
+    let bits = [0, 0x8000_0000, 0x7fc0_0123, 0x7fc0_0124, 0xff80_0000];
+    let repeated: Vec<_> = bits.into_iter().cycle().take(200).map(f32::from_bits).collect();
+    let sixteen: Vec<_> = (1..=16).map(f32::from_bits).collect();
+    let seventeen: Vec<_> = (1..=17).map(f32::from_bits).collect();
+    for len in [65536, 65537] {
+        let mut wide = vec![0.0; len];
+        wide[len - 1] = -0.0;
+        let rows = [Some(repeated.as_slice()), None, Some(&[][..]), Some(&wide),
+                    Some(&sixteen), Some(&seventeen), Some(&repeated)];
+        let mut reference = Vec::new();
+        let mut sparse = Vec::new();
+        let mut actual = Vec::new();
+        append_sparse_iter_serial(rows.into_iter(), &mut sparse).unwrap();
+        assert!(append_dictionary_rows(rows.into_iter(), &mut reference, sparse.len()).unwrap());
+        assert!(dictionary_from_sparse(&sparse, &mut actual));
+        assert_eq!(actual, reference);
+    }
+}
