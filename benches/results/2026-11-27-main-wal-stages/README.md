@@ -1355,3 +1355,16 @@ Both clients run in-process. Each engine gets a fresh directory and process per 
 | Neoverse-N2 | 10000 | +0,125 | 10/24 | −1,874 | 18/24 |
 
 При 2048 и 10000 строк выбор пути совпадает. При 1000 и 2047 строк ранний запуск рабочих потоков проиграл контролю в 90 из 96 сравнений. [EPYC](threshold-1000-ubuntu-22.04.json), [N2](threshold-1000-ubuntu-24.04-arm.json), [прогон](https://github.com/themoretheless/lin/actions/runs/46185945590).
+
+### PR 6 на базе main: полный INSERT и время вызова insert_batch
+
+Контроль a5d8d37ee, кандидат 5e85aa575, SQLite WAL/FULL. На размер и CPU собраны 24 группы в свежих процессах, по четыре повтора каждого из шести порядков. В JSON base означает main, copy — PR. Первая длительность Lin включает построение RecordBatch, вторая — полную вставку. Все разницы вычислены внутри группы до взятия медианы.
+
+| CPU | Строк | PR минус main, мс | PR минус SQLite, мс | Построение RecordBatch у PR, мс | Вызов insert_batch у PR минус полная вставка SQLite, мс |
+|---|---:|---:|---:|---:|---:|
+| EPYC 7763 | 1000 | −0,021 | +0,759 | 0,247 | +0,507 |
+| EPYC 7763 | 10000 | −0,073 | +7,345 | 2,281 | +5,052 |
+| Neoverse-N2 | 1000 | −0,103 | +1,103 | 0,171 | +0,932 |
+| Neoverse-N2 | 10000 | −1,641 | +9,612 | 1,510 | +8,061 |
+
+Вызов insert_batch сам по себе занял больше полной вставки SQLite во всех 96 группах. Размеры отставания здесь относятся к сборке PR со штатным форматом WAL. [EPYC](pr6-head-ubuntu-22.04.json), [Neoverse](pr6-head-ubuntu-24.04-arm.json), [запуск](https://github.com/themoretheless/lin/actions/runs/46189168466).
