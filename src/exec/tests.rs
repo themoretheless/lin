@@ -1646,6 +1646,7 @@ mod preencoded_insert_tests {
             .execute("col ledger { id: text, owner: text, amount: i64 }")
             .unwrap();
 
+        let setup_syncs = shared.group_sync_count();
         let workers = 12usize;
         let barrier = Arc::new(Barrier::new(workers + 1));
         std::thread::scope(|s| {
@@ -1680,7 +1681,7 @@ mod preencoded_insert_tests {
             });
         });
 
-        let syncs = shared.group_sync_count();
+        let syncs = shared.group_sync_count() - setup_syncs;
         assert!(
             (1..=workers as u64).contains(&syncs),
             "expected positive group sync count <= {workers}, got {syncs}"

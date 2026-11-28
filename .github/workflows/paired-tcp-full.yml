@@ -2,7 +2,7 @@ name: Compare durable loopback INSERT
 
 on:
   push:
-    branches: [codex/native-mysql-mongo-bulk]
+    branches: [codex/postmerge-native-servers]
 
 permissions:
   contents: read
@@ -15,7 +15,7 @@ jobs:
   peers:
     strategy:
       matrix:
-        peer: [mysql, mongo]
+        peer: [postgres, mysql, mongo]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
@@ -43,12 +43,21 @@ jobs:
           grep -Eq ' [TW] tc_malloc$' "$RUNNER_TEMP/symbols"
       - name: Measure same-host durable inserts
         run: |
-          if [[ "${{ matrix.peer }}" = mysql ]]; then
+          if [[ "${{ matrix.peer }}" = postgres ]]; then
+            docker run -d --name pg -p 127.0.0.1:55432:5432 -e POSTGRES_USER=lin -e POSTGRES_PASSWORD=lin -e POSTGRES_DB=lin postgres:16-alpine
+            for i in {1..60}; do
+              if docker exec pg pg_isready -U lin -d lin; then break; fi
+              sleep 1
+            done
+            docker exec pg postgres --version > server-version.txt
+            export LIN_BENCH_PG_URL=postgresql://lin:lin@127.0.0.1:55432/lin
+          elif [[ "${{ matrix.peer }}" = mysql ]]; then
             docker run -d --name mysql -p 127.0.0.1:53306:3306 -e MYSQL_DATABASE=lin -e MYSQL_USER=lin -e MYSQL_PASSWORD=lin -e MYSQL_ROOT_PASSWORD=lin mysql:8.4
             for i in {1..90}; do
               if docker exec mysql mysql -ulin -plin -e 'SELECT 1' lin >/dev/null 2>&1; then break; fi
               sleep 2
             done
+            docker exec mysql mysqld --version > server-version.txt
             export LIN_BENCH_MYSQL_URL=mysql://lin:lin@127.0.0.1:53306/lin
           else
             docker run -d --name mongo -p 127.0.0.1:27017:27017 mongo:8 --replSet rs0 --bind_ip_all
@@ -61,6 +70,7 @@ jobs:
               if docker exec mongo mongosh --quiet --eval 'db.hello().isWritablePrimary' | grep -qx true; then break; fi
               sleep 1
             done
+            docker exec mongo mongod --version > server-version.txt
             export LIN_BENCH_MONGO_URL='mongodb://127.0.0.1:27017/?replicaSet=rs0&directConnection=true'
           fi
           lscpu > cpu.txt
@@ -85,3 +95,4 @@ jobs:
           path: |
             cpu.txt
             rust-tcp.txt
+            server-version.txt
