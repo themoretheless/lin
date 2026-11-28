@@ -2137,6 +2137,7 @@ fn encode_insert_rows_direct_at(
                         }
                     }
                     if try_raw_sparse {
+                        let raw_start = std::time::Instant::now();
                         buf.push(7);
                         let payload_start = buf.len();
                         let sparse_give_up = if has_empty { usize::MAX } else { dense };
@@ -2151,12 +2152,14 @@ fn encode_insert_rows_direct_at(
                             buf.truncate(mark);
                             return None;
                         };
+                        let raw_elapsed = raw_start.elapsed();
                         let sparse_bytes = buf.len() - payload_start;
                         if !has_empty && (!sparse_ok || sparse_bytes >= dense) {
                             buf.truncate(mark);
                         } else {
                             #[cfg(feature = "wal-delta-trial")]
                             if start_off == 9 && rows.iter().all(|r| matches!(&r.cells_slice()[fi], Cell::Vec(v) if v.len() < (1 << 21))) {
+                                let compact_start = std::time::Instant::now();
                                 let mut read = payload_start;
                                 let mut write = payload_start;
                                 let mut cache = [0u32; 255];
@@ -2199,6 +2202,7 @@ fn encode_insert_rows_direct_at(
                                 debug_assert_eq!(read, buf.len());
                                 buf.truncate(write);
                                 buf[mark] = 10;
+                                eprintln!("vector {} {}", raw_elapsed.as_nanos(), compact_start.elapsed().as_nanos());
                             }
                             accepted_sparse = true;
                         }
