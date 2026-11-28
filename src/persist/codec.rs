@@ -1630,7 +1630,9 @@ fn append_vec_rows_field_parallel(
     #[cfg(target_arch = "x86_64")]
     let short_dictionary_serial =
         dict_mode && (512..2048).contains(&num_rows) && std::arch::is_x86_feature_detected!("avx2");
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    let short_dictionary_serial = dict_mode && (512..2048).contains(&num_rows);
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let short_dictionary_serial = false;
     if num_rows < 128 || short_serial || short_dictionary_serial {
         if dict_mode {
