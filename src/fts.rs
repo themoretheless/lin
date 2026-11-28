@@ -345,15 +345,29 @@ impl FtsIndex {
                 for (i, row) in rows.iter().enumerate() {
                     let row_idx = start + i;
                     let cells = row.cells_slice();
+                    let mut previous_tail = None;
                     let mut m = slot_mask;
                     while m != 0 {
                         let pos = m.trailing_zeros() as usize;
                         m &= m - 1;
                         if let Some(text) = cells[pos].text() {
                             let lowered = lowercased(text, &mut scratch);
+                            let mut last = None;
                             for_each_word(lowered, |tok| {
-                                add_posting(&mut inner.postings, tok, row_idx);
+                                if previous_tail != Some(tok) {
+                                    add_posting(&mut inner.postings, tok, row_idx);
+                                }
+                                last = Some(tok);
                             });
+                            // Only retain slices backed by the row, not the reusable lowercase buffer.
+                            previous_tail = if lowered.as_ptr() == text.as_ptr() {
+                                last.map(|tok| {
+                                    let begin = tok.as_ptr() as usize - text.as_ptr() as usize;
+                                    &text[begin..begin + tok.len()]
+                                })
+                            } else {
+                                None
+                            };
                         }
                     }
                 }
