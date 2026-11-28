@@ -16,10 +16,16 @@ for pair in range(24):
                     capture_output=True, text=True, check=True,
                 )
             total, = json.loads(run.stdout)
-            label, first, second = run.stderr.strip().split()
+            lines = run.stderr.strip().splitlines()
+            label, first, second = lines.pop().split()
             first, second = int(first), int(second)
             assert label == mode.split("-")[0] and first + second == total
             assert first > 0 and second > 0
             times[mode] = dict(total=total, first=first, second=second)
+            if mode == "lin-wal":
+                tag, dispatch, indexes, wait = lines.pop().split()
+                assert tag == "overlap"
+                times[mode].update(dispatch=int(dispatch), indexes=int(indexes), wait=int(wait))
+            assert not lines
         results.append(dict(pair=pair, size=size, order=order, ns=times))
 Path("paired-boundaries.json").write_text(json.dumps(results))
