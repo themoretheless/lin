@@ -44,41 +44,46 @@
 //! Follower: [`Db::bootstrap_follower`] + [`ship::pull`] + [`Db::apply_wal`].
 //! Concurrent readers: [`Db::open_read`] on the follower dir. Not multi-writer.
 
-mod ast;
-mod batch;
-mod catalog;
+pub mod ast;
+pub mod batch;
+pub mod catalog;
 mod check;
 pub mod crc;
-mod cursor;
+pub mod cursor;
 pub mod disk;
-mod embed;
+pub mod embed;
 #[cfg(feature = "embed-ollama")]
 mod embed_ollama;
 #[cfg(feature = "embed-onnx")]
 mod embed_onnx;
-mod error;
+pub mod error;
 mod eval;
 mod exact_sum;
-mod exec;
+pub mod exec;
 mod explain;
-mod fts;
+pub mod fts;
 #[cfg(feature = "gpu")]
 pub mod gpu;
-mod graph;
-mod index;
+pub mod graph;
+pub mod index;
 mod parse;
 pub mod persist;
 mod plan;
-mod store;
-mod window;
+pub mod store;
+pub mod window;
 mod work_steal;
 
 pub mod cache;
 pub mod cluster;
+pub mod io_formats;
+pub mod migration;
 pub mod query;
 pub mod row;
+pub mod security;
 pub mod server;
 pub mod ship;
+pub mod stats;
+pub mod telemetry;
 
 #[cfg(feature = "async")]
 pub mod async_db;
