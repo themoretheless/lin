@@ -2369,16 +2369,13 @@ pub(crate) fn build_batch_insert_rows(
             let chunk_size = (n + threads - 1) / threads;
             let build_range = &build_range;
             let chunks: Vec<Vec<Row>> = std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(threads);
-                for c in 0..threads {
-                    let start = c * chunk_size;
-                    if start >= n {
-                        break;
-                    }
-                    let end = (start + chunk_size).min(n);
-                    handles.push(scope.spawn(move || build_range(start, end)));
+                let last_start = (n - 1) / chunk_size * chunk_size;
+                let mut handles = Vec::with_capacity(threads - 1);
+                for start in (0..last_start).step_by(chunk_size) {
+                    handles.push(scope.spawn(move || build_range(start, start + chunk_size)));
                 }
-                handles.into_iter().map(|h| h.join().unwrap()).collect()
+                let last = build_range(last_start, n);
+                handles.into_iter().map(|h| h.join().unwrap()).chain(std::iter::once(last)).collect()
             });
             let mut out = Vec::with_capacity(n);
             for chunk in chunks {

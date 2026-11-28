@@ -2,7 +2,7 @@ name: Compare native embedded Rust clients
 
 on:
   push:
-    branches: [codex/docs-sqlite-equal-content]
+    branches: [codex/docs-caller-final-chunk]
 
 permissions:
   contents: read
@@ -36,19 +36,20 @@ jobs:
             dpkg-deb -x "$RUNNER_TEMP"/libgoogle-perftools-dev_*.deb "$RUNNER_TEMP/perftools"
             link=(-C link-arg=-Wl,-u,tc_malloc -C "link-arg=$RUNNER_TEMP/perftools/usr/lib/x86_64-linux-gnu/libtcmalloc_minimal.a" -C link-arg=-lstdc++)
           fi
+          git restore --source=5e7f2a545 -- src/exec/dml.rs
           cargo rustc --no-default-features --locked --release -p lin-peer-worker --bin embedded-native -- "${link[@]}"
           cp target/release/embedded-native target/release/control
+          git restore src/exec/dml.rs
+          cargo rustc --no-default-features --locked --release -p lin-peer-worker --bin embedded-native -- "${link[@]}"
           export LIN_EXTRA_DIR="$RUNNER_TEMP"
+          export LIN_BENCH_DICT=1
           for n in 1000 10000; do
-            for mode in control dictionary; do
-              unset LIN_BENCH_DICT
-              if [[ "$mode" == dictionary ]]; then export LIN_BENCH_DICT=1; fi
-              LIN_EXPORT_EXTRA="$LIN_EXTRA_DIR/$n.json" LIN_BENCH_VECTOR_BITS="$RUNNER_TEMP/$mode.bits" LIN_BENCH_EXPORT_WAL="$RUNNER_TEMP/$mode.wal" target/release/embedded-native lin-wal "$n" 1 "$(mktemp -d)"
-              echo "$n $mode $(stat -c %s "$RUNNER_TEMP/$mode.wal")" >> sizes.txt
+            for worker in control embedded-native; do
+              LIN_EXPORT_EXTRA="$LIN_EXTRA_DIR/$n.json" LIN_BENCH_VECTOR_BITS="$RUNNER_TEMP/$worker.bits" LIN_BENCH_EXPORT_WAL="$RUNNER_TEMP/$worker.wal" target/release/$worker lin-wal "$n" 1 "$(mktemp -d)"
             done
-            cmp "$RUNNER_TEMP/control.bits" "$RUNNER_TEMP/dictionary.bits"
+            cmp "$RUNNER_TEMP/control.bits" "$RUNNER_TEMP/embedded-native.bits"
+            cmp "$RUNNER_TEMP/control.wal" "$RUNNER_TEMP/embedded-native.wal"
           done
-          unset LIN_BENCH_DICT
           lscpu > cpu.txt
           python3 scripts/text-probe-ab.py
       - uses: actions/upload-artifact@v4
@@ -56,6 +57,5 @@ jobs:
         with:
           name: native-embedded-${{ matrix.runner }}
           path: |
-            sizes.txt
             cpu.txt
             text-probe-results.json
