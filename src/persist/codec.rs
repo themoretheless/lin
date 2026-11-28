@@ -1954,7 +1954,9 @@ fn encode_insert_rows_direct_at(
 
     #[cfg(feature = "wal-delta-trial")]
     let mut prefix_budget = MAX_RECORD as usize;
+    let mut costs = Vec::with_capacity(fields.len());
     for (fi, f) in fields.iter().enumerate() {
+        let started = std::time::Instant::now();
         put_str(buf, f);
         match col_types[fi] {
             DirectColType::Text => {
@@ -1979,6 +1981,7 @@ fn encode_insert_rows_direct_at(
                     }
                     if buf.len() > mark {
                         prefix_budget -= decoded;
+                        costs.push(started.elapsed().as_nanos());
                         continue;
                     }
                 }
@@ -2251,8 +2254,10 @@ fn encode_insert_rows_direct_at(
                 }
             }
         }
+        costs.push(started.elapsed().as_nanos());
     }
 
+    for (name, ns) in fields.iter().zip(costs) { eprintln!("column {name} {ns}"); }
     Some((
         if dictionary_codec {
             LOG_MAGIC_DICTIONARY
