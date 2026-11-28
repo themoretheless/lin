@@ -7,9 +7,10 @@ import json
 from pathlib import Path
 base='target/release/control'
 program={'base':base,'copy':'target/release/embedded-native','sqlite':base}
+sizes=(1000,1500,2047,2048,4095,4096,10000)
 rows=[]
 for i in range(24):
- for n in (1000,10000):
+ for n in sizes:
   group={}
   for k in list(permutations(program))[i%6]:
    with TemporaryDirectory() as path:
@@ -20,7 +21,7 @@ for i in range(24):
    group[k]=[int(a),total]
   rows.append([i,n,group])
 Path('text-probe-results.json').write_text(json.dumps(rows))
-for n in (1000,10000):
+for n in sizes:
  groups=[g for _,size,g in rows if size==n]
  for k,j in [('base',0),('base',1),('sqlite',1)]:
   ds=[g['copy'][j]-g[k][j] for g in groups]
