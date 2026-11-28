@@ -1,3 +1,4 @@
+import os
 from subprocess import run
 from tempfile import TemporaryDirectory
 from itertools import permutations
@@ -12,7 +13,7 @@ for i in range(24):
   group={}
   for k in list(permutations(program))[i%6]:
    with TemporaryDirectory() as path:
-    r=run([program[k], 'sqlite' if k=='sqlite' else 'lin-wal',str(n),'1',path],capture_output=True,text=True,check=True)
+    r=run([program[k], 'sqlite' if k=='sqlite' else 'lin-wal',str(n),'1',path],env=dict(os.environ, **({"LIN_BENCH_DICT":"1"} if k=="copy" else {})),capture_output=True,text=True,check=True)
    total,=json.loads(r.stdout)
    _,a,b=r.stderr.split()
    assert int(a)+int(b)==total

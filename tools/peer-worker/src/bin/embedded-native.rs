@@ -40,6 +40,7 @@ fn main() -> Result<()> {
                 } else {
                     Db::empty()
                 };
+                db.set_wal_dictionary(Some(std::env::var_os("LIN_BENCH_DICT").is_some()));
                 db.run("index docs [wing, ts]")?;
                 start = Instant::now();
                 let names = ["id", "uri", "wing", "title", "ts", "body", "layer"].map(String::from);
@@ -78,6 +79,16 @@ fn main() -> Result<()> {
                     db = Db::open(&recovery)?;
                 }
                 let actual = db.store.collection("docs");
+                if let Some(file) = std::env::var_os("LIN_BENCH_VECTOR_BITS") {
+                    use std::io::Write;
+                    let mut out = std::io::BufWriter::new(std::fs::File::create(file)?);
+                    for row in actual.iter() {
+                        let vector = row.get("embedding").and_then(Cell::as_vec).unwrap();
+                        out.write_all(&(vector.len() as u64).to_le_bytes())?;
+                        for value in vector { out.write_all(&value.to_bits().to_le_bytes())?; }
+                    }
+                    out.flush()?;
+                }
                 assert_eq!(actual.len(), rows.len());
                 for (row, (id, uri, wing, title, ts, body)) in actual.iter().zip(&rows) {
                     for (name, value) in [
