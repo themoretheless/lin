@@ -1487,6 +1487,37 @@ mod tests {
     }
 
     #[test]
+    fn cross_field_repeats_match_individual_postings() {
+        let fields = vec!["body".into(), "title".into()];
+        let texts = ["", " ", "word", "word word", "WORD", "before word  ",
+            "word after", "ёж", "ЁЖ", "ΟΔΟΣ", "οδος", "x\u{2003}word", "İ"];
+        let mut rows = Vec::new();
+        for body in texts {
+            for snippet in texts {
+                for title in texts {
+                    rows.push(Row::from([
+                        ("body", Cell::text_arc(body)),
+                        ("snippet", Cell::text_arc(snippet)),
+                        ("title", Cell::text_arc(title)),
+                    ]));
+                }
+            }
+        }
+        let mut slab = FtsIndex::empty(&fields);
+        let mut single = FtsIndex::empty(&fields);
+        for (offset, chunk) in rows.chunks(256).enumerate() {
+            slab.append_slab(offset * 256, chunk);
+        }
+        for (i, row) in rows.iter().enumerate() {
+            single.append_row(i, row);
+        }
+        assert_eq!(slab.inner.postings, single.inner.postings);
+        for query in texts {
+            assert_eq!(slab.candidate_idxs(query), single.candidate_idxs(query), "{query}");
+        }
+    }
+
+    #[test]
     fn appended_slabs_match_general_insert_after_tail_recycling() {
         let fields = vec!["title".into(), "body".into()];
         let rows = (0..300)
