@@ -2314,7 +2314,7 @@ pub(crate) fn build_batch_insert_rows(
     };
 
     let build_range = |start: usize, end: usize| -> Vec<Row> {
-        let mut out = Vec::with_capacity(if start == 0 { n } else { end - start });
+        let mut out = Vec::with_capacity(end - start);
         let mut fill_with = |mut embed_batch: Option<&mut crate::embed::HashingBatch<'_>>| {
             for i in start..end {
                 let mut emb_vec = embed_batch.as_deref_mut().map(|eb| {
@@ -2395,8 +2395,7 @@ pub(crate) fn build_batch_insert_rows(
                     .chain(std::iter::once(last))
                     .collect()
             });
-            let mut chunks = chunks.into_iter();
-            let mut out = chunks.next().expect("parallel insert has a first chunk");
+            let mut out = Vec::with_capacity(n);
             for chunk in chunks {
                 out.extend(chunk);
             }
