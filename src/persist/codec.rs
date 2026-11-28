@@ -2074,6 +2074,8 @@ fn encode_insert_rows_direct_at(
             }
             DirectColType::Vec => {
                 let mut dense = 0usize;
+                #[cfg(feature = "wal-delta-trial")]
+                let mut compact_dimensions = true;
                 let mut has_empty = false;
                 let mut first_emb: Option<&[f32]> = None;
                 for (ri, r) in rows.iter().enumerate() {
@@ -2085,9 +2087,11 @@ fn encode_insert_rows_direct_at(
                             if emb.is_empty() {
                                 has_empty = true;
                             }
-                            dense = dense.saturating_add(
-                                4usize.saturating_add(emb.len().saturating_mul(4)),
-                            );
+                            #[cfg(feature = "wal-delta-trial")]
+                            {
+                                compact_dimensions &= emb.len() < (1 << 21);
+                            }
+                            dense = dense.checked_add(4)?.checked_add(emb.len().checked_mul(4)?)?;
                         }
                         _ => return None,
                     }
@@ -2161,7 +2165,7 @@ fn encode_insert_rows_direct_at(
                             buf.truncate(mark);
                         } else {
                             #[cfg(feature = "wal-delta-trial")]
-                            if start_off == 9 && rows.iter().all(|r| matches!(&r.cells_slice()[fi], Cell::Vec(v) if v.len() < (1 << 21))) {
+                            if start_off == 9 && compact_dimensions {
                                 let mut read = payload_start;
                                 let mut write = payload_start;
                                 let mut cache = [0u32; 255];
@@ -2212,16 +2216,12 @@ fn encode_insert_rows_direct_at(
                         let storage = rows
                             .len()
                             .checked_mul(std::mem::size_of::<Option<Vec<f32>>>())?;
-                        let mut next_decoded = sparse_decoded_bytes.checked_add(storage)?;
-                        for r in rows {
-                            if let Cell::Vec(emb) = &r.cells_slice()[fi] {
-                                let bytes = emb.len().checked_mul(4)?;
-                                next_decoded = next_decoded
-                                    .checked_add(bytes)
-                                    .filter(|&b| b <= MAX_SPARSE_DECODED_BYTES)?;
-                            }
-                        }
-                        sparse_decoded_bytes = next_decoded;
+                        // Dense encoding includes a four-byte length per vector.
+                        let coordinates = dense.checked_sub(rows.len().checked_mul(4)?)?;
+                        sparse_decoded_bytes = sparse_decoded_bytes
+                            .checked_add(storage)?
+                            .checked_add(coordinates)
+                            .filter(|&bytes| bytes <= MAX_SPARSE_DECODED_BYTES)?;
                         sparse_codec = true;
                         dictionary_codec |= used_dict;
                         wrote_sparse = true;
