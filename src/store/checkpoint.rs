@@ -352,25 +352,7 @@ impl Store {
         // creating or modifying any files so another live writer is rejected upfront while a
         // cancelled recovery leaves directory contents 100% untouched.
         let existing_lock = if dir.exists() && persist::lock_path(dir).exists() {
-            let f = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(false)
-                .open(persist::lock_path(dir))
-                .map_err(persist::io_err)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::io::AsRawFd;
-                let rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-                if rc != 0 {
-                    let e = std::io::Error::last_os_error();
-                    if e.kind() == std::io::ErrorKind::WouldBlock {
-                        return Err(Error::runtime("data dir locked by another writer"));
-                    }
-                    return Err(persist::io_err(e));
-                }
-            }
-            Some(f)
+            Some(persist::open_writer_lock(dir, false)?)
         } else {
             None
         };
