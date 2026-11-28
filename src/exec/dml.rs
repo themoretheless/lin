@@ -2363,7 +2363,7 @@ pub(crate) fn build_batch_insert_rows(
         let threads = std::thread::available_parallelism()
             .map(|p| p.get())
             .unwrap_or(1)
-            .min(8)
+            .min(if n < 2048 { 2 } else { 8 })
             .min((n + min_chunk - 1) / min_chunk);
         if threads > 1 {
             let chunk_size = (n + threads - 1) / threads;
