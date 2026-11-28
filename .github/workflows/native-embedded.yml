@@ -2,7 +2,7 @@ name: Compare native embedded Rust clients
 
 on:
   push:
-    branches: [codex/wal-parallel-avx2-256]
+    branches: [codex/qualify-avx2-epyc7763]
 
 permissions:
   contents: read
@@ -15,19 +15,29 @@ jobs:
   peers:
     strategy:
       matrix:
-        runner: [ubuntu-22.04, ubuntu-24.04-arm]
+        runner: [ubuntu-22.04]
+        replica: [1, 2, 3]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     env:
       CARGO_BUILD_JOBS: 2
     steps:
+      - name: Identify runner CPU
+        id: cpu
+        run: |
+          lscpu > cpu.txt
+          if grep -q "AMD EPYC 7763" cpu.txt; then echo "matched=true" >> "$GITHUB_OUTPUT"; fi
+          cat cpu.txt | grep "Model name:"
       - uses: actions/checkout@v4
+        if: steps.cpu.outputs.matched == 'true'
         with:
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@master
+        if: steps.cpu.outputs.matched == 'true'
         with:
           toolchain: "1.96.0"
       - name: Build frozen Lin peer worker
+        if: steps.cpu.outputs.matched == 'true'
         run: |
           link=()
           if [[ "$(uname -m)" = x86_64 ]]; then
@@ -44,7 +54,7 @@ jobs:
           build_worker
           cp target/release/embedded-native target/release/typed-baseline
           git restore src/exec/dml.rs
-          git restore --source=HEAD^ -- src/persist/codec.rs
+          git restore --source=$(git rev-parse HEAD~2) -- src/persist/codec.rs
           build_worker --features lin/wal-delta-trial
           cp target/release/embedded-native target/release/typed-two-pass
           git restore src/persist/codec.rs
@@ -70,7 +80,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: native-embedded-${{ matrix.runner }}
+          name: epyc7763-${{ matrix.replica }}
           path: |
             cpu.txt
             typed-wal-four-way.json
