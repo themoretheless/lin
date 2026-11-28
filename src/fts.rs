@@ -341,6 +341,9 @@ impl FtsIndex {
                     return;
                 }
                 let inner = Arc::make_mut(&mut self.inner);
+                if inner.postings.capacity() == 0 && rows.len() >= 256 {
+                    inner.postings.reserve(rows.len().min(1024));
+                }
                 let mut scratch = String::with_capacity(256);
                 for (i, row) in rows.iter().enumerate() {
                     let row_idx = start + i;
