@@ -1229,6 +1229,21 @@ unsafe fn collect_nz_and_dict_neon<A: smallvec::Array<Item = (u32, u32)>>(
 ) -> (usize, bool) {
     let mut d = 0usize;
     let mut raw = false;
+    let mut record = |index, bits| {
+        let ordinal = if raw {
+            0
+        } else if let Some(existing) = dictionary[..d].iter().position(|&value| value == bits) {
+            existing
+        } else if d == DICTIONARY_MAX_VALUES {
+            raw = true;
+            0
+        } else {
+            dictionary[d] = bits;
+            d += 1;
+            d - 1
+        };
+        nz.push((index, ordinal as u32));
+    };
     for (block, values) in emb.chunks(8).enumerate() {
         let base_idx = (block * 8) as u32;
         if values.len() == 8 {
@@ -1238,15 +1253,7 @@ unsafe fn collect_nz_and_dict_neon<A: smallvec::Array<Item = (u32, u32)>>(
                 let offset = mask.trailing_zeros() as usize;
                 mask &= mask - 1;
                 let bits = values[offset].to_bits();
-                nz.push((base_idx + offset as u32, bits));
-                if !raw && !dictionary[..d].contains(&bits) {
-                    if d == DICTIONARY_MAX_VALUES {
-                        raw = true;
-                    } else {
-                        dictionary[d] = bits;
-                        d += 1;
-                    }
-                }
+                record(base_idx + offset as u32, bits);
             }
         } else {
             for (offset, value) in values.iter().enumerate() {
@@ -1254,15 +1261,7 @@ unsafe fn collect_nz_and_dict_neon<A: smallvec::Array<Item = (u32, u32)>>(
                 if bits == 0 {
                     continue;
                 }
-                nz.push((base_idx + offset as u32, bits));
-                if !raw && !dictionary[..d].contains(&bits) {
-                    if d == DICTIONARY_MAX_VALUES {
-                        raw = true;
-                    } else {
-                        dictionary[d] = bits;
-                        d += 1;
-                    }
-                }
+                record(base_idx + offset as u32, bits);
             }
         }
     }
@@ -1398,9 +1397,12 @@ pub(super) fn append_dictionary_rows_counted<'a>(
     let use_neon = std::arch::is_aarch64_feature_detected!("neon");
     #[cfg(target_arch = "x86_64")]
     let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let use_avx2 = false;
-    // AVX2 retains the ordinal in the second tuple field. Other collectors retain bits.
+    #[cfg(target_arch = "aarch64")]
+    let uses_ordinals = use_neon;
+    #[cfg(not(target_arch = "aarch64"))]
+    let uses_ordinals = use_avx2;
     let mut nz: smallvec::SmallVec<[(u32, u32); 32]> = smallvec::SmallVec::new();
     let mut dictionary = [0u32; DICTIONARY_MAX_VALUES];
     let mut exact_sparse_bytes = 0usize;
@@ -1445,7 +1447,7 @@ pub(super) fn append_dictionary_rows_counted<'a>(
             out.push(0);
             out.reserve(nz.len() * 8);
             for &(index, entry) in &nz {
-                let bits = if use_avx2 { emb[index as usize].to_bits() } else { entry };
+                let bits = if uses_ordinals { emb[index as usize].to_bits() } else { entry };
                 out.extend_from_slice(&index.to_le_bytes());
                 out.extend_from_slice(&bits.to_le_bytes());
             }
@@ -1456,7 +1458,7 @@ pub(super) fn append_dictionary_rows_counted<'a>(
             out.extend_from_slice(&bits.to_le_bytes());
         }
         let narrow = d > 0 && emb.len() <= 65536;
-        if narrow && use_avx2 {
+        if narrow && uses_ordinals {
             let bytes = nz.len() * 3;
             let end = out.len() + bytes;
             out.reserve(bytes);
@@ -1480,7 +1482,7 @@ pub(super) fn append_dictionary_rows_counted<'a>(
             } else {
                 out.extend_from_slice(&index.to_le_bytes());
             }
-            let ordinal = if use_avx2 {
+            let ordinal = if uses_ordinals {
                 bits as usize
             } else {
                 // Present by construction: every nonzero pattern is in the table.

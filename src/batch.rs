@@ -2393,10 +2393,7 @@ impl RecordBatch {
 
     pub fn push_cells(&mut self, cells: impl IntoIterator<Item = Cell>) {
         for (col, cell) in self.cols.iter_mut().zip(cells) {
-            match col {
-                Column::Cells(values) => values.push(cell),
-                typed => typed.push(cell),
-            }
+            col.push(cell);
         }
     }
 
