@@ -187,8 +187,8 @@ impl Db {
         rel: &str,
         depth: i64,
     ) -> Result<Vec<Row>, Error> {
-        let (edge_rel, reverse) = match self.catalog.rel(rel) {
-            Some(r) if let Some(of) = &r.reverse_of => (of.as_str(), true),
+        let (edge_rel, reverse) = match self.catalog.rel(rel).and_then(|r| r.reverse_of.as_deref()) {
+            Some(of) => (of, true),
             _ => (rel, false),
         };
         #[cfg(feature = "gpu")]
@@ -380,8 +380,8 @@ impl Db {
         rel: &str,
         depth: i64,
     ) -> Result<Vec<Row>, Error> {
-        let (edge_rel, reverse) = match self.catalog.rel(rel) {
-            Some(r) if let Some(of) = &r.reverse_of => (of.as_str(), true),
+        let (edge_rel, reverse) = match self.catalog.rel(rel).and_then(|r| r.reverse_of.as_deref()) {
+            Some(of) => (of, true),
             _ => (rel, false),
         };
         #[cfg(feature = "gpu")]
@@ -582,8 +582,8 @@ impl Db {
             if cur.is_empty() {
                 break;
             }
-            let (edge_rel, rev_catalog) = match self.catalog.rel(&hop.rel) {
-                Some(r) if let Some(of) = &r.reverse_of => (of.as_str(), true),
+            let (edge_rel, rev_catalog) = match self.catalog.rel(&hop.rel).and_then(|r| r.reverse_of.as_deref()) {
+                Some(of) => (of, true),
                 _ => (hop.rel.as_str(), false),
             };
             let reverse = hop.reverse ^ rev_catalog;
@@ -799,8 +799,8 @@ impl Db {
         allow_node: &dyn Fn(&str) -> bool,
         allow_edge: &dyn Fn(&str, &str) -> bool,
     ) -> Result<Option<GraphTraversalExplanation>, Error> {
-        let (edge_rel, reverse) = match self.catalog.rel(rel) {
-            Some(r) if let Some(of) = &r.reverse_of => (of.as_str(), true),
+        let (edge_rel, reverse) = match self.catalog.rel(rel).and_then(|r| r.reverse_of.as_deref()) {
+            Some(of) => (of, true),
             _ => (rel, false),
         };
         shortest_unweighted_path(
@@ -825,8 +825,8 @@ impl Db {
         allow_node: &dyn Fn(&str) -> bool,
         edge_weight: &dyn Fn(&str, &str) -> Option<f64>,
     ) -> Result<Option<(f64, GraphTraversalExplanation)>, Error> {
-        let (edge_rel, reverse) = match self.catalog.rel(rel) {
-            Some(r) if let Some(of) = &r.reverse_of => (of.as_str(), true),
+        let (edge_rel, reverse) = match self.catalog.rel(rel).and_then(|r| r.reverse_of.as_deref()) {
+            Some(of) => (of, true),
             _ => (rel, false),
         };
         shortest_weighted_path(

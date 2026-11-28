@@ -800,8 +800,8 @@ impl Db {
             Some(None) => None,
             None => Some(50),
         };
-        let (edge_rel, reverse) = match cat.rel(rel) {
-            Some(r) if let Some(of) = &r.reverse_of => (of.as_str(), true),
+        let (edge_rel, reverse) = match cat.rel(rel).and_then(|r| r.reverse_of.as_deref()) {
+            Some(of) => (of, true),
             _ => (rel, false),
         };
         let prepared_idx = if !store.is_disk_backed(collection) {
