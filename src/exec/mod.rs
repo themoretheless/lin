@@ -5573,6 +5573,7 @@ impl Db {
         if self.store.is_disk_backed(collection) || self.cold_program_packs.is_some() {
             return Ok(None);
         }
+        let started = std::time::Instant::now();
         let Some(has_null) = self.check_batch_types(collection, batch)? else {
             return Ok(None);
         };
@@ -5587,6 +5588,7 @@ impl Db {
             None
         };
         let now = now_ms();
+        let checked = started.elapsed();
         let (rows, shape) = if !has_null
             && let Some(built) = dml::build_batch_insert_rows(batch, needs_embed, hashing_dim, now)
         {
@@ -5609,15 +5611,18 @@ impl Db {
             };
             (rows, shape)
         };
+        let built = started.elapsed();
         let n = rows.len();
         let prepared = self.prepare_stmts_checked(vec![Stmt::InsertRows {
             collection: collection.to_string(),
             rows: n,
         }])?;
         self.pending_insert_rows = Some((rows, shape));
+        let prepared_at = started.elapsed();
         let result = self.run_prepared_ext(&prepared, false);
         // Never leave rows staged for a later statement, whatever happened.
         self.pending_insert_rows = None;
+        eprintln!("rows {} {} {} {}", checked.as_nanos(), (built-checked).as_nanos(), (prepared_at-built).as_nanos(), (started.elapsed()-prepared_at).as_nanos());
         Ok(Some(result?.done))
     }
 
