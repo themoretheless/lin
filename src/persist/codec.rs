@@ -3669,3 +3669,23 @@ pub fn cols_to_rows(fields: &[String], cols: &[ColData], n: usize) -> Vec<crate:
     rows
 }
 
+
+#[cfg(all(test, target_arch = "x86_64"))]
+#[test]
+fn wide_sparse_bytes_match_scalar_at_block_edges() {
+
+ if !std::is_x86_feature_detected!("avx2") { return; }
+ let bits=[0u32,0x80000000,1,0x80000001,0x7f800000,0xff800000,0x7fc00001,0xffa00042,0x3f800000];
+ let mut cases=0;
+ for dim in (0..=97).chain([255,256,257,767,768,769]){
+  for off in 0..32 {
+   let values:Vec<f32>=(0..dim).map(|i|f32::from_bits(if (i+off)%5==0 {bits[(i+off)%bits.len()]}else{0})).collect();
+   let inputs=[None,Some(&values[..]),Some(&[][..])];
+   let mut a=vec![54u8;7];let mut b=a.clone();
+   append_sparse_iter_scalar(inputs.iter().copied(),&mut a).unwrap();
+   unsafe{append_sparse_iter_avx2::<true>(inputs.iter().copied(),&mut b)}.unwrap();
+   assert_eq!(a,b);cases+=1;
+  }
+ }
+ println!("{cases} matched");
+}

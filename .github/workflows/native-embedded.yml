@@ -1,76 +1,18 @@
-name: Compare native embedded Rust clients
-
+name: Check sparse WAL bytes on x64
 on:
   push:
-    branches: [codex/wal-parallel-avx2-256]
-
+    branches: [codex/check-wide-avx2-bits]
 permissions:
   contents: read
-
-concurrency:
-  group: native-embedded-${{ github.ref }}
-  cancel-in-progress: false
-
 jobs:
-  peers:
-    strategy:
-      matrix:
-        runner: [ubuntu-22.04, ubuntu-24.04-arm]
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 120
-    env:
-      CARGO_BUILD_JOBS: 2
+  verify:
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.96.0"
-      - name: Build frozen Lin peer worker
-        run: |
-          link=()
-          if [[ "$(uname -m)" = x86_64 ]]; then
-            sudo apt-get update -qq
-            (cd "$RUNNER_TEMP" && apt-get download libgoogle-perftools-dev)
-            dpkg-deb -x "$RUNNER_TEMP"/libgoogle-perftools-dev_*.deb "$RUNNER_TEMP/perftools"
-            link=(-C link-arg=-Wl,-u,tc_malloc -C "link-arg=$RUNNER_TEMP/perftools/usr/lib/x86_64-linux-gnu/libtcmalloc_minimal.a" -C link-arg=-lstdc++)
-          fi
-          build_worker() {
-            cargo rustc --no-default-features --locked --release -p lin-peer-worker --bin embedded-native "$@" -- "${link[@]}"
-          }
-          git restore --source=3b967b4c5 -- src/exec/dml.rs
-          git show 3b967b4c5:src/persist/codec.rs > src/persist/codec.rs
-          build_worker
-          cp target/release/embedded-native target/release/typed-baseline
-          git restore src/exec/dml.rs
-          git restore --source=HEAD^ -- src/persist/codec.rs
-          build_worker --features lin/wal-delta-trial
-          cp target/release/embedded-native target/release/typed-two-pass
-          git restore src/persist/codec.rs
-          build_worker --features lin/wal-delta-trial
-          for n in 1000 10000; do
-            LIN_BENCH_EXPORT_WAL="$RUNNER_TEMP/wal-$n" target/release/embedded-native lin-wal "$n" 1 "$(mktemp -d)"
-            LIN_BENCH_EXPORT_WAL="$RUNNER_TEMP/scalar-$n" target/release/typed-two-pass lin-wal "$n" 1 "$(mktemp -d)"
-            cmp "$RUNNER_TEMP/wal-$n" "$RUNNER_TEMP/scalar-$n"
-          done
-          python3 - <<'PYCODE'
-          import os
-          from pathlib import Path
-          for size, codec in [(1000, 3), (10000, 3)]:
-              data = (Path(os.environ["RUNNER_TEMP"]) / f"wal-{size}").read_bytes()
-              start = 8 + int.from_bytes(data[4:8], "little")
-              assert len(data) == {1000: 113697, 10000: 1174118}[size]
-              assert (Path(os.environ["RUNNER_TEMP"]) / f"scalar-{size}").stat().st_size == {1000: 113697, 10000: 1174118}[size]
-              assert data[start + 8] == codec
-              assert start + 8 + int.from_bytes(data[start+4:start+8], "little") == len(data)
-          PYCODE
-          lscpu > cpu.txt
-          python3 scripts/typed-wal-four-way.py
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: native-embedded-${{ matrix.runner }}
-          path: |
-            cpu.txt
-            typed-wal-four-way.json
+      - run: |
+          grep -qw avx2 /proc/cpuinfo
+          cargo test --locked --no-default-features -p lin --lib wide_sparse_bytes_match_scalar_at_block_edges -- --nocapture | tee result.txt
+          grep -q '3328 matched' result.txt
