@@ -2,7 +2,7 @@ name: Compare native embedded Rust clients
 
 on:
   push:
-    branches: [codex/postmerge-docs-dictionary]
+    branches: [codex/postmerge-dictionary-stages]
 
 permissions:
   contents: read
@@ -50,7 +50,12 @@ jobs:
           done
           unset LIN_BENCH_DICT
           lscpu > cpu.txt
-          python3 scripts/text-probe-ab.py
+          for policy in ordinary dictionary; do
+            unset LIN_BENCH_DICT
+            if [[ "$policy" == dictionary ]]; then export LIN_BENCH_DICT=1; fi
+            python3 scripts/paired-insert-boundaries.py
+            mv paired-boundaries.json "$policy-stages.json"
+          done
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -58,4 +63,5 @@ jobs:
           path: |
             sizes.txt
             cpu.txt
-            text-probe-results.json
+            ordinary-stages.json
+            dictionary-stages.json
