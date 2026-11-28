@@ -34,6 +34,7 @@ jobs:
           dpkg-deb -x "$RUNNER_TEMP"/libgoogle-perftools-dev_*.deb "$RUNNER_TEMP/perftools"
           export LIN_TCMALLOC_ARCHIVE="$RUNNER_TEMP/perftools/usr/lib/x86_64-linux-gnu/libtcmalloc_minimal.a"
           cargo rustc --locked --release -p lin-peer-worker --bin tcp-full -- -C link-arg=-Wl,-u,tc_malloc -C "link-arg=$LIN_TCMALLOC_ARCHIVE" -C link-arg=-lstdc++ > /tmp/lin-mssql-peer-build.log 2>&1
+          cargo build --locked --release -p lin-peer-worker --bin mssql-full
           nm --defined-only target/release/tcp-full > "$RUNNER_TEMP/worker-symbols"
           grep -Eq ' [TW] tc_malloc$' "$RUNNER_TEMP/worker-symbols"
           lscpu | grep 'Model name:' 
