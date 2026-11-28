@@ -55,8 +55,10 @@ fn main() -> Result<()> {
                         Cell::from("wiki"),
                     ]);
                 }
+                let prepared = start.elapsed();
                 let done = db.insert_batch("docs", &batch)?;
                 elapsed = start.elapsed();
+                eprintln!("lin {} {}", prepared.as_nanos(), (elapsed - prepared).as_nanos());
                 assert_eq!(done.n, n);
                 if durable {
                     if let Some(target) = std::env::var_os("LIN_BENCH_EXPORT_WAL") {
@@ -149,8 +151,10 @@ fn main() -> Result<()> {
                         ins.execute(rusqlite::params![id, uri, wing, title, ts, body])?;
                     }
                 }
+                let inserted = start.elapsed();
                 tx.commit()?;
                 elapsed = start.elapsed();
+                eprintln!("sqlite {} {}", inserted.as_nanos(), (elapsed - inserted).as_nanos());
                 if durable {
                     drop(db);
                     db = rusqlite::Connection::open(path)?;
