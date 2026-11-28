@@ -40,9 +40,11 @@ fn main() -> Result<()> {
                 } else {
                     Db::empty()
                 };
-                db.run("index docs [wing, ts]")?;
+                db.run("col entries { id: text, uri: text, wing: text, title: text, ts: i64, body: text }")?;
+                db.run("index entries unique [uri]")?;
+                db.run("index entries [wing, ts]")?;
                 start = Instant::now();
-                let names = ["id", "uri", "wing", "title", "ts", "body", "layer"].map(String::from);
+                let names = ["id", "uri", "wing", "title", "ts", "body"].map(String::from);
                 let mut batch = RecordBatch::with_capacity(names.to_vec(), n);
                 for (id, uri, wing, title, ts, body) in &rows {
                     batch.push_cells([
@@ -50,13 +52,12 @@ fn main() -> Result<()> {
                         Cell::from(uri.as_str()),
                         Cell::from(wing.as_str()),
                         Cell::from(title.as_str()),
-                        Cell::Time(*ts),
+                        Cell::Int(*ts),
                         Cell::from(body.as_str()),
-                        Cell::from("wiki"),
                     ]);
                 }
                 let prepared = start.elapsed();
-                let done = db.insert_batch("docs", &batch)?;
+                let done = db.insert_batch("entries", &batch)?;
                 elapsed = start.elapsed();
                 eprintln!("lin {} {}", prepared.as_nanos(), (elapsed - prepared).as_nanos());
                 assert_eq!(done.n, n);
@@ -77,7 +78,7 @@ fn main() -> Result<()> {
                     }
                     db = Db::open(&recovery)?;
                 }
-                let actual = db.store.collection("docs");
+                let actual = db.store.collection("entries");
                 assert_eq!(actual.len(), rows.len());
                 for (row, (id, uri, wing, title, ts, body)) in actual.iter().zip(&rows) {
                     for (name, value) in [
@@ -89,8 +90,7 @@ fn main() -> Result<()> {
                     ] {
                         assert_eq!(row.get(name).and_then(Cell::text), Some(value.as_str()));
                     }
-                    assert_eq!(row.get("ts"), Some(&Cell::Time(*ts)));
-                    assert!(row.get("embedding").and_then(Cell::as_vec).is_some());
+                    assert_eq!(row.get("ts"), Some(&Cell::Int(*ts)));
                 }
             }
             #[cfg(feature = "duckdb-client")]
