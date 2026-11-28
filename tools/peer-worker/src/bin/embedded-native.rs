@@ -1,8 +1,8 @@
 use std::{env, error::Error, time::Instant};
 type Doc = (String, String, String, String, i64, String);
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
-const DDL: &str = "CREATE TABLE docs(id VARCHAR PRIMARY KEY,uri VARCHAR UNIQUE,wing VARCHAR,title VARCHAR,ts BIGINT,body VARCHAR); CREATE INDEX docs_wing_ts ON docs(wing,ts)";
-const READ: &str = "SELECT id,uri,wing,title,ts,body FROM docs ORDER BY id";
+const DDL: &str = "CREATE TABLE docs(id VARCHAR PRIMARY KEY,uri VARCHAR UNIQUE,wing VARCHAR,title VARCHAR,ts BIGINT,payload VARCHAR); CREATE INDEX docs_wing_ts ON docs(wing,ts)";
+const READ: &str = "SELECT id,uri,wing,title,ts,payload FROM docs ORDER BY id";
 fn main() -> Result<()> {
     let args: Vec<_> = env::args().collect();
     let n = args[2].parse::<usize>()?;
@@ -40,11 +40,11 @@ fn main() -> Result<()> {
                 } else {
                     Db::empty()
                 };
-                db.run("col entries { id: text, uri: text, wing: text, title: text, ts: i64, body: text }")?;
+                db.run("col entries { id: text, uri: text, wing: text, title: text, ts: i64, payload: text }")?;
                 db.run("index entries unique [uri]")?;
                 db.run("index entries [wing, ts]")?;
                 start = Instant::now();
-                let names = ["id", "uri", "wing", "title", "ts", "body"].map(String::from);
+                let names = ["id", "uri", "wing", "title", "ts", "payload"].map(String::from);
                 let mut batch = RecordBatch::with_capacity(names.to_vec(), n);
                 for (id, uri, wing, title, ts, body) in &rows {
                     batch.push_cells([
@@ -86,11 +86,12 @@ fn main() -> Result<()> {
                         ("uri", uri),
                         ("wing", wing),
                         ("title", title),
-                        ("body", body),
+                        ("payload", body),
                     ] {
                         assert_eq!(row.get(name).and_then(Cell::text), Some(value.as_str()));
                     }
                     assert_eq!(row.get("ts"), Some(&Cell::Int(*ts)));
+                    assert!(row.get("hash").is_none() && row.get("embedding").is_none());
                 }
             }
             #[cfg(feature = "duckdb-client")]
