@@ -1254,5 +1254,9 @@ Both clients run in-process. Each engine gets a fresh directory and process per 
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | Apple M4 Max | 1000 | 0.059 | 1.661 | 1.730 | 0.833 | 0.269 | 1.098 | +0.619 | 0 |
 | Apple M4 Max | 10000 | 0.555 | 7.898 | 8.470 | 10.457 | 1.805 | 12.294 | -3.812 | 24 |
+| AMD EPYC 7763 | 1000 | 0.242 | 2.721 | 2.970 | 1.770 | 0.599 | 2.368 | +0.583 | 1 |
+| AMD EPYC 7763 | 10000 | 2.276 | 22.150 | 24.363 | 20.658 | 2.990 | 23.741 | +0.672 | 4 |
+| Neoverse-N2 | 1000 | 0.158 | 2.535 | 2.696 | 1.311 | 0.784 | 2.090 | +0.584 | 0 |
+| Neoverse-N2 | 10000 | 1.494 | 19.656 | 21.203 | 16.074 | 4.519 | 20.724 | +0.683 | 5 |
 
-[Local paired samples](paired-boundaries-m4-max.json)
+[Local paired samples](paired-boundaries-m4-max.json), [EPYC samples](paired-boundaries-ubuntu-22.04.json), [N2 samples](paired-boundaries-ubuntu-24.04-arm.json), [Linux workflow and hardware artifacts](https://github.com/themoretheless/lin/actions/runs/46177845947)
