@@ -2332,7 +2332,7 @@ pub(crate) fn build_batch_insert_rows(
                 let mut emb_vec = embed_batch.as_deref_mut().map(|eb| eb.embed_parts(texts));
                 let eval_slot = |slot: BatchSlot, emb_vec: &mut Option<Arc<[f32]>>| -> Cell {
                     match slot {
-                        BatchSlot::Text(index) => texts[index].map(Cell::from_text).unwrap_or(Cell::Null),
+                        BatchSlot::Text(index) => Cell::from_text(texts[index].unwrap_or("")),
                         BatchSlot::Col(ci) => batch.cols[ci].get(i),
                         BatchSlot::Hash(bi) => {
                             let body = if can_inline_embed { texts[1] } else { get_col_text(Some(bi), i) }.unwrap_or("");
