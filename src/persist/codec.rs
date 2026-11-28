@@ -1949,6 +1949,9 @@ fn encode_insert_rows_direct_at(
         put_str(buf, f);
         match col_types[fi] {
             DirectColType::Text => {
+                // Bound the estimate so an unusually long first value cannot dominate allocation.
+                let first = rows.first()?.cells_slice()[fi].text()?;
+                buf.reserve(rows.len().saturating_mul(4 + first.len().min(64)).min(1 << 20));
                 buf.push(1);
                 for r in rows {
                     if let Some(s) = r.cells_slice()[fi].text() {
