@@ -2,7 +2,7 @@ name: Compare native embedded Rust clients
 
 on:
   push:
-    branches: [codex/docs-wal-dictionary-toggle]
+    branches: [codex/docs-sqlite-equal-content]
 
 permissions:
   contents: read
@@ -38,11 +38,12 @@ jobs:
           fi
           cargo rustc --no-default-features --locked --release -p lin-peer-worker --bin embedded-native -- "${link[@]}"
           cp target/release/embedded-native target/release/control
+          export LIN_EXTRA_DIR="$RUNNER_TEMP"
           for n in 1000 10000; do
             for mode in control dictionary; do
               unset LIN_BENCH_DICT
               if [[ "$mode" == dictionary ]]; then export LIN_BENCH_DICT=1; fi
-              LIN_BENCH_VECTOR_BITS="$RUNNER_TEMP/$mode.bits" LIN_BENCH_EXPORT_WAL="$RUNNER_TEMP/$mode.wal" target/release/embedded-native lin-wal "$n" 1 "$(mktemp -d)"
+              LIN_EXPORT_EXTRA="$LIN_EXTRA_DIR/$n.json" LIN_BENCH_VECTOR_BITS="$RUNNER_TEMP/$mode.bits" LIN_BENCH_EXPORT_WAL="$RUNNER_TEMP/$mode.wal" target/release/embedded-native lin-wal "$n" 1 "$(mktemp -d)"
               echo "$n $mode $(stat -c %s "$RUNNER_TEMP/$mode.wal")" >> sizes.txt
             done
             cmp "$RUNNER_TEMP/control.bits" "$RUNNER_TEMP/dictionary.bits"

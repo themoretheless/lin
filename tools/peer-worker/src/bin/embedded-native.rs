@@ -89,6 +89,23 @@ fn main() -> Result<()> {
                     }
                     out.flush()?;
                 }
+                if let Some(file) = env::var_os("LIN_EXPORT_EXTRA") {
+                    let mut extra = Vec::with_capacity(n);
+                    for row in actual.iter() {
+                        let vector = row.get("embedding").and_then(Cell::as_vec).unwrap();
+                        let mut sparse = u32::try_from(vector.len())?.to_le_bytes().to_vec();
+                        for (i, value) in vector.iter().enumerate() {
+                            if value.to_bits() != 0 {
+                                sparse.extend_from_slice(&u16::try_from(i)?.to_le_bytes());
+                                sparse.extend_from_slice(&value.to_bits().to_le_bytes());
+                            }
+                        }
+                        extra.push((row.get("id").and_then(Cell::text).unwrap(),
+                                    row.get("layer").and_then(Cell::text).unwrap(),
+                                    row.get("hash").and_then(Cell::text).unwrap(), sparse));
+                    }
+                    serde_json::to_writer(std::fs::File::create(file)?, &extra)?;
+                }
                 assert_eq!(actual.len(), rows.len());
                 for (row, (id, uri, wing, title, ts, body)) in actual.iter().zip(&rows) {
                     for (name, value) in [
@@ -152,14 +169,19 @@ fn main() -> Result<()> {
                 } else {
                     rusqlite::Connection::open_in_memory()?
                 };
+                let input = std::path::PathBuf::from(env::var("LIN_EXTRA_DIR")?).join(format!("{n}.json"));
+                let extra: Vec<(String,String,String,Vec<u8>)> = serde_json::from_reader(std::io::BufReader::new(std::fs::File::open(input)?))?;
+                assert_eq!(extra.len(), n);
+                for (doc, fields) in rows.iter().zip(&extra) { assert_eq!(doc.0, fields.0); }
                 db.execute_batch(DDL)?;
-                db.prepare_cached("INSERT INTO docs VALUES(?,?,?,?,?,?)")?;
+                db.execute_batch("ALTER TABLE docs ADD layer TEXT; ALTER TABLE docs ADD hash TEXT; ALTER TABLE docs ADD embedding BLOB")?;
+                db.prepare_cached("INSERT INTO docs VALUES(?,?,?,?,?,?,?,?,?)")?;
                 start = Instant::now();
                 let tx = db.transaction()?;
                 {
-                    let mut ins = tx.prepare_cached("INSERT INTO docs VALUES(?,?,?,?,?,?)")?;
-                    for (id, uri, wing, title, ts, body) in &rows {
-                        ins.execute(rusqlite::params![id, uri, wing, title, ts, body])?;
+                    let mut ins = tx.prepare_cached("INSERT INTO docs VALUES(?,?,?,?,?,?,?,?,?)")?;
+                    for ((id, uri, wing, title, ts, body), (_,layer,hash,embedding)) in rows.iter().zip(&extra) {
+                        ins.execute(rusqlite::params![id, uri, wing, title, ts, body,layer,hash,embedding])?;
                     }
                 }
                 let inserted = start.elapsed();
@@ -184,6 +206,11 @@ fn main() -> Result<()> {
                     })?
                     .collect::<std::result::Result<Vec<Doc>, _>>()?;
                 assert_eq!(got, expected);
+                let mut verify = db.prepare("SELECT layer, hash, embedding FROM docs WHERE id=?")?;
+                for (id, layer, hash, blob) in &extra {
+                    let got: (String,String,Vec<u8>) = verify.query_row([id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+                    assert_eq!((&got.0,&got.1,&got.2),(layer,hash,blob));
+                }
             }
             _ => return Err("unknown engine".into()),
         }
