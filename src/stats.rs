@@ -1611,7 +1611,11 @@ fn append_canonical_cell(out: &mut String, cell: &Cell) {
             if s.len() <= 96 {
                 out.push_str(s);
             } else {
-                out.push_str(&s[..s.floor_char_boundary(64)]);
+                let mut end = 64;
+                while !s.is_char_boundary(end) {
+                    end -= 1;
+                }
+                out.push_str(&s[..end]);
                 let _ = write!(out, "#{}", s.len());
             }
         }
@@ -1662,7 +1666,11 @@ fn canonical_value_key(val: &Value) -> Option<String> {
             if s.len() <= 96 {
                 out.push_str(s);
             } else {
-                out.push_str(&s[..s.floor_char_boundary(64)]);
+                let mut end = 64;
+                while !s.is_char_boundary(end) {
+                    end -= 1;
+                }
+                out.push_str(&s[..end]);
                 let _ = write!(out, "#{}", s.len());
             }
         }

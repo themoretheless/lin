@@ -71,6 +71,7 @@ pub use types::{
     SNAPSHOT_NAME, Snapshot, SnapshotRef, SyncMode,
 };
 
+pub(crate) use wal::open_writer_lock;
 pub use wal::{
     acquire_fence_exclusive, acquire_reader_lock, acquire_writer_lock, append_raw_frames,
     append_record, compact_log, ensure_dir, export_wal_since, export_wal_since_indexed, fence_path,

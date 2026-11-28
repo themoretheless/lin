@@ -2328,8 +2328,8 @@ fn try_lazy_hop<'a>(db: &CursorDb<'a>, q: &Query) -> Result<Option<CursorState<'
     let (store, catalog) = db.store_catalog();
     let now = now_ms();
 
-    let (edge_rel, reverse) = match catalog.rel(rel) {
-        Some(r) if let Some(of) = &r.reverse_of => (of.as_str(), true),
+    let (edge_rel, reverse) = match catalog.rel(rel).and_then(|r| r.reverse_of.as_deref()) {
+        Some(of) => (of, true),
         _ => (rel, false),
     };
 

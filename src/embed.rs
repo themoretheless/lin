@@ -2039,6 +2039,21 @@ pub fn dot_sq8(a: &[i8], b: &[i8]) -> f64 {
 #[inline]
 unsafe fn dot_sq8_neon(a: &[i8], b: &[i8], n: usize) -> i32 {
     use std::arch::aarch64::*;
+    // Rust 1.88 lacks the stable intrinsic for SDOT. This function is
+    // compiled only for targets with dotprod enabled.
+    #[inline(always)]
+    fn dot_accumulate(mut sum: int32x4_t, lhs: int8x16_t, rhs: int8x16_t) -> int32x4_t {
+        unsafe {
+            std::arch::asm!(
+                "sdot {sum:v}.4s, {lhs:v}.16b, {rhs:v}.16b",
+                sum = inout(vreg) sum,
+                lhs = in(vreg) lhs,
+                rhs = in(vreg) rhs,
+                options(pure, nomem, nostack, preserves_flags),
+            );
+        }
+        sum
+    }
     let ap = a.as_ptr();
     let bp = b.as_ptr();
     let chunks64 = n / 64;
@@ -2049,15 +2064,15 @@ unsafe fn dot_sq8_neon(a: &[i8], b: &[i8], n: usize) -> i32 {
         let mut acc3 = vdupq_n_s32(0);
         for c in 0..chunks64 {
             let off = c * 64;
-            acc0 = vdotq_s32(acc0, vld1q_s8(ap.add(off)), vld1q_s8(bp.add(off)));
-            acc1 = vdotq_s32(acc1, vld1q_s8(ap.add(off + 16)), vld1q_s8(bp.add(off + 16)));
-            acc2 = vdotq_s32(acc2, vld1q_s8(ap.add(off + 32)), vld1q_s8(bp.add(off + 32)));
-            acc3 = vdotq_s32(acc3, vld1q_s8(ap.add(off + 48)), vld1q_s8(bp.add(off + 48)));
+            acc0 = dot_accumulate(acc0, vld1q_s8(ap.add(off)), vld1q_s8(bp.add(off)));
+            acc1 = dot_accumulate(acc1, vld1q_s8(ap.add(off + 16)), vld1q_s8(bp.add(off + 16)));
+            acc2 = dot_accumulate(acc2, vld1q_s8(ap.add(off + 32)), vld1q_s8(bp.add(off + 32)));
+            acc3 = dot_accumulate(acc3, vld1q_s8(ap.add(off + 48)), vld1q_s8(bp.add(off + 48)));
         }
         let mut acc = vaddq_s32(vaddq_s32(acc0, acc1), vaddq_s32(acc2, acc3));
         let mut off = chunks64 * 64;
         while off + 16 <= n {
-            acc = vdotq_s32(acc, vld1q_s8(ap.add(off)), vld1q_s8(bp.add(off)));
+            acc = dot_accumulate(acc, vld1q_s8(ap.add(off)), vld1q_s8(bp.add(off)));
             off += 16;
         }
         (vaddvq_s32(acc), off)

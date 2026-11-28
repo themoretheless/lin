@@ -35,12 +35,8 @@ pub(crate) use agg::*;
 pub(crate) use crate::eval;
 pub(crate) use crate::eval::*;
 pub(crate) use join::{
-    JoinFieldPlan, emit_join_row, insert_prefixed, merge_join_row, order_total_cell, plan_join_fields,
-    pred_total_gt, project_join_fields, rows_to_rough_batch,
-};
-
-const _: () = {
-    let _ = (emit_join_row, insert_prefixed, project_join_fields);
+    JoinFieldPlan, merge_join_row, order_total_cell, plan_join_fields, pred_total_gt,
+    rows_to_rough_batch,
 };
 
 use dml::{pack_has_schema, stmt_append_only, stmt_schema, stmt_writes};
@@ -5421,6 +5417,7 @@ impl Db {
                                 has_null = true;
                                 continue;
                             }
+                            Cell::Text(_) | Cell::SmallText(_) if seen[0] => continue,
                             Cell::Text(_) | Cell::SmallText(_) => (0, Value::String(Arc::from(""))),
                             Cell::Int(_) => (1, Value::Int(0)),
                             Cell::Float(_) => (2, Value::Float(0.0)),

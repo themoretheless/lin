@@ -1915,6 +1915,7 @@ fn cold_filter_zone_skipping_matches_in_memory() {
     assert_eq!(cold.cluster_key("orders").as_deref(), Some("total"));
     assert!(cold.store.is_disk_backed("orders"));
     cold.close().unwrap();
+    drop(cold); // Release mapped segments before corrupting their files.
 
     // Zone maps are persisted with the segment; a damaged file must be ignored (the engine
     // recomputes the statistics from the column), never trusted.
@@ -5484,6 +5485,11 @@ fn memory_insert_batch_matches_insert_statement() {
             batch(&["uri", "title", "body", "layer"], &[vec![t("raw://a"), t("A"), t("alpha body"), t("raw")], vec![t("raw://b"), t("B"), t("beta body"), t("raw")]]),
             true,
         ),
+        ("repeated text then wrong type", "ev", batch(&["id", "grp"], &[
+            vec![t("mixed1"), t("short")],
+            vec![t("mixed2"), t("a long string stored in a shared allocation")],
+            vec![t("mixed3"), Cell::Int(7)],
+        ]), false),
         ("duplicate id", "ev", batch(&["id"], &[vec![t("x1")], vec![t("b7")]]), false),
         ("duplicate uri", "docs", batch(&["uri", "title", "layer"], &[vec![t("raw://a"), t("again"), t("raw")]]), false),
         ("type mismatch", "ev", batch(&["id", "k"], &[vec![t("x2"), t("seven")]]), false),

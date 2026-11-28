@@ -68,16 +68,23 @@ pub fn log_len(dir: &Path) -> Result<u64, Error> {
     }
 }
 
-/// Exclusive advisory lock for a writer (writer↔writer only).
-pub fn acquire_writer_lock(dir: &Path) -> Result<File, Error> {
-    ensure_dir(dir)?;
-    let f = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(lock_path(dir))
-        .map_err(io_err)?;
+pub(crate) fn open_writer_lock(dir: &Path, create: bool) -> Result<File, Error> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(create).truncate(false);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_SHARE_READ: inspectors may read LOCK, but a second writable
+        // handle cannot open it until the current writer closes.
+        options.share_mode(1);
+    }
+    let f = options.open(lock_path(dir)).map_err(|e| {
+        #[cfg(windows)]
+        if e.raw_os_error() == Some(32) { // ERROR_SHARING_VIOLATION
+            return Error::runtime("data dir locked by another writer");
+        }
+        io_err(e)
+    })?;
     flock_nb(&f, true).map_err(|e| {
         if e.kind() == io::ErrorKind::WouldBlock {
             Error::runtime("data dir locked by another writer")
@@ -85,6 +92,13 @@ pub fn acquire_writer_lock(dir: &Path) -> Result<File, Error> {
             io_err(e)
         }
     })?;
+    Ok(f)
+}
+
+/// Exclusive advisory lock for a writer (writer↔writer only).
+pub fn acquire_writer_lock(dir: &Path) -> Result<File, Error> {
+    ensure_dir(dir)?;
+    let f = open_writer_lock(dir, true)?;
     // Ensure fence file exists for readers.
     let _ = OpenOptions::new()
         .create(true)
