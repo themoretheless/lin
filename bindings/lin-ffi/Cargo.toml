@@ -1,0 +1,17 @@
+[workspace]
+
+[package]
+name = "lin-ffi"
+version = "0.7.1"
+edition = "2024"
+rust-version = "1.88"
+description = "Lin C99/C11/C++ FFI shared and static library packaging (LIN-1950)"
+license = "MIT"
+
+[lib]
+name = "lin_ffi"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+lin = { path = "../..", default-features = false }
+serde_json = "1.0.151"

@@ -1,0 +1,28 @@
+{
+  "name": "@lin-db/wasm",
+  "version": "0.7.1",
+  "description": "WASM-safe in-memory parser, typechecker, planner, explain, formatter, and query engine for Lin (LIN-1951)",
+  "license": "MIT",
+  "type": "module",
+  "main": "./lin_wasm.wasm",
+  "types": "./lin_wasm.d.ts",
+  "sideEffects": false,
+  "files": [
+    "lin_wasm.wasm",
+    "lin_wasm.d.ts",
+    "package.json"
+  ],
+  "linWasmAbi": {
+    "abiVersion": 1,
+    "memoryExport": "memory",
+    "exports": [
+      "lin_wasm_alloc",
+      "lin_wasm_dealloc",
+      "lin_wasm_db_create",
+      "lin_wasm_db_drop",
+      "lin_wasm_eval_json",
+      "lin_wasm_format_query",
+      "lin_wasm_last_error"
+    ]
+  }
+}
