@@ -1323,3 +1323,18 @@ Both clients run in-process. Each engine gets a fresh directory and process per 
 | Neoverse-N2 | 10000 | −0,784 | +0,074 | −1,309 | −2,173 |
 
 При 1000 строк только вызов insert_batch был дольше всей SQLite-транзакции в 23/24 парах на EPYC и 24/24 на N2. При 10000 строк подготовка столбцами дала весь наблюдаемый медианный выигрыш: внутри insert_batch медиана на обеих архитектурах немного выросла. [Данные EPYC](column-input-ubuntu-22.04.json), [данные N2](column-input-ubuntu-24.04-arm.json), [прогон](https://github.com/themoretheless/lin/actions/runs/46183873841).
+
+### Влияние режима хранения на разрыв с SQLite
+
+Один Rust-клиент, три машины. Каждая из 24 перестановок четырёх режимов встречается один раз на размер и машину. Таблица показывает медиану парной разницы Lin минус SQLite в мс. Последняя колонка вычислена из четырёх времён внутри каждой группы.
+
+| CPU | Строк | В памяти | WAL/FULL | Изменение разницы при переходе к WAL/FULL |
+|---|---:|---:|---:|---:|
+| EPYC 7763 | 1000 | +0,381 | +0,365 | −0,003 |
+| Neoverse-N2 | 1000 | +0,507 | +0,593 | +0,031 |
+| Apple M4 Max | 1000 | +0,059 | +0,426 | +0,389 |
+| EPYC 7763 | 10000 | −4,298 | −1,330 | +2,995 |
+| Neoverse-N2 | 10000 | −3,292 | −1,138 | +2,119 |
+| Apple M4 Max | 10000 | −5,165 | −4,996 | +0,254 |
+
+[EPYC](memory-full-quartet-ubuntu-22.04.json), [N2](memory-full-quartet-ubuntu-24.04-arm.json), [M4 Max](memory-full-quartet-m4-max.json), [Linux workflow](https://github.com/themoretheless/lin/actions/runs/46185111229).
