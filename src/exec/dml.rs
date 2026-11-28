@@ -2365,7 +2365,19 @@ pub(crate) fn build_batch_insert_rows(
             .unwrap_or(1)
             .min(8)
             .min((n + min_chunk - 1) / min_chunk);
-        if threads > 1 {
+        if threads == 4 && n < 2048 {
+            use crate::work_steal::{steal2, steal3, StealLane};
+            let chunk = n.div_ceil(4);
+            let (second, third, (fourth, mut first)) = steal3(
+                StealLane::MaintFts, true, || build_range(chunk, 2 * chunk),
+                StealLane::MaintIdx, || build_range(2 * chunk, 3 * chunk),
+                || steal2(StealLane::DirectEnc, || build_range(3 * chunk, n), || build_range(0, chunk)),
+            );
+            first.extend(second);
+            first.extend(third);
+            first.extend(fourth);
+            first
+        } else if threads > 1 {
             let chunk_size = (n + threads - 1) / threads;
             let build_range = &build_range;
             std::thread::scope(|scope| {
