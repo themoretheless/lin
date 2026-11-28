@@ -1245,3 +1245,14 @@ Apple M4 Max, 24 порядка запуска четырёх вариантов
 | Neoverse-N2 | 10000 | 20,945 | 20,279 | 20,310 | -0,408 | 16/24 | +0,014 | 12/24 |
 
 [Исходные пары](https://github.com/themoretheless/lin/actions/runs/46175433604)
+
+### Native insert phase boundaries (bfaf89106)
+
+Both clients run in-process. Each engine gets a fresh directory and process per sample. Each size has 24 paired samples, with 12 in each order. Times are medians in milliseconds. Delta is the median of paired Lin minus SQLite elapsed times. Lin preparation builds the RecordBatch. The remaining Lin interval covers the entire insert_batch call. SQLite's first interval includes beginning the transaction and inserting rows, and its second interval covers commit. Medians of the individual phases need not sum to the median total.
+
+| CPU | Rows | Lin preparation | Lin insert_batch | Lin total | SQLite through inserts | SQLite commit | SQLite total | Paired delta | Lin wins / 24 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Apple M4 Max | 1000 | 0.059 | 1.661 | 1.730 | 0.833 | 0.269 | 1.098 | +0.619 | 0 |
+| Apple M4 Max | 10000 | 0.555 | 7.898 | 8.470 | 10.457 | 1.805 | 12.294 | -3.812 | 24 |
+
+[Local paired samples](paired-boundaries-m4-max.json)
