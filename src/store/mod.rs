@@ -4066,16 +4066,24 @@ impl Store {
             let docs_wing = &mut self.docs_wing;
 
             let has_fts = fts_opt.is_some();
+            let mut fts_ns = 0;
+            let mut index_ns = 0;
+            let mut maps_ns = 0;
+            let (fts_time, index_time, maps_time) = (&mut fts_ns, &mut index_ns, &mut maps_ns);
+            let parallel_started = std::time::Instant::now();
             let ((), idx_res, ()) = crate::work_steal::steal3(
                 crate::work_steal::StealLane::MaintFts,
                 has_fts,
                 move || {
+                    let started = std::time::Instant::now();
                     if let Some(fts) = fts_opt {
                         fts.append_slab(start, built);
                     }
+                    *fts_time = started.elapsed().as_nanos();
                 },
                 crate::work_steal::StealLane::MaintIdx,
                 move || -> Result<(), Error> {
+                    let started = std::time::Instant::now();
                     for idx in indexes.values_mut() {
                         if idx.def.collection == collection
                             && let Err(e) = idx.insert_slab_batch_no_reverse(start, built)
@@ -4083,9 +4091,11 @@ impl Store {
                             return Err(Error::runtime(e));
                         }
                     }
+                    *index_time = started.elapsed().as_nanos();
                     Ok(())
                 },
                 move || {
+                    let started = std::time::Instant::now();
                     if let Some(hnsw) = hnsw_opt {
                         for (i, row) in built.iter().enumerate() {
                             if let Some(Cell::Vec(v)) = row.get_str("embedding") {
@@ -4155,8 +4165,10 @@ impl Store {
                             docs_wing.push_cell(found[4]);
                         }
                     }
+                    *maps_time = started.elapsed().as_nanos();
                 },
             );
+            eprintln!("maint {} {} {} {}", parallel_started.elapsed().as_nanos(), fts_ns, index_ns, maps_ns);
             return idx_res;
         }
         self.index_insert_slab(collection, start, built)?;
