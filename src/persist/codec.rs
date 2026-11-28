@@ -1719,11 +1719,7 @@ fn append_vec_rows_field_parallel(
         return Ok((bytes < give_up_bytes, bytes));
     }
 
-    let chunk_size = if cfg!(target_arch = "aarch64") && dict_mode && (512..2048).contains(&num_rows) {
-        128
-    } else {
-        64
-    };
+    let chunk_size = 64usize;
     let total_chunks = num_rows.div_ceil(chunk_size);
     let mut slots = Vec::with_capacity(total_chunks);
     for _ in 0..total_chunks {
