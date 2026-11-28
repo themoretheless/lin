@@ -52,6 +52,7 @@ pub mod crc;
 pub mod cursor;
 pub mod disk;
 pub mod embed;
+pub mod embed_ann_mgr;
 #[cfg(feature = "embed-ollama")]
 mod embed_ollama;
 #[cfg(feature = "embed-onnx")]
@@ -64,8 +65,11 @@ mod explain;
 pub mod fts;
 #[cfg(feature = "gpu")]
 pub mod gpu;
+#[cfg(feature = "gpu")]
+pub mod gpu_residency;
 pub mod graph;
 pub mod index;
+pub mod index_ext;
 mod parse;
 pub mod persist;
 mod plan;
@@ -82,6 +86,7 @@ pub mod row;
 pub mod security;
 pub mod server;
 pub mod ship;
+pub mod ship_ext;
 pub mod stats;
 pub mod telemetry;
 
@@ -94,7 +99,9 @@ pub use ast::{
     AggFunc, AggSpec, BinStep, CmpOp, DurUnit, Duration, ExplainKind, Field, GroupExpr, GroupKey,
     MatchHop, Pred, Query, SearchMode, Source, Step, Stmt, Value,
 };
-pub use batch::{Column, RecordBatch, Validity};
+pub use batch::{
+    BinaryColumn, BinaryColumnBuilder, BinaryRecordBatchExt, Column, RecordBatch, Validity,
+};
 pub use cursor::{ProjectedRow, QueryCursor};
 pub use disk::{
     ColdObjectStore, CompactionReport, DiskColKind, DiskColSchema, DiskEngine, DiskManifest,

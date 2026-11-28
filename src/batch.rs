@@ -3990,6 +3990,544 @@ fn read_wire_column(cur: &mut &[u8], row_count: usize) -> Result<Column, Error> 
     }
 }
 
+// ============================================================================
+// LIN-0691: Offset-Based Contiguous BinaryColumn & RecordBatch Integration
+// ============================================================================
+
+const BINARY_COL_WIRE_MAGIC: &[u8; 5] = b"LBIN\x01";
+
+/// Contiguous `u32`-offset binary column (`LIN-0691`) backed by reference-counted
+/// `Arc<[u32]>` offsets and `Arc<[u8]>` payload bytes so `Clone` and [`Self::slice`]
+/// share payload buffers with zero byte copying.
+#[derive(Debug, Clone)]
+pub struct BinaryColumn {
+    offsets: Arc<[u32]>,
+    data: Arc<[u8]>,
+    validity: Validity,
+}
+
+impl PartialEq for BinaryColumn {
+    fn eq(&self, other: &Self) -> bool {
+        if self.len() != other.len() || self.null_count() != other.null_count() {
+            return false;
+        }
+        for i in 0..self.len() {
+            if self.get(i) != other.get(i) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+impl Eq for BinaryColumn {}
+
+impl Default for BinaryColumn {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl BinaryColumn {
+    /// Construct an empty `BinaryColumn` (`len == 0`, `offsets == [0]`).
+    pub fn empty() -> Self {
+        Self {
+            offsets: Arc::from([0u32]),
+            data: Arc::from([]),
+            validity: Validity::default(),
+        }
+    }
+
+    /// Construct a validated `BinaryColumn` from raw `offsets`, `data`, and `validity`.
+    pub fn from_raw_parts(
+        offsets: Arc<[u32]>,
+        data: Arc<[u8]>,
+        validity: Validity,
+    ) -> Result<Self, Error> {
+        let expected_offsets = validity
+            .len()
+            .checked_add(1)
+            .ok_or_else(|| Error::runtime("binary column: length overflow"))?;
+        if offsets.len() != expected_offsets {
+            return Err(Error::runtime(format!(
+                "binary column: offsets length {} != validity.len() + 1 ({expected_offsets})",
+                offsets.len()
+            )));
+        }
+        for w in offsets.windows(2) {
+            if w[0] > w[1] {
+                return Err(Error::runtime(format!(
+                    "binary column: non-monotonic offsets ({} > {})",
+                    w[0], w[1]
+                )));
+            }
+        }
+        let end = *offsets.last().unwrap_or(&0) as usize;
+        if end > data.len() {
+            return Err(Error::runtime(format!(
+                "binary column: final offset {end} exceeds data buffer length {}",
+                data.len()
+            )));
+        }
+        Ok(Self {
+            offsets,
+            data,
+            validity,
+        })
+    }
+
+    /// Build a contiguous `BinaryColumn` from optional byte slices.
+    pub fn from_opt_slices<'a>(
+        iter: impl IntoIterator<Item = Option<&'a [u8]>>,
+    ) -> Result<Self, Error> {
+        let it = iter.into_iter();
+        let (lo, _) = it.size_hint();
+        let mut builder = BinaryColumnBuilder::with_capacity(lo, lo.saturating_mul(16));
+        for item in it {
+            builder.push(item)?;
+        }
+        Ok(builder.finish())
+    }
+
+    /// Build a non-null `BinaryColumn` from byte slices.
+    pub fn from_slices<'a>(iter: impl IntoIterator<Item = &'a [u8]>) -> Result<Self, Error> {
+        Self::from_opt_slices(iter.into_iter().map(Some))
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.validity.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.validity.is_empty()
+    }
+
+    #[inline]
+    pub fn null_count(&self) -> usize {
+        self.validity.null_count()
+    }
+
+    #[inline]
+    pub fn offsets(&self) -> &[u32] {
+        &self.offsets
+    }
+
+    #[inline]
+    pub fn offsets_arc(&self) -> &Arc<[u32]> {
+        &self.offsets
+    }
+
+    #[inline]
+    pub fn data(&self) -> &[u8] {
+        &self.data
+    }
+
+    #[inline]
+    pub fn data_arc(&self) -> &Arc<[u8]> {
+        &self.data
+    }
+
+    #[inline]
+    pub fn validity(&self) -> &Validity {
+        &self.validity
+    }
+
+    #[inline]
+    pub fn is_null(&self, i: usize) -> bool {
+        !self.validity.is_valid(i)
+    }
+
+    /// Borrowed byte slice at row `i`, or `None` if null or out of bounds.
+    #[inline]
+    pub fn get(&self, i: usize) -> Option<&[u8]> {
+        if !self.validity.is_valid(i) {
+            return None;
+        }
+        let s = self.offsets[i] as usize;
+        let e = self.offsets[i + 1] as usize;
+        Some(&self.data[s..e])
+    }
+
+    /// Logical payload byte count referenced by `[offsets[0]..offsets[len]]`.
+    #[inline]
+    pub fn referenced_data_bytes(&self) -> usize {
+        let s = self.offsets.first().copied().unwrap_or(0) as usize;
+        let e = self.offsets.last().copied().unwrap_or(0) as usize;
+        e.saturating_sub(s)
+    }
+
+    /// Total memory footprint of offsets, backing data buffer, and validity bitmap.
+    pub fn byte_size(&self) -> usize {
+        let (words, _, _) = self.validity.raw_parts();
+        std::mem::size_of::<Self>()
+            + self.offsets.len() * std::mem::size_of::<u32>()
+            + self.data.len()
+            + words.len() * std::mem::size_of::<u64>()
+    }
+
+    /// Zero-copy payload slice over `range`, sharing `Arc<[u8]>` without copying payload bytes.
+    pub fn slice(&self, range: std::ops::Range<usize>) -> Self {
+        let start = range.start.min(self.len());
+        let end = range.end.min(self.len());
+        if start >= end {
+            return Self::empty();
+        }
+        let sliced_offsets: Arc<[u32]> = Arc::from(&self.offsets[start..=end]);
+        let sliced_validity = self.validity.slice_range(start..end);
+        Self {
+            offsets: sliced_offsets,
+            data: Arc::clone(&self.data),
+            validity: sliced_validity,
+        }
+    }
+
+    /// Rebase offsets to start at `0` and shrink `data` to the exact referenced window.
+    pub fn compact(&self) -> Self {
+        if self.is_empty() {
+            return Self::empty();
+        }
+        let base = self.offsets[0];
+        let end = *self.offsets.last().unwrap() as usize;
+        if base == 0 && end == self.data.len() {
+            return self.clone();
+        }
+        let offsets: Arc<[u32]> = self.offsets.iter().map(|&o| o - base).collect();
+        let data: Arc<[u8]> = Arc::from(&self.data[base as usize..end]);
+        Self {
+            offsets,
+            data,
+            validity: self.validity.clone(),
+        }
+    }
+
+    /// Gather rows at `indices` into a new dense `BinaryColumn`.
+    pub fn gather(&self, indices: &[u32]) -> Result<Self, Error> {
+        let mut builder =
+            BinaryColumnBuilder::with_capacity(indices.len(), indices.len().saturating_mul(8));
+        for &idx in indices {
+            builder.push(self.get(idx as usize))?;
+        }
+        Ok(builder.finish())
+    }
+
+    /// Concatenate multiple `BinaryColumn` chunks into one contiguous `BinaryColumn`.
+    pub fn concat(chunks: &[&Self]) -> Result<Self, Error> {
+        let total_rows: usize = chunks.iter().map(|c| c.len()).sum();
+        let total_bytes: usize = chunks.iter().map(|c| c.referenced_data_bytes()).sum();
+        u32::try_from(total_bytes)
+            .map_err(|_| Error::resource_limit("binary column concat exceeds u32::MAX bytes"))?;
+        let mut offsets = Vec::with_capacity(total_rows + 1);
+        offsets.push(0u32);
+        let mut data = Vec::with_capacity(total_bytes);
+        let mut validity = Validity::default();
+        for &chunk in chunks {
+            if chunk.is_empty() {
+                continue;
+            }
+            let base = chunk.offsets[0] as usize;
+            let end = *chunk.offsets.last().unwrap() as usize;
+            let cur_data_base = data.len() as u32;
+            data.extend_from_slice(&chunk.data[base..end]);
+            for &off in &chunk.offsets[1..] {
+                offsets.push(cur_data_base + (off - chunk.offsets[0]));
+            }
+            validity.extend(&chunk.validity);
+        }
+        Ok(Self {
+            offsets: offsets.into(),
+            data: data.into(),
+            validity,
+        })
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = Option<&[u8]>> + '_ {
+        (0..self.len()).map(move |i| self.get(i))
+    }
+
+    /// Checksummed wire serialization (`LBIN\x01` + offsets + data + validity + CRC32C).
+    pub fn to_wire_bytes(&self) -> Vec<u8> {
+        let compact = self.compact();
+        let (words, vlen, vnulls) = compact.validity.raw_parts();
+        let mut out = Vec::with_capacity(32 + compact.byte_size());
+        out.extend_from_slice(BINARY_COL_WIRE_MAGIC);
+        out.extend_from_slice(&(vlen as u32).to_le_bytes());
+        out.extend_from_slice(&(vnulls as u32).to_le_bytes());
+        out.extend_from_slice(&(words.len() as u32).to_le_bytes());
+        for &w in words {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        for &off in compact.offsets.iter() {
+            out.extend_from_slice(&off.to_le_bytes());
+        }
+        out.extend_from_slice(&(compact.data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&compact.data);
+        let crc = crate::crc::hardware_crc32c(&out);
+        out.extend_from_slice(&crc.to_le_bytes());
+        out
+    }
+
+    /// Decode a `BinaryColumn` from bytes written by [`Self::to_wire_bytes`].
+    pub fn from_wire_bytes(bytes: &[u8]) -> Result<Self, Error> {
+        if bytes.len() < BINARY_COL_WIRE_MAGIC.len() + 16 + 4 {
+            return Err(Error::corrupt("binary column: wire payload truncated"));
+        }
+        if &bytes[..BINARY_COL_WIRE_MAGIC.len()] != BINARY_COL_WIRE_MAGIC {
+            return Err(Error::corrupt("binary column: bad wire magic"));
+        }
+        let payload_end = bytes.len() - 4;
+        let want_crc = u32::from_le_bytes(bytes[payload_end..].try_into().unwrap());
+        let got_crc = crate::crc::hardware_crc32c(&bytes[..payload_end]);
+        if want_crc != got_crc {
+            return Err(Error::corrupt("binary column: wire CRC32C mismatch"));
+        }
+        let mut cur = &bytes[BINARY_COL_WIRE_MAGIC.len()..payload_end];
+        let vlen = read_u32_le(&mut cur)? as usize;
+        let vnulls = read_u32_le(&mut cur)? as usize;
+        let word_count = read_u32_le(&mut cur)? as usize;
+        let word_bytes = word_count
+            .checked_mul(8)
+            .ok_or_else(|| Error::corrupt("binary column: validity word overflow"))?;
+        let raw_words = read_slice(&mut cur, word_bytes)?;
+        let words: Vec<u64> = raw_words
+            .chunks_exact(8)
+            .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let validity = Validity::from_raw_parts(words, vlen, vnulls)?;
+        let off_count = vlen
+            .checked_add(1)
+            .ok_or_else(|| Error::corrupt("binary column: offsets count overflow"))?;
+        let off_bytes = off_count
+            .checked_mul(4)
+            .ok_or_else(|| Error::corrupt("binary column: offsets byte overflow"))?;
+        let raw_offs = read_slice(&mut cur, off_bytes)?;
+        let offsets: Arc<[u32]> = raw_offs
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let data_len = read_u32_le(&mut cur)? as usize;
+        let raw_data = read_slice(&mut cur, data_len)?;
+        if !cur.is_empty() {
+            return Err(Error::corrupt("binary column: trailing wire bytes"));
+        }
+        Self::from_raw_parts(offsets, Arc::from(raw_data), validity)
+    }
+}
+
+/// Incremental builder for [`BinaryColumn`] (`LIN-0691`).
+#[derive(Debug, Default)]
+pub struct BinaryColumnBuilder {
+    offsets: Vec<u32>,
+    data: Vec<u8>,
+    validity: Validity,
+}
+
+impl BinaryColumnBuilder {
+    pub fn new() -> Self {
+        Self::with_capacity(0, 0)
+    }
+
+    pub fn with_capacity(row_cap: usize, byte_cap: usize) -> Self {
+        let mut offsets = Vec::with_capacity(row_cap + 1);
+        offsets.push(0);
+        Self {
+            offsets,
+            data: Vec::with_capacity(byte_cap),
+            validity: Validity::default(),
+        }
+    }
+
+    pub fn push(&mut self, value: Option<&[u8]>) -> Result<(), Error> {
+        match value {
+            Some(bytes) => {
+                let next_len = self
+                    .data
+                    .len()
+                    .checked_add(bytes.len())
+                    .and_then(|n| u32::try_from(n).ok())
+                    .ok_or_else(|| {
+                        Error::resource_limit("binary column exceeds u32::MAX payload bytes")
+                    })?;
+                self.data.extend_from_slice(bytes);
+                self.offsets.push(next_len);
+                self.validity.push(true);
+            }
+            None => {
+                self.offsets.push(self.data.len() as u32);
+                self.validity.push(false);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn finish(self) -> BinaryColumn {
+        BinaryColumn {
+            offsets: self.offsets.into(),
+            data: self.data.into(),
+            validity: self.validity,
+        }
+    }
+}
+
+/// Extension trait integrating [`BinaryColumn`] seamlessly with [`RecordBatch`] (`LIN-0691`)
+/// for schema-aligned binary column attachment, extraction, slicing, and batch concatenation.
+pub trait BinaryRecordBatchExt {
+    /// Encode and append a named [`BinaryColumn`] onto this [`RecordBatch`] (matching row count).
+    fn with_binary_column(self, name: impl Into<String>, col: &BinaryColumn)
+        -> Result<RecordBatch, Error>;
+    /// Extract a [`BinaryColumn`] stored in column `name` of this [`RecordBatch`].
+    fn binary_column(&self, name: &str) -> Result<BinaryColumn, Error>;
+    /// Slice rows `[range.start..range.end]` across every column of this [`RecordBatch`].
+    fn slice_rows(&self, range: std::ops::Range<usize>) -> RecordBatch;
+    /// Concatenate multiple schema-compatible [`RecordBatch`] chunks into one batch.
+    fn concat_batches(batches: &[&RecordBatch]) -> Result<RecordBatch, Error>;
+}
+
+const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+
+fn encode_bcol_hex(bytes: &[u8], out: &mut String) {
+    out.clear();
+    out.reserve(bytes.len() * 2 + 2);
+    out.push_str("\\x");
+    for &b in bytes {
+        out.push(HEX_DIGITS[(b >> 4) as usize] as char);
+        out.push(HEX_DIGITS[(b & 0x0f) as usize] as char);
+    }
+}
+
+fn decode_bcol_hex(s: &str) -> Result<Vec<u8>, Error> {
+    let hex = s.strip_prefix("\\x").unwrap_or(s);
+    if hex.len() % 2 != 0 {
+        return Err(Error::corrupt("binary column: odd hex string length"));
+    }
+    let raw = hex.as_bytes();
+    let mut out = Vec::with_capacity(raw.len() / 2);
+    for pair in raw.chunks_exact(2) {
+        let nibble = |b: u8| -> Result<u8, Error> {
+            match b {
+                b'0'..=b'9' => Ok(b - b'0'),
+                b'a'..=b'f' => Ok(b - b'a' + 10),
+                b'A'..=b'F' => Ok(b - b'A' + 10),
+                _ => Err(Error::corrupt("binary column: invalid hex digit")),
+            }
+        };
+        out.push((nibble(pair[0])? << 4) | nibble(pair[1])?);
+    }
+    Ok(out)
+}
+
+impl BinaryRecordBatchExt for RecordBatch {
+    fn with_binary_column(
+        mut self,
+        name: impl Into<String>,
+        col: &BinaryColumn,
+    ) -> Result<RecordBatch, Error> {
+        if !self.cols.is_empty() && self.n() != col.len() {
+            return Err(Error::runtime(format!(
+                "binary column row count {} != batch row count {}",
+                col.len(),
+                self.n()
+            )));
+        }
+        let mut hex_col = Column::new_text_with_capacity(
+            col.len(),
+            col.referenced_data_bytes().saturating_mul(2) + col.len() * 2,
+        );
+        let mut scratch = String::new();
+        for item in col.iter() {
+            match (&mut hex_col, item) {
+                (
+                    Column::Text {
+                        offsets,
+                        data,
+                        valid,
+                    },
+                    Some(bytes),
+                ) => {
+                    encode_bcol_hex(bytes, &mut scratch);
+                    data.extend_from_slice(scratch.as_bytes());
+                    offsets.push(data.len() as u32);
+                    valid.push(true);
+                }
+                (
+                    Column::Text {
+                        offsets,
+                        data,
+                        valid,
+                    },
+                    None,
+                ) => {
+                    offsets.push(data.len() as u32);
+                    valid.push(false);
+                }
+                _ => unreachable!(),
+            }
+        }
+        let mut names = self.names.to_vec();
+        names.push(name.into());
+        self.names = names.into();
+        self.cols.push(hex_col);
+        Ok(self)
+    }
+
+    fn binary_column(&self, name: &str) -> Result<BinaryColumn, Error> {
+        let idx = self
+            .names
+            .iter()
+            .position(|n| n == name)
+            .ok_or_else(|| Error::not_found(format!("column `{name}` not found in batch")))?;
+        let col = &self.cols[idx];
+        let mut builder = BinaryColumnBuilder::with_capacity(col.len(), col.len() * 8);
+        for i in 0..col.len() {
+            if col.is_null(i) {
+                builder.push(None)?;
+            } else if let Some(s) = col.text_at(i) {
+                let decoded = decode_bcol_hex(s)?;
+                builder.push(Some(&decoded))?;
+            } else {
+                return Err(Error::check(format!(
+                    "column `{name}` does not contain encoded binary data"
+                )));
+            }
+        }
+        Ok(builder.finish())
+    }
+
+    fn slice_rows(&self, range: std::ops::Range<usize>) -> RecordBatch {
+        let start = range.start.min(self.n());
+        let end = range.end.min(self.n());
+        if start >= end {
+            return RecordBatch::empty(Arc::clone(&self.names));
+        }
+        let indices: Vec<u32> = (start as u32..end as u32).collect();
+        self.filter_indices(&indices)
+    }
+
+    fn concat_batches(batches: &[&RecordBatch]) -> Result<RecordBatch, Error> {
+        let Some(&first) = batches.first() else {
+            return Ok(RecordBatch::empty(Arc::<[String]>::from([])));
+        };
+        let names = Arc::clone(&first.names);
+        for &b in &batches[1..] {
+            if b.names != names {
+                return Err(Error::check("concat_batches: schema column names mismatch"));
+            }
+        }
+        let total_rows: usize = batches.iter().map(|b| b.n()).sum();
+        let mut out = RecordBatch::with_capacity(names, total_rows);
+        for &b in batches {
+            let n = b.n();
+            for (dst, src) in out.cols.iter_mut().zip(b.cols.iter()) {
+                for i in 0..n {
+                    dst.push(src.get(i));
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
