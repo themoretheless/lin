@@ -39,7 +39,7 @@ ALLOWED_LICENSE_TOKENS = {
 
 
 def run_cmd(cmd: list[str], cwd: Path) -> str:
-    proc = subprocess.run(cmd, cwd=cwd, check=True, capture_output=True, text=True)
+    proc = subprocess.run(cmd, cwd=cwd, check=True, capture_output=True, encoding="utf-8")
     return proc.stdout.strip()
 
 
