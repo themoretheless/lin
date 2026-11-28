@@ -1915,6 +1915,7 @@ fn cold_filter_zone_skipping_matches_in_memory() {
     assert_eq!(cold.cluster_key("orders").as_deref(), Some("total"));
     assert!(cold.store.is_disk_backed("orders"));
     cold.close().unwrap();
+    drop(cold); // Release mapped segments before corrupting their files.
 
     // Zone maps are persisted with the segment; a damaged file must be ignored (the engine
     // recomputes the statistics from the column), never trusted.
