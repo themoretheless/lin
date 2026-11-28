@@ -6,7 +6,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::ast::{CmpOp, Field, Pred, Query, Source, Step, Value};
 use crate::batch::{Column, RecordBatch};
 use crate::error::Error;
-use crate::store::{Cell, Row, acquire_row};
+use crate::store::{Cell, Row};
 use crate::window::WindowFunction;
 
 use super::agg::{cell_key, cell_key_ref};
@@ -412,53 +412,6 @@ pub(crate) fn build_right_probe<'a>(
         probe.insert(id, cells);
     }
     probe
-}
-
-pub(crate) fn emit_join_row(left: &Row, right: Option<&[Cell]>, plan: &[JoinFieldPlan]) -> Row {
-    let mut out = acquire_row();
-    for p in plan {
-        match p {
-            JoinFieldPlan::Left(k) => {
-                let cell = left
-                    .get(k)
-                    .map(Cell::clone_for_borrow)
-                    .unwrap_or(Cell::Null);
-                out.insert(k.as_str(), cell);
-            }
-            JoinFieldPlan::Right { out: k, idx } => {
-                let cell = right
-                    .and_then(|r| r.get(*idx))
-                    .map(Cell::clone_for_borrow)
-                    .unwrap_or(Cell::Null);
-                out.insert(k.as_str(), cell);
-            }
-        }
-    }
-    out
-}
-
-/// Project join output without building a full merged left∪right map.
-pub(crate) fn project_join_fields(
-    left: &Row,
-    right: Option<&Row>,
-    right_col: &str,
-    fields: &[String],
-) -> Row {
-    let mut out = acquire_row();
-    for f in fields {
-        let cell = if let Some(rest) = f.strip_prefix(right_col).and_then(|s| s.strip_prefix('.')) {
-            right
-                .and_then(|r| r.get(rest))
-                .map(Cell::clone_for_borrow)
-                .unwrap_or(Cell::Null)
-        } else {
-            left.get(f)
-                .map(Cell::clone_for_borrow)
-                .unwrap_or(Cell::Null)
-        };
-        out.insert(f.as_str(), cell);
-    }
-    out
 }
 
 impl Db {
