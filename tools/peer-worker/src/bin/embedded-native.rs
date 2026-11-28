@@ -43,18 +43,22 @@ fn main() -> Result<()> {
                 db.run("index docs [wing, ts]")?;
                 start = Instant::now();
                 let names = ["id", "uri", "wing", "title", "ts", "body", "layer"].map(String::from);
-                let mut batch = RecordBatch::with_capacity(names.to_vec(), n);
-                for (id, uri, wing, title, ts, body) in &rows {
-                    batch.push_cells([
-                        Cell::from(id.as_str()),
-                        Cell::from(uri.as_str()),
-                        Cell::from(wing.as_str()),
-                        Cell::from(title.as_str()),
-                        Cell::Time(*ts),
-                        Cell::from(body.as_str()),
-                        Cell::from("wiki"),
-                    ]);
+                let mut timestamps = lin::Column::with_capacity(n);
+                for row in &rows {
+                    timestamps.push(Cell::Time(row.4));
                 }
+                let batch = RecordBatch {
+                    names: names.into(),
+                    cols: vec![
+                        lin::Column::from_strs(rows.iter().map(|r| Some(r.0.as_str()))),
+                        lin::Column::from_strs(rows.iter().map(|r| Some(r.1.as_str()))),
+                        lin::Column::from_strs(rows.iter().map(|r| Some(r.2.as_str()))),
+                        lin::Column::from_strs(rows.iter().map(|r| Some(r.3.as_str()))),
+                        timestamps,
+                        lin::Column::from_strs(rows.iter().map(|r| Some(r.5.as_str()))),
+                        lin::Column::from_strs(std::iter::repeat_n(Some("wiki"), n)),
+                    ],
+                };
                 let prepared = start.elapsed();
                 let done = db.insert_batch("docs", &batch)?;
                 elapsed = start.elapsed();

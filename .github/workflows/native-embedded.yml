@@ -2,7 +2,7 @@ name: Compare native embedded Rust clients
 
 on:
   push:
-    branches: [codex/batch-text-probe-once]
+    branches: [codex/column-input-native]
 
 permissions:
   contents: read
@@ -36,10 +36,10 @@ jobs:
             dpkg-deb -x "$RUNNER_TEMP"/libgoogle-perftools-dev_*.deb "$RUNNER_TEMP/perftools"
             link=(-C link-arg=-Wl,-u,tc_malloc -C "link-arg=$RUNNER_TEMP/perftools/usr/lib/x86_64-linux-gnu/libtcmalloc_minimal.a" -C link-arg=-lstdc++)
           fi
-          git restore --source=bfaf89106 -- src/exec/mod.rs
+          git restore --source=285721913 -- tools/peer-worker/src/bin/embedded-native.rs
           cargo rustc --no-default-features --features lin/wal-delta-trial --locked --release -p lin-peer-worker --bin embedded-native -- "${link[@]}"
           cp target/release/embedded-native target/release/control
-          git restore src/exec/mod.rs
+          git restore tools/peer-worker/src/bin/embedded-native.rs
           cargo rustc --no-default-features --features lin/wal-delta-trial --locked --release -p lin-peer-worker --bin embedded-native -- "${link[@]}"
           for n in 1000 10000; do
             for worker in control embedded-native; do
