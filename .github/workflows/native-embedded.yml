@@ -2,7 +2,7 @@ name: Compare native embedded Rust clients
 
 on:
   push:
-    branches: [codex/paired-native-insert-boundaries]
+    branches: [codex/batch-text-probe-once]
 
 permissions:
   contents: read
@@ -36,13 +36,23 @@ jobs:
             dpkg-deb -x "$RUNNER_TEMP"/libgoogle-perftools-dev_*.deb "$RUNNER_TEMP/perftools"
             link=(-C link-arg=-Wl,-u,tc_malloc -C "link-arg=$RUNNER_TEMP/perftools/usr/lib/x86_64-linux-gnu/libtcmalloc_minimal.a" -C link-arg=-lstdc++)
           fi
+          git restore --source=bfaf89106 -- src/exec/mod.rs
           cargo rustc --no-default-features --features lin/wal-delta-trial --locked --release -p lin-peer-worker --bin embedded-native -- "${link[@]}"
+          cp target/release/embedded-native target/release/control
+          git restore src/exec/mod.rs
+          cargo rustc --no-default-features --features lin/wal-delta-trial --locked --release -p lin-peer-worker --bin embedded-native -- "${link[@]}"
+          for n in 1000 10000; do
+            for worker in control embedded-native; do
+              LIN_BENCH_EXPORT_WAL="$RUNNER_TEMP/$worker-$n" target/release/$worker lin-wal "$n" 1 "$(mktemp -d)"
+            done
+            cmp "$RUNNER_TEMP/control-$n" "$RUNNER_TEMP/embedded-native-$n"
+          done
           lscpu > cpu.txt
-          python3 scripts/paired-insert-boundaries.py
+          python3 scripts/text-probe-ab.py
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: native-embedded-${{ matrix.runner }}
           path: |
             cpu.txt
-            paired-boundaries.json
+            text-probe-results.json
