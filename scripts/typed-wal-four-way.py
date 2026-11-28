@@ -7,8 +7,8 @@ from tempfile import TemporaryDirectory
 
 workers = {
     "baseline": ("typed-baseline", "lin-wal"),
-    "caller": ("typed-two-pass", "lin-wal"),
-    "chunk256": ("embedded-native", "lin-wal"),
+    "chunk256": ("typed-two-pass", "lin-wal"),
+    "avx2": ("embedded-native", "lin-wal"),
     "sqlite": ("embedded-native", "sqlite"),
 }
 orders = list(permutations(workers))

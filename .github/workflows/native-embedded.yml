@@ -2,7 +2,7 @@ name: Compare native embedded Rust clients
 
 on:
   push:
-    branches: [codex/caller-wal-chunk-256]
+    branches: [codex/wal-parallel-avx2-256]
 
 permissions:
   contents: read
@@ -52,6 +52,7 @@ jobs:
           for n in 1000 10000; do
             LIN_BENCH_EXPORT_WAL="$RUNNER_TEMP/wal-$n" target/release/embedded-native lin-wal "$n" 1 "$(mktemp -d)"
             LIN_BENCH_EXPORT_WAL="$RUNNER_TEMP/scalar-$n" target/release/typed-two-pass lin-wal "$n" 1 "$(mktemp -d)"
+            cmp "$RUNNER_TEMP/wal-$n" "$RUNNER_TEMP/scalar-$n"
           done
           python3 - <<'PYCODE'
           import os

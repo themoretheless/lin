@@ -1524,6 +1524,11 @@ pub(super) fn append_sparse_rows_range(
             _ => None,
         }
     });
+    #[cfg(target_arch = "x86_64")]
+    if rows.len() >= 4096 && std::arch::is_x86_feature_detected!("avx2") {
+        // The runtime check covers the AVX2 loads in the full-width blocks.
+        return unsafe { append_sparse_iter_avx2::<true>(iter, buf) };
+    }
     append_sparse_iter_serial(iter, buf)
 }
 
