@@ -2314,7 +2314,7 @@ pub(crate) fn build_batch_insert_rows(
     };
 
     let build_range = |start: usize, end: usize| -> Vec<Row> {
-        let mut out = Vec::with_capacity(if start == 0 { n } else { end - start });
+        let mut out = Vec::with_capacity(end - start);
         let mut fill_with = |mut embed_batch: Option<&mut crate::embed::HashingBatch<'_>>| {
             for i in start..end {
                 let mut emb_vec = embed_batch.as_deref_mut().map(|eb| {
@@ -2383,20 +2383,17 @@ pub(crate) fn build_batch_insert_rows(
             });
             #[cfg(target_arch = "aarch64")]
             let chunks: Vec<Vec<Row>> = std::thread::scope(|scope| {
-                let last_start = (n - 1) / chunk_size * chunk_size;
                 let mut handles = Vec::with_capacity(threads - 1);
-                for start in (0..last_start).step_by(chunk_size) {
-                    handles.push(scope.spawn(move || build_range(start, start + chunk_size)));
+                for start in (chunk_size..n).step_by(chunk_size) {
+                    let end = (start + chunk_size).min(n);
+                    handles.push(scope.spawn(move || build_range(start, end)));
                 }
-                let last = build_range(last_start, n);
-                handles
-                    .into_iter()
-                    .map(|h| h.join().unwrap())
-                    .chain(std::iter::once(last))
+                let first = build_range(0, chunk_size);
+                std::iter::once(first)
+                    .chain(handles.into_iter().map(|handle| handle.join().unwrap()))
                     .collect()
             });
-            let mut chunks = chunks.into_iter();
-            let mut out = chunks.next().expect("parallel insert has a first chunk");
+            let mut out = Vec::with_capacity(n);
             for chunk in chunks {
                 out.extend(chunk);
             }
