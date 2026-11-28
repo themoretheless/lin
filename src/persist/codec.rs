@@ -2047,9 +2047,7 @@ fn encode_insert_rows_direct_at(
                             if emb.is_empty() {
                                 has_empty = true;
                             }
-                            dense = dense.saturating_add(
-                                4usize.saturating_add(emb.len().saturating_mul(4)),
-                            );
+                            dense = dense.checked_add(4usize.checked_add(emb.len().checked_mul(4)?)?)?;
                         }
                         _ => return None,
                     }
@@ -2129,16 +2127,12 @@ fn encode_insert_rows_direct_at(
                         let storage = rows
                             .len()
                             .checked_mul(std::mem::size_of::<Option<Vec<f32>>>())?;
-                        let mut next_decoded = sparse_decoded_bytes.checked_add(storage)?;
-                        for r in rows {
-                            if let Cell::Vec(emb) = &r.cells_slice()[fi] {
-                                let bytes = emb.len().checked_mul(4)?;
-                                next_decoded = next_decoded
-                                    .checked_add(bytes)
-                                    .filter(|&b| b <= MAX_SPARSE_DECODED_BYTES)?;
-                            }
-                        }
-                        sparse_decoded_bytes = next_decoded;
+                        // Dense size includes one four-byte dimension per row.
+                        let float_bytes = dense.checked_sub(rows.len().checked_mul(4)?)?;
+                        sparse_decoded_bytes = sparse_decoded_bytes
+                            .checked_add(storage)?
+                            .checked_add(float_bytes)
+                            .filter(|&bytes| bytes <= MAX_SPARSE_DECODED_BYTES)?;
                         sparse_codec = true;
                         dictionary_codec |= used_dict;
                         wrote_sparse = true;

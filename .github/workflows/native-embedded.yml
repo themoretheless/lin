@@ -2,7 +2,7 @@ name: Compare native embedded Rust clients
 
 on:
   push:
-    branches: [codex/merged-main-native-sqlite]
+    branches: [codex/reuse-vector-byte-count]
 
 permissions:
   contents: read
@@ -36,7 +36,7 @@ jobs:
             dpkg-deb -x "$RUNNER_TEMP"/libgoogle-perftools-dev_*.deb "$RUNNER_TEMP/perftools"
             link=(-C link-arg=-Wl,-u,tc_malloc -C "link-arg=$RUNNER_TEMP/perftools/usr/lib/x86_64-linux-gnu/libtcmalloc_minimal.a" -C link-arg=-lstdc++)
           fi
-          git restore --source=a5d8d37ee -- src Cargo.toml
+          git restore --source=5e7f2a545 -- src Cargo.toml
           cargo rustc --no-default-features --locked --release -p lin-peer-worker --bin embedded-native -- "${link[@]}"
           cp target/release/embedded-native target/release/control
           git restore src Cargo.toml
