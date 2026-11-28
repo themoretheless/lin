@@ -23,6 +23,9 @@ for pair in range(24):
             assert first > 0 and second > 0
             times[mode] = dict(total=total, first=first, second=second)
             if mode == "lin-wal":
+                label, check, build, prepare, execute = lines.pop().split()
+                assert label == "rows"
+                times[mode].update(check=int(check), build=int(build), prepare=int(prepare), execute=int(execute))
                 tag, dispatch, indexes, wait = lines.pop().split()
                 assert tag == "overlap"
                 times[mode].update(dispatch=int(dispatch), indexes=int(indexes), wait=int(wait))
