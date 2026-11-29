@@ -3682,7 +3682,36 @@ fn partition_into(
             });
         }
 
-        if left_len >= 32_768 && max_needed.is_none_or(|lim| lim >= 4096) {
+        if !need_filter && left_len >= 4096
+            && let JoinLeftSource::Idxs(indices) = &source
+            && (2..=4).contains(&names.len())
+            && std::thread::available_parallelism().is_ok_and(|n| n.get() >= names.len())
+        {
+            let indices = &indices[..left_len];
+            let gather = |name: &str| {
+                let mut slot = crate::store::row::FieldSlot::new(name);
+                let mut column = Column::with_capacity(indices.len());
+                for &index in indices {
+                    if let Some(row) = col_rows.get(index) {
+                        column.push(slot.get(row).map(Cell::clone_for_borrow).unwrap_or(Cell::Null));
+                    }
+                }
+                column
+            };
+            let cols = std::thread::scope(|scope| {
+                let workers: Vec<_> = names[1..].iter()
+                    .map(|name| scope.spawn(move || gather(name)))
+                    .collect();
+                std::iter::once(gather(&names[0]))
+                    .chain(workers.into_iter().map(|w| w.join().unwrap()))
+                    .collect()
+            });
+            let mut batch = RecordBatch { names: names_arc, cols };
+            finish_batch(&mut batch, skip_n, explicit_take);
+            return Some(batch);
+        }
+
+        if left_len >= 65_536 && max_needed.is_none_or(|lim| lim >= 4096) {
             let threads = std::thread::available_parallelism()
                 .map(|p| p.get())
                 .unwrap_or(1)
