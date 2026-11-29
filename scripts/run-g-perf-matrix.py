@@ -48,13 +48,14 @@ def sha256_file(path: Path) -> str | None:
     return h.hexdigest()
 
 
-def check_no_stray_compilers(wait_seconds: float = 5.0, ignore: bool = False) -> list[str]:
-    """Ensure no concurrent `rustc` or `cargo` compiler process contaminates measurements."""
+def check_no_stray_compilers(wait_seconds: float = 300.0, ignore: bool = False) -> list[str]:
+    """Ensure no concurrent compiler/linker process contaminates measurements (`LIN-0031`)."""
     if ignore:
         return []
     deadline = time.monotonic() + max(0.0, wait_seconds)
     offending: list[str] = []
     my_pid = os.getpid()
+    waited_logged = False
     while True:
         offending.clear()
         try:
@@ -71,13 +72,16 @@ def check_no_stray_compilers(wait_seconds: float = 5.0, ignore: bool = False) ->
                 if pid == my_pid:
                     continue
                 exe_name = Path(comm).name.lower()
-                if exe_name in ("rustc", "cargo"):
+                if exe_name in ("rustc", "cargo", "cc1", "cc1plus", "clang", "ld", "lld", "rust-lld"):
                     offending.append(f"{pid}:{exe_name}")
         except Exception:
             return []
         if not offending or time.monotonic() >= deadline:
             break
-        time.sleep(0.25)
+        if not waited_logged:
+            print(f"[LIN-0031] Waiting for active host compilers to finish: {', '.join(offending[:5])}", flush=True)
+            waited_logged = True
+        time.sleep(1.0)
     if offending:
         raise RuntimeError(
             "Refusing to start G-PERF timing while stray compiler processes are active: "
@@ -328,7 +332,7 @@ def run_worker_matrix(
     observations: list[dict[str, Any]] = []
     for series in range(1, series_count + 1):
         for pair in range(pairs_count):
-            check_no_stray_compilers(wait_seconds=2.0, ignore=ignore_compilers)
+            check_no_stray_compilers(wait_seconds=300.0, ignore=ignore_compilers)
             arms = ["baseline", "candidate"] if pair % 2 == 0 else ["candidate", "baseline"]
             for arm in arms:
                 cmd = [
@@ -457,7 +461,7 @@ def run_d01_study(
 
     if peer_bench_bin.is_file():
         for s in range(1, series_count + 1):
-            check_no_stray_compilers(wait_seconds=2.0, ignore=ignore_compilers)
+            check_no_stray_compilers(wait_seconds=300.0, ignore=ignore_compilers)
             read_out = d01_root / f"read-series-{s}"
             py_exe = peer_python_exe()
             cmd_read = [
@@ -847,7 +851,7 @@ def main() -> int:
     if args.prebuild:
         prebuild_targets()
 
-    check_no_stray_compilers(wait_seconds=5.0, ignore=args.ignore_stray_compilers)
+    check_no_stray_compilers(wait_seconds=300.0, ignore=args.ignore_stray_compilers)
 
     out_dir = args.output_dir.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)

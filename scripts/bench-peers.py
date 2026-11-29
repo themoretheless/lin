@@ -106,12 +106,21 @@ def host_rusage_snapshot(pid=None):
     return steady_rss, peak_rss, cpu_ns
 
 
-def detect_background_compilation():
+def detect_background_compilation(wait_quiet_sec=120.0):
     """Scan active host processes for running compilers/linkers (`LIN-0031`)."""
     fake_ps = os.environ.get("_LIN_BENCH_FAKE_PS_OUTPUT")
     if fake_ps is not None:
-        raw = fake_ps
-    else:
+        detected = []
+        for line in fake_ps.splitlines():
+            name = Path(line.strip()).name
+            if name in COMPILER_PROCESS_NAMES:
+                detected.append(name)
+        unique = sorted(set(detected))
+        return {"detected": bool(unique), "processes": unique}
+
+    deadline = time.monotonic() + max(0.0, float(wait_quiet_sec))
+    unique = []
+    while True:
         raw = ""
         for cmd in [["ps", "-axo", "comm"], ["ps", "-eo", "comm"]]:
             try:
@@ -121,12 +130,15 @@ def detect_background_compilation():
                 break
             except Exception:
                 continue
-    detected = []
-    for line in raw.splitlines():
-        name = Path(line.strip()).name
-        if name in COMPILER_PROCESS_NAMES:
-            detected.append(name)
-    unique = sorted(set(detected))
+        detected = [
+            Path(line.strip()).name
+            for line in raw.splitlines()
+            if Path(line.strip()).name in COMPILER_PROCESS_NAMES
+        ]
+        unique = sorted(set(detected))
+        if not unique or time.monotonic() >= deadline:
+            break
+        time.sleep(1.0)
     return {"detected": bool(unique), "processes": unique}
 
 
