@@ -29,6 +29,9 @@ for pair in range(24):
                 tag, dispatch, indexes, wait = lines.pop().split()
                 assert tag == "overlap"
                 times[mode].update(dispatch=int(dispatch), indexes=int(indexes), wait=int(wait))
+                tag, gather, row_bytes = lines.pop().split()
+                assert tag == "gather"
+                times[mode].update(gather=int(gather), row_bytes=int(row_bytes))
             assert not lines
         results.append(dict(pair=pair, size=size, order=order, ns=times))
 Path("paired-boundaries.json").write_text(json.dumps(results))

@@ -2400,10 +2400,12 @@ pub(crate) fn build_batch_insert_rows(
                     .chain(std::iter::once(last))
                     .collect()
             });
+            let gather_start = std::time::Instant::now();
             let mut out = Vec::with_capacity(n);
             for chunk in chunks {
                 out.extend(chunk);
             }
+            eprintln!("gather {} {}", gather_start.elapsed().as_nanos(), std::mem::size_of::<Row>());
             out
         } else {
             build_range(0, n)
