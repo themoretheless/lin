@@ -356,6 +356,32 @@ pub(super) fn swap_push_at<T: Clone>(v: &mut Vec<T>, p: usize, len: usize, value
     }
 }
 
+/// Largest recycled `{id, title}` result checked by the fused single pass.
+const FUSED_REFILL_MAX_ROWS: usize = 65_536;
+
+/// Makes `row` exactly `{id, title}` for the given column values, touching only what
+/// differs. Shapes are interned, so one pointer compare stands for the field names.
+#[inline]
+fn refill_id_title_row(
+    row: &mut Row,
+    id: &Arc<str>,
+    title: &Arc<str>,
+    shape: &Arc<super::RowShape>,
+) {
+    if row.shape().is_some_and(|s| Arc::ptr_eq(s, shape))
+        && let [v1, v2] = row.cells_mut()
+    {
+        if !matches!(v1, Cell::Text(a) if Arc::ptr_eq(a, id)) {
+            *v1 = Cell::Text(Arc::clone(id));
+        }
+        if !matches!(v2, Cell::Text(a) if Arc::ptr_eq(a, title)) {
+            *v2 = Cell::Text(Arc::clone(title));
+        }
+        return;
+    }
+    *row = row_id_title(id, title);
+}
+
 impl Store {
     /// Count `docs.title ~ needle` (no group) using columnar titles + memchr.
     pub fn docs_title_contains_count(&self, needle: &str) -> i64 {
@@ -745,6 +771,29 @@ impl Store {
 
         // The pooled vector is only a buffer: it may hold another query's rows or rows the
         // caller edited, so every row is checked against the columns below before returning.
+        //
+        // Small results: one fused pass over the dictionary codes checks the buffer in
+        // place, with no index vector. A buffer of the wrong length falls through to the
+        // general path below, still usable as a buffer.
+        let mut recycled = recycled;
+        if let Some(rows) = recycled.as_mut()
+            && rows.len() < FUSED_REFILL_MAX_ROWS
+        {
+            let shape = super::value::shape_id_title();
+            let mut filled = 0usize;
+            let mut fits = true;
+            for i in memchr::memchr_iter(code, codes) {
+                let Some(row) = rows.get_mut(filled) else {
+                    fits = false;
+                    break;
+                };
+                refill_id_title_row(row, &self.docs_id[i], &self.docs_title[i], shape);
+                filled += 1;
+            }
+            if fits && filled == rows.len() {
+                return recycled;
+            }
+        }
         let max_take = limit.unwrap_or(usize::MAX);
         let mut idxs = Vec::with_capacity(limit.unwrap_or(codes.len() / 2 + 16).min(codes.len()));
         for i in memchr::memchr_iter(code, codes) {

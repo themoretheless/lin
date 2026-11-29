@@ -371,6 +371,9 @@ struct HotSecQueryShard {
     generation: u64,
     entries: FxHashMap<u64, Arc<[Row]>>,
     order: VecDeque<u64>,
+    /// Estimated bytes of each cached result, and their sum.
+    sizes: FxHashMap<u64, usize>,
+    bytes: usize,
     hits: AtomicU64,
     misses: AtomicU64,
 }
@@ -553,6 +556,8 @@ impl HotTierCache {
             if let Ok(mut guard) = s.write() {
                 guard.entries.clear();
                 guard.order.clear();
+                guard.sizes.clear();
+                guard.bytes = 0;
             }
         }
         if let Ok(mut vq) = self.vec_queries.write() {
@@ -576,6 +581,8 @@ impl HotTierCache {
             if let Ok(mut guard) = s.write() {
                 guard.entries.clear();
                 guard.order.clear();
+                guard.sizes.clear();
+                guard.bytes = 0;
             }
         }
         if let Ok(mut vq) = self.vec_queries.write() {
@@ -611,6 +618,8 @@ impl HotTierCache {
             sq.generation = generation;
             sq.entries.clear();
             sq.order.clear();
+            sq.sizes.clear();
+            sq.bytes = 0;
             sq.misses.fetch_add(1, Ordering::Relaxed);
             return None;
         }
@@ -629,6 +638,14 @@ impl HotTierCache {
             return;
         }
         let max_per_shard = 512usize;
+        // Cached query results share the hot tier's byte budget: a quarter of it, split
+        // evenly over the shards. A result that alone exceeds a shard's share is not kept.
+        let budget = self.cfg.max_bytes / 4 / HOT_ROW_SHARDS;
+        let size: usize = res.iter().map(crate::store::row_byte_size).sum::<usize>()
+            + std::mem::size_of_val::<[Row]>(&res);
+        if size > budget {
+            return;
+        }
         let sidx = (qhash as usize) & (HOT_ROW_SHARDS - 1);
         let Ok(mut sq) = self.sec_shards[sidx].write() else {
             return;
@@ -637,16 +654,33 @@ impl HotTierCache {
             sq.generation = generation;
             sq.entries.clear();
             sq.order.clear();
+            sq.sizes.clear();
+            sq.bytes = 0;
         }
-        if !sq.entries.contains_key(&qhash) {
-            while sq.entries.len() >= max_per_shard
-                && let Some(old_k) = sq.order.pop_front()
-            {
-                sq.entries.remove(&old_k);
-            }
+        if let Some(old) = sq.sizes.remove(&qhash) {
+            sq.bytes -= old;
+        } else {
             sq.order.push_back(qhash);
         }
         sq.entries.insert(qhash, res);
+        sq.sizes.insert(qhash, size);
+        sq.bytes += size;
+        // Oldest results go first, by count and by bytes; the one just stored stays.
+        while (sq.entries.len() > max_per_shard || sq.bytes > budget)
+            && let Some(old_k) = sq.order.pop_front()
+        {
+            if old_k == qhash {
+                sq.order.push_back(old_k);
+                if sq.order.len() == 1 {
+                    break;
+                }
+                continue;
+            }
+            sq.entries.remove(&old_k);
+            if let Some(old) = sq.sizes.remove(&old_k) {
+                sq.bytes -= old;
+            }
+        }
     }
 
     pub(super) fn get_vec_query(&self, generation: u64, qhash: u64) -> Option<Arc<[(f32, Row)]>> {

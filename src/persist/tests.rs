@@ -2400,6 +2400,7 @@ mod persistent_encoder_queue_tests {
                 assert!(
                     sender
                         .try_send(EncodeJob {
+                            cpu_budget: None,
                             generation: 1,
                             next_id: 2,
                             collection: "docs".into(),
@@ -2423,6 +2424,7 @@ mod persistent_encoder_queue_tests {
                 2,
                 "docs",
                 rows.clone(),
+                None,
                 false,
                 Vec::new(),
                 0,

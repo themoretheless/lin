@@ -1234,6 +1234,7 @@ impl Db {
             collection,
             built,
             BuiltShape {
+                cpu_budget: None,
                 all_uniform,
                 all_embedded,
                 needs_id,
@@ -1265,6 +1266,7 @@ impl Db {
         caller_wants_rows: bool,
     ) -> Result<(Vec<Row>, Vec<Edge>, Option<crate::persist::PreparedInsert>), Error> {
         let BuiltShape {
+            cpu_budget,
             all_uniform,
             all_embedded,
             needs_id,
@@ -1501,6 +1503,7 @@ impl Db {
                 next_id,
                 collection,
                 shared.clone(),
+                cpu_budget,
                 uniform_keys,
                 bytes,
                 mode,
@@ -2486,12 +2489,16 @@ pub(crate) fn build_batch_insert_rows(
         out
     };
 
+    let mut cpu_budget = None;
     let rows = if n >= 256 && (can_inline_embed || needs_hash || n >= 4096) {
         let min_chunk = if can_inline_embed { 128 } else { 1024 };
         let threads = std::thread::available_parallelism()
             .map(|p| p.get())
-            .unwrap_or(1)
-            .min(8)
+            .unwrap_or(1);
+        if cfg!(target_arch = "aarch64") && n <= 1024 {
+            cpu_budget = std::num::NonZeroU8::new(threads.min(8) as u8);
+        }
+        let threads = threads.min(8)
             .min((n + min_chunk - 1) / min_chunk);
         if threads > 1 {
             #[cfg(not(target_arch = "aarch64"))]
@@ -2499,6 +2506,7 @@ pub(crate) fn build_batch_insert_rows(
             let build_range = &build_range;
             #[cfg(not(target_arch = "aarch64"))]
             let chunks: Vec<Vec<Row>> = std::thread::scope(|scope| {
+                let clock = std::time::Instant::now();
                 let mut handles = Vec::with_capacity(threads);
                 for c in 0..threads {
                     let start = c * chunk_size;
@@ -2506,9 +2514,18 @@ pub(crate) fn build_batch_insert_rows(
                         break;
                     }
                     let end = (start + chunk_size).min(n);
-                    handles.push(scope.spawn(move || build_range(start, end)));
+                    let submitted = clock.elapsed().as_nanos();
+                    handles.push(scope.spawn(move || {
+                        let entered = clock.elapsed().as_nanos();
+                        let rows = build_range(start, end);
+                        (rows, [submitted, entered, clock.elapsed().as_nanos()])
+                    }));
                 }
-                handles.into_iter().map(|h| h.join().unwrap()).collect()
+                let launched = clock.elapsed().as_nanos();
+                let (chunks, spans): (Vec<_>, Vec<_>) = handles.into_iter().map(|h| h.join().unwrap()).unzip();
+                let joined = clock.elapsed().as_nanos();
+                eprintln!("row-spans {launched} {joined} {spans:?}");
+                chunks
             });
             #[cfg(target_arch = "aarch64")]
             let chunks: Vec<Vec<Row>> = std::thread::scope(|scope| {
@@ -2540,6 +2557,7 @@ pub(crate) fn build_batch_insert_rows(
     Some((
         rows,
         BuiltShape {
+            cpu_budget,
             all_uniform: true,
             all_embedded: !needs_embed || can_inline_embed,
             needs_id,
@@ -2572,6 +2590,7 @@ fn cell_lossless_kind(cell: &Cell) -> u8 {
 /// What [`build_insert_rows`] (or a column batch) established about the built rows.
 #[derive(Clone, Copy)]
 pub(crate) struct BuiltShape {
+    pub cpu_budget: Option<std::num::NonZeroU8>,
     /// Every row has the same fields in the same order.
     pub all_uniform: bool,
     /// Every row that needs an embedding already has one.
