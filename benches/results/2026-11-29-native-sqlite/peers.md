@@ -1,4 +1,21 @@
-# Сравнения Lin 095fb24fa на Linux
+# Сравнения Lin с другими движками на Linux
+
+## Где Lin уступает по последним завершённым сериям
+
+В таблице перечислены операции и размеры, для которых есть сопоставимые замеры. Число побед относится к парным наблюдениям внутри указанной серии.
+
+| Движок | Сценарий | Результат Lin |
+|---|---|---|
+| SQLite WAL/FULL | INSERT docs, 1k и 10k, три порядка ключей | На Neoverse-N2 при 1k main уступил на 30,8 мкс при упорядоченных ключах и на 54,8 мкс при перестановке последних двух. На 10k и на EPYC 9V45 при обоих размерах Lin выиграл по всем медианам. [Замеры](https://github.com/themoretheless/lin/actions/runs/46236268310) |
+| pandas | Фильтр по wing, выдача id/title как RecordBatch, Xeon 6975P-C | На 10k документов Lin занял 230,759 мкс против 204,009 мкс, на 100k — 1 704,608 против 207,386 мкс. На 1k Lin быстрее. [Замеры влитой версии](https://github.com/themoretheless/lin/actions/runs/46233929660) |
+| DuckDB Appender | INSERT в памяти, 10k и 100k, EPYC 9V74 и Neoverse-N2 | Lin выиграл 96/96 сравнений первой вставки и агрегированных повторов. [Замеры](https://github.com/themoretheless/lin/actions/runs/46235728621) |
+| PostgreSQL 16.16 | TCP INSERT из общих Rust-кортежей, 1k/10k/100k | 36/36 побед Lin. Минимальный разрыв по медианам — 0,644 мс на 1k. [Замеры](https://github.com/themoretheless/lin/actions/runs/46235842186) |
+| MySQL 8.4.13 | Тот же TCP INSERT | 36/36 побед Lin. [Замеры](https://github.com/themoretheless/lin/actions/runs/46235842186) |
+| MongoDB 8.3.17 | Тот же TCP INSERT, один узел с журналированием | 36/36 побед Lin. [Замеры](https://github.com/themoretheless/lin/actions/runs/46235842186) |
+| SQL Server | TCP INSERT из общих Rust-кортежей | Результаты сохраняются в зашифрованном артефакте. [Прогон](https://github.com/themoretheless/lin/actions/runs/46237526548) |
+| Kusto | Пропущен по решению пользователя | Сравнительных данных в этой серии нет. |
+
+Далее приведены исторические серии, включая первоначальную ревизию 095fb24fa, и эксперименты с последующими версиями.
 
 ## Пакетный INSERT через TCP
 
