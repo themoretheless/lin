@@ -2282,7 +2282,6 @@ pub(crate) fn build_batch_insert_rows(
         Col(usize),
         Hash(usize),
         Embed,
-        Text(usize),
     }
     let mut slots: smallvec::SmallVec<[BatchSlot; 32]> = smallvec::SmallVec::with_capacity(width);
     for target in shape.names() {
@@ -2291,13 +2290,7 @@ pub(crate) fn build_batch_insert_rows(
         } else if target == "embedding" && can_inline_embed {
             slots.push(BatchSlot::Embed);
         } else {
-            let col = find_col(target)?;
-            let cached = [title_idx, body_idx, snippet_idx].iter().position(|idx| *idx == Some(col));
-            if can_inline_embed && matches!(batch.cols[col], Column::Text { .. }) && let Some(index) = cached {
-                slots.push(BatchSlot::Text(index));
-            } else {
-                slots.push(BatchSlot::Col(col));
-            }
+            slots.push(BatchSlot::Col(find_col(target)?));
         }
     }
 
@@ -2324,18 +2317,18 @@ pub(crate) fn build_batch_insert_rows(
         let mut out = Vec::with_capacity(end - start);
         let mut fill_with = |mut embed_batch: Option<&mut crate::embed::HashingBatch<'_>>| {
             for i in start..end {
-                let texts = if can_inline_embed {
-                    [title_idx, body_idx, snippet_idx].map(|col| get_col_text(col, i))
-                } else {
-                    [None; 3]
-                };
-                let mut emb_vec = embed_batch.as_deref_mut().map(|eb| eb.embed_parts(texts));
+                let mut emb_vec = embed_batch.as_deref_mut().map(|eb| {
+                    eb.embed_parts([
+                        get_col_text(title_idx, i),
+                        get_col_text(body_idx, i),
+                        get_col_text(snippet_idx, i),
+                    ])
+                });
                 let eval_slot = |slot: BatchSlot, emb_vec: &mut Option<Arc<[f32]>>| -> Cell {
                     match slot {
-                        BatchSlot::Text(index) => Cell::from_text(texts[index].unwrap_or("")),
                         BatchSlot::Col(ci) => batch.cols[ci].get(i),
                         BatchSlot::Hash(bi) => {
-                            let body = if can_inline_embed { texts[1] } else { get_col_text(Some(bi), i) }.unwrap_or("");
+                            let body = get_col_text(Some(bi), i).unwrap_or("");
                             Cell::SmallText(content_hash_inline(body))
                         }
                         BatchSlot::Embed => Cell::Vec(emb_vec.take().unwrap()),
@@ -2373,6 +2366,7 @@ pub(crate) fn build_batch_insert_rows(
             .min(8)
             .min((n + min_chunk - 1) / min_chunk);
         if threads > 1 {
+            #[cfg(not(target_arch = "aarch64"))]
             let chunk_size = (n + threads - 1) / threads;
             let build_range = &build_range;
             #[cfg(not(target_arch = "aarch64"))]
@@ -2390,10 +2384,11 @@ pub(crate) fn build_batch_insert_rows(
             });
             #[cfg(target_arch = "aarch64")]
             let chunks: Vec<Vec<Row>> = std::thread::scope(|scope| {
-                let last_start = (n - 1) / chunk_size * chunk_size;
+                let worker_chunk = n / (threads + 1);
+                let last_start = worker_chunk * (threads - 1);
                 let mut handles = Vec::with_capacity(threads - 1);
-                for start in (0..last_start).step_by(chunk_size) {
-                    handles.push(scope.spawn(move || build_range(start, start + chunk_size)));
+                for start in (0..last_start).step_by(worker_chunk) {
+                    handles.push(scope.spawn(move || build_range(start, start + worker_chunk)));
                 }
                 let last = build_range(last_start, n);
                 handles
