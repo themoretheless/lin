@@ -1,6 +1,6 @@
 # API Stability, Feature Matrix, and Execution Semantics
 
-This document specifies the stability tiers, Cargo feature flags, memory ownership, concurrency, cursor snapshot pinning, and cancellation boundaries of the `lin` crate (`v0.7.1`, [src/lib.rs](../src/lib.rs)).
+This document specifies the stability tiers, Cargo feature flags, memory ownership, concurrency, cursor snapshot pinning, and cancellation boundaries of the `lin` crate (`v1.0.0`, [src/lib.rs](../src/lib.rs)).
 
 ---
 
@@ -8,16 +8,17 @@ This document specifies the stability tiers, Cargo feature flags, memory ownersh
 
 | Surface | Entry Points | Tier | Semver Policy |
 |---|---|---|---|
-| Core Database Lifecycle | `Db::{empty, fixture, open, open_with, open_read, open_follower, bootstrap_follower, close, checkpoint, reader, stats, with_quotas, with_sync_mode, with_embedder}` | **Stable** (`0.3+` freeze) | Breaking signature or semantic changes require a major version bump post-`1.0`. |
-| Query Execution & Prepared Plans | `Db::{run, execute, scalar, run_group, prepare, prepare_query, explain_as}`, `ReadDb::{run, prepare, stats, clone}`, `Prepared`, `Handle`, `Done` | **Stable** (`0.3+` freeze) | Preserved across minor releases; new methods added compatibly. |
-| Fluent & Typed Row API | `Queryable`, `BoundQueryable`, `query::pred`, `QueryCursor`, `ProjectedRow`, `FromRow`, `LinRow`, `FromCell`, `ToCell`, `Col`, `map_rows`, `cell_get`, `cell_opt` | **Stable** (`0.3+` freeze) | Derived and manual `FromRow` implementations remain source-compatible. |
-| Async Offload Façade | `AsyncDb`, `AsyncReadDb`, `Queryable::to_vec_async`, `stream_*` (`feature = "async"`) | **Stable** (`0.3+` freeze) | Backed by `tokio::task::spawn_blocking` and shared `WalSyncGroup` group commit. |
-| Core Value & Schema Types | `Row`, `RowShape`, `Cell`, `InlineStr`, `Store`, `Plan`, `Stats`, `ReopenPhases`, `Quotas`, `SyncMode`, `OpenOpts`, `Embedder`, `HashingEmbedder`, `Error` | **Stable** (`0.3+` freeze) | `Row` preserves map-like lookup (`get`, `insert`, `iter`); `Cell` variants are documented below. |
-| Columnar OLAP & Batch Execution | `RecordBatch`, `Column`, `Validity`, `Db::run_batch`, `Db::insert_batch`, `Db::declare_columns`, `Db::enable_catalog_columns` | **Experimental** | Wire tags (`1..=7`) are covered by unit/integration roundtrips; Rust struct internals may evolve in minor releases. |
-| Cold Tier & Object Storage | `DiskEngine`, `ColdObjectStore`, `FsObjectStore`, `S3HttpObjectStore`, `MemoryObjectStore`, `RemoteCacheConfig` | **Experimental** | On-disk segment format (`DISK_FORMAT_VERSION = 3`) is gated by `scripts/format-compat.sh`. |
-| Networked Server, Replication & Sharding | `LinServer`, `ServerClient`, `ReplicaPoolClient`, `ShardRouter`, `ShardedCluster`, `ship::*`, `cache::*` (`cacha`) | **Experimental** | Wire protocols (`LINS\x01`, `LIN\x06`/`LIN\x07`, `LINC`) carry explicit magic bytes and CRC32C trailers. |
-| Diagnostics, Telemetry, Cost Stats, I/O & Migration | `error::*`, `telemetry::*`, `security::*`, `stats::*`, `io_formats::*`, `migration::*`, `persist::inspect::*`, `persist::fault_fs::*` | **Experimental** | Additive introspection, fault-injection, and operational tooling; safe no-op when unconfigured. |
-| Extended Scalars, Constraints, Operators, Residency & Bindings | `scalars::*`, `constraints::*`, `index_ext::*`, `exec::pipeline_ops::*`, `exec::graph_stream::*`, `embed_ann_mgr::*`, `gpu_residency::*`, `ship_ext::*`, `bindings/{lin-ffi,lin-py,lin-wasm}` | **Experimental** | Additive extended scalar wrappers (`size_of::<Cell>() == 24` preserved), declarative constraints, admission/fairness, Metal GPU residency, C99 FFI, PEP 427 Python wheels, and `wasm32-unknown-unknown` split. |
+| Core Database Lifecycle | `Db::{empty, fixture, open, open_with, open_read, open_follower, bootstrap_follower, close, checkpoint, reader, stats, with_quotas, with_sync_mode, with_embedder}`, `SharedDb`, `SharedTransaction`, `Transaction` | **Stable** (`1.0` freeze) | Breaking signature or semantic changes require a major version bump (`2.0+`). |
+| Query Execution & Prepared Plans | `Db::{run, execute, execute_batch, execute_returning, scalar, run_group, prepare, prepare_named, prepare_query, explain_as}`, `ReadDb::{run, prepare, stats, clone}`, `Prepared`, `PreparedNamed`, `Handle`, `Done` | **Stable** (`1.0` freeze) | Preserved across `1.x` minor releases; new methods added compatibly. |
+| Fluent & Typed Row API | `Queryable`, `BoundQueryable`, `query::pred`, `QueryCursor`, `ProjectedRow`, `FromRow`, `LinRow`, `FromCell`, `ToCell`, `Col`, `map_rows`, `cell_get`, `cell_opt` | **Stable** (`1.0` freeze) | Derived and manual `FromRow` implementations remain source-compatible across `1.x`. |
+| Async Offload Façade | `AsyncDb`, `AsyncReadDb`, `Queryable::to_vec_async`, `stream_*` (`feature = "async"`) | **Stable** (`1.0` freeze) | Backed by `tokio::task::spawn_blocking` and shared group-commit WAL barriers. |
+| Core Value & Schema Types | `Row`, `RowShape`, `Cell`, `InlineStr`, `Store`, `Plan`, `Stats`, `ReopenPhases`, `Quotas`, `SyncMode`, `OpenOpts`, `Embedder`, `HashingEmbedder`, `Error` | **Stable** (`1.0` freeze) | `Row` preserves map-like lookup (`get`, `insert`, `iter`); `size_of::<Cell>() == 24` invariant enforced at compile time. |
+| Columnar OLAP & Batch Execution | `RecordBatch`, `Column`, `BinaryColumn`, `Validity`, `Db::run_batch`, `Db::insert_batch`, `Db::declare_columns`, `Db::enable_catalog_columns` | **Stable** (`1.0` freeze) | Wire tags (`1..=7`) and public batch accessors are frozen for `1.x`. |
+| Cold Tier & Object Storage | `DiskEngine`, `ColdObjectStore`, `FsObjectStore`, `S3HttpObjectStore`, `MemoryObjectStore`, `RemoteCacheConfig` | **Stable** (`1.0` freeze) | On-disk segment format (`DISK_FORMAT_VERSION = 3`) is gated by `scripts/format-compat.sh`. |
+| Networked Server, Replication & Sharding | `LinServer`, `ServerClient`, `ReplicaPoolClient`, `ShardRouter`, `ShardedCluster`, `ship::*`, `ship_ext::*`, `cache::*` (`cacha`) | **Stable** (`1.0` freeze) | Wire protocols (`LINS\x01`, `LIN\x06`/`LIN\x07`, `LINC`) carry explicit magic bytes and CRC32C trailers. |
+| Diagnostics, Telemetry, Cost Stats, I/O & Migration | `error::*`, `telemetry::*`, `security::*`, `stats::*`, `io_formats::*`, `migration::*`, `persist::inspect::*` | **Stable** (`1.0` freeze) | Structured `ErrorCode`s (`E_*`), Prometheus/OTel metrics, capability sandboxes, and streaming CSV/JSONL I/O. |
+| Extended Scalars, Constraints & External Bindings | `scalars::*`, `constraints::*`, `index_ext::*`, `bindings/{lin-ffi,lin-py,lin-wasm}` | **Stable** (`1.0` freeze) | C ABI (`LIN_ABI_VERSION = 1`), PEP 427 Python wheels (`lin-py`), and WASM ABI (`abiVersion = 1`) frozen for `1.x`. |
+| Deterministic Fault-Injection & Internal Operators | `persist::fault_fs::*`, `ship_faults::*`, `exec::pipeline_ops::*`, `gpu_residency::*` | **Testing / Evolving** | Qualification & low-level execution hooks; minor releases may add new fault kinds or operator internals. |
 
 ---
 

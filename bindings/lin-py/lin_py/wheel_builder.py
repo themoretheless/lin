@@ -159,7 +159,7 @@ def build_wheel(
     root_is_purelib = "false" if resolved_lib is not None else "true"
     wheel_content = (
         "Wheel-Version: 1.0\n"
-        "Generator: lin-py-wheel-builder (0.7.1)\n"
+        f"Generator: lin-py-wheel-builder ({version})\n"
         f"Root-Is-Purelib: {root_is_purelib}\n"
         f"Tag: {python_tag}-{abi_tag}-{plat}\n"
     ).encode("utf-8")

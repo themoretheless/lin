@@ -457,7 +457,7 @@ mod tests {
         let ver_ptr = lin_version_str();
         assert!(!ver_ptr.is_null());
         let ver = unsafe { CStr::from_ptr(ver_ptr) }.to_str().unwrap();
-        assert_eq!(ver, "0.7.1");
+        assert_eq!(ver, "1.0.0");
     }
 
     #[test]

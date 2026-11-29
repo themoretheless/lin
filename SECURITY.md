@@ -4,7 +4,8 @@
 
 | Version | Supported | Storage Format Compatibility |
 |---|---|---|
-| `0.7.x` (`main` / `release`) | Yes | Bidirectional WAL & snapshot compatibility verified via `./scripts/format-compat.sh` |
+| `1.0.x` (`main` / `release`) | Yes | Bidirectional WAL, snapshot & cold-tier (`DISK_FORMAT_VERSION = 3`) compatibility verified via `./scripts/format-compat.sh` |
+| `0.7.x` | Security fixes / upgrade to `1.0.x` | Directly readable and writable by `1.0.x` without offline dump/reload |
 | `< 0.7.0` | Upgrade recommended | Forward replay supported via versioned WAL/snapshot decoders |
 
 ## Responsible Vulnerability Disclosure (`LIN-1794`)

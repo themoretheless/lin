@@ -143,6 +143,15 @@ jobs:
       - name: Pull latest airbug release
         run: cargo update "https://github.com/themoretheless/airbug"
       - uses: Swatinem/rust-cache@v2
+      - name: Verify zero rustdoc warnings
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: |
+          cargo doc --no-deps --all-features --locked
+      - name: Verify external bindings (C ABI, Python wheel, WASM)
+        run: |
+          rustup target add wasm32-unknown-unknown
+          cargo test --locked --test bindings_packaging_qualification
       - name: Generate SBOM, license inventory, and build provenance
         run: |
           python3 scripts/sbom-and-provenance.py --output-dir target/provenance --verify

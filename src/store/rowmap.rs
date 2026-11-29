@@ -37,8 +37,8 @@ impl RowMap {
     }
 
     /// Changes whenever any collection may have had non-append mutations (updates, deletes,
-    /// truncates, or rollbacks). Pure tail appends via [`Self::append_only_mut`] advance
-    /// [`Self::epoch`] while keeping `rewrite_epoch` stable.
+    /// truncates, or rollbacks). Pure tail appends advance [`Self::epoch`] while keeping
+    /// `rewrite_epoch` stable.
     pub fn rewrite_epoch(&self) -> u64 {
         self.rewrite_epoch
     }

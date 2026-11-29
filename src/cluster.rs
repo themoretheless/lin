@@ -993,7 +993,7 @@ impl ShardRouter {
         &self.shards
     }
 
-    /// Columnar `insert_batch` scattering across shards via [`Column::gather`].
+    /// Columnar `insert_batch` scattering across shards via `Column::gather`.
     pub fn insert_batch(
         &self,
         collection: &str,

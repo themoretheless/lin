@@ -1,34 +1,38 @@
 #![cfg_attr(feature = "gpu", recursion_limit = "256")]
-//! # Lin 0.3 — local pipe database
+//! # Lin 1.0 — pipe database engine
 //!
-//! ## Stable public API (0.3 freeze)
+//! Embedded single-writer / multi-reader database, TCP/TLS primary/replica RPC server,
+//! horizontally sharded cluster, and out-of-core `mmap` / S3 cold-tier engine with a
+//! typed catalog, pipe query language, and cost-based planner.
 //!
-//! Prefer these entry points; treat other `pub` items as evolving:
-//! - [`Db`]: [`Db::empty`], [`Db::fixture`], [`Db::open`], [`Db::open_read`],
-//!   [`Db::open_follower`], [`Db::bootstrap_follower`], [`Db::close`], [`Db::checkpoint`],
-//!   [`Db::run`], [`Db::execute`], [`Db::scalar`], [`Db::run_group`], [`Db::prepare`], [`Db::explain_as`],
-//!   [`Db::reader`], [`Db::export_backup`], [`Db::import_backup`], [`Db::stats`],
-//!   [`Db::with_quotas`], [`Db::with_sync_mode`], [`Db::open_with`],
-//!   [`Db::export_wal_since`], [`Db::apply_wal`], [`Db::with_embedder`], [`Db::prepare_query`]
-//! - [`ReadDb`]: shared read-only snapshot ([`ReadDb::run`], [`ReadDb::clone`])
-//! - Fluent / typed: [`Queryable`], [`BoundQueryable`], [`query`], [`QueryCursor`],
-//!   [`ProjectedRow`], [`FromRow`], [`LinRow`], [`FromCell`], [`ToCell`], [`Col`], [`map_rows`], [`cell_get`], [`cell_opt`]
+//! ## Stable public API (1.0 SemVer freeze)
+//!
+//! Breaking signature or semantic changes to these surfaces require a major version bump:
+//! - [`Db`] & concurrency: [`Db::empty`], [`Db::fixture`], [`Db::open`], [`Db::open_with`],
+//!   [`Db::open_read`], [`Db::open_follower`], [`Db::bootstrap_follower`], [`Db::close`],
+//!   [`Db::checkpoint`], [`Db::run`], [`Db::run_batch`], [`Db::insert_batch`], [`Db::execute`],
+//!   [`Db::execute_batch`], [`Db::execute_returning`], [`Db::scalar`], [`Db::run_group`],
+//!   [`Db::transaction`], [`Db::prepare`], [`Db::prepare_named`], [`Db::prepare_query`],
+//!   [`Db::explain_as`], [`Db::reader`], [`Db::export_backup`], [`Db::import_backup`],
+//!   [`Db::stats`], [`Db::with_quotas`], [`Db::with_sync_mode`], [`Db::export_wal_since`],
+//!   [`Db::apply_wal`], [`Db::with_embedder`], [`ReadDb`], [`SharedDb`], [`SharedTransaction`],
+//!   [`Transaction`]
+//! - Fluent, typed & columnar: [`Queryable`], [`BoundQueryable`], [`query`], [`QueryCursor`],
+//!   [`ProjectedRow`], [`FromRow`], [`LinRow`], [`FromCell`], [`ToCell`], [`Col`], [`map_rows`],
+//!   [`cell_get`], [`cell_opt`], [`RecordBatch`], [`Column`], [`Validity`]
+//! - Cold tier, RPC, replication & sharding: [`DiskEngine`], [`ColdObjectStore`],
+//!   [`FsObjectStore`], [`S3HttpObjectStore`], [`LinServer`], [`ServerClient`],
+//!   [`ReplicaPoolClient`], [`ShardRouter`], [`ShardedCluster`], [`ship`]
 //! - Feature `async` (default-on): [`AsyncDb`], [`AsyncReadDb`], `to_vec_async` /
-//!   `stream_*` (offload via `spawn_blocking` — not async storage I/O)
-//! - Free functions: [`parse`], [`compile`], [`run`], [`explain`], [`explain_as`]
-//! - Types: [`Handle`], [`Done`], [`Prepared`], [`Error`], [`Row`], [`Cell`], [`Store`],
-//!   [`Plan`], [`Stats`], [`ReopenPhases`], [`Quotas`], [`SyncMode`], [`OpenOpts`], [`Embedder`],
-//!   [`HashingEmbedder`], [`VERSION`]
+//!   `stream_*` (offload via `spawn_blocking` + shared group-commit WAL sync barriers)
+//! - Free functions & core types: [`parse`], [`parse_statement_batch`], [`compile`], [`run`],
+//!   [`explain`], [`explain_as`], [`Handle`], [`Done`], [`Prepared`], [`PreparedNamed`],
+//!   [`Error`], [`Row`], [`RowExt`], [`Cell`], [`Store`], [`Plan`], [`Stats`], [`ReopenPhases`],
+//!   [`Quotas`], [`SyncMode`], [`OpenOpts`], [`Embedder`], [`HashingEmbedder`], [`VERSION`]
 //!
-//! Opt-in neural embed (not default): feature `embed-ollama` ([`OllamaEmbedder`]),
-//! `embed-onnx` ([`OnnxEmbedder`]).
-//!
-//! Experimental (outside freeze): [`Db::run_stmt`], [`RowExt`], [`RecordBatch`]
-//! (columnar OLAP), [`ship`] WAL pull/serve (TLS + token, one sink or fanout).
-//!
-//! Semver: breaking changes to the stable list require a major bump after 1.0;
-//! until then minors may still adjust experimental surfaces (`Stmt`, plan IR,
-//! `ship`, `RecordBatch`).
+//! Opt-in neural embedders (not default): feature `embed-ollama` ([`OllamaEmbedder`]),
+//! `embed-onnx` ([`OnnxEmbedder`]). Fault-injection hooks (`persist::fault_fs`, `ship_faults`)
+//! are intended for deterministic qualification and chaos testing.
 //!
 //! ## Search honesty
 //!

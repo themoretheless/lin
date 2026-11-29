@@ -5,7 +5,7 @@
 //! - `to_vec_*` / `run_*` — await a full result (offload).
 //! - `run_read` / `run_many_read` / `to_vec` / `to_vec_typed` — execute read queries
 //!   concurrently on a cached [`ReadDb`] snapshot without serializing readers on the writer mutex.
-//! - `stream_query` / cursor-backed streams — pull via [`QueryCursor`] on a
+//! - `stream_query` / cursor-backed streams — pull via [`crate::QueryCursor`] on a
 //!   blocking thread into an mpsc channel (lazy for simple pipelines).
 
 use std::cmp::Reverse;
@@ -658,7 +658,7 @@ impl AsyncDb {
     }
 
     /// Execute a write. Concurrent calls (of this method, [`Self::execute_prepared`], and
-    /// [`Self::transaction`]) pipeline WAL appends and share [`WalSyncGroup`] barriers so N
+    /// [`Self::transaction`]) pipeline WAL appends and share group-commit sync barriers so N
     /// concurrent durable writes coalesce into shared `fsync`s instead of N serial flushes.
     pub async fn execute(&self, src: impl Into<String>) -> Result<Done, Error> {
         let src = src.into();

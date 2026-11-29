@@ -12,7 +12,7 @@ use super::value::{
 /// In-memory dictionary-encoded column for low-cardinality string columns (e.g. `wing`, `layer`).
 ///
 /// Stores unique `Arc<str>` values in a compact dictionary vector and per-row `u8` indices.
-/// Achieves an 8x memory reduction on 64-bit platforms (1 byte per row vs 8-16 bytes per Arc<str>),
+/// Achieves an 8x memory reduction on 64-bit platforms (1 byte per row vs 8-16 bytes per `Arc<str>`),
 /// eliminates cache thrashing, and allows ultra-fast aggregation directly over the index byte slice.
 /// If unique values exceed 255, automatically spills to a flat vector of `Arc<str>`.
 #[derive(Debug, Clone, Default, Eq)]

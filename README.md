@@ -2,16 +2,16 @@
 
 Lin — язык и движок БД (встраиваемый локально, сетевой primary/replica, горизонтально шардированный и с холодным уровнем в Object Storage): пайпы, типизированный каталог, два мира записи (`append` / reducer), свой план и Kusto-подобная аналитика поверх горячего и холодного уровней. Не SQL.
 
-**0.4** — быстрое single-writer ядро (durable `--data`, backup, multi-reader `ReadDb`, compaction, flock, quotas, `SyncMode`, cold/mmap + zone maps/trigram Bloom, WAL shipping, durable follower, **stable** Queryable/cursor/typed/async, **FTS postings** `FtsSeek` + lazy hop/search) **и распределённый контур**:
+**1.0** — production-ready ядро (durable `--data`, backup, lock-free `ReadDb`, `SharedDb` group-commit транзакции, compaction, flock, quotas, `SyncMode`, cold/mmap + zone maps/trigram Bloom, WAL shipping, durable follower, **stable** Queryable/cursor/typed/async/columnar `RecordBatch`, **FTS postings** `FtsSeek`, **HNSW + SQ8** векторный индекс, внешние биндинги `bindings/{lin-ffi,lin-py,lin-wasm}`) **и распределённый контур**:
 1. Сетевой TCP/TLS-сервер (`LinServer` / `ServerClient` / `ReplicaPoolClient`, протокол `LINS\x01` + `LCRC`): batch group-commit на primary, lock-free пул читателей, `Consistency::{Weak, Session, AtLeastGen, Strong}`, `WorkloadGroup` и догон реплик (WAL + cold bootstrap).
 2. Горизонтальный шардинг (`ShardRouter` / `ShardedCluster`): Jump Consistent Hash, прунинг шардов по предикатам, параллельные DML/DDL и `insert_batch` (`Column::gather`), двухфазные распределённые `summarize` (HLL `dcount`, t-digest `percentile`, `arg_max`/`arg_min`), whole-row `ArgExtremum` и top-k pushdown (`sort | skip | take | window`).
 3. Холодный уровень в Object Storage (`ColdObjectStore`, `FsObjectStore`, HTTP/1.1 + `rustls` SigV4 `S3HttpObjectStore`): `.lseg` CRC32C-бандлы, манифест `LRMF\x01`, lazy 1-GET открытие (`RemoteCacheConfig`), гидратация таблиц по требованию (`run_remote`) и табличный LRU-кэш (`evict_cold_cache_to`).
 
-Сейчас в репозитории есть парсер, typecheck, IR плана, in-memory/cold columnar store (один писатель на шард/узел, lock-free `ReadDb`), WAL+snapshot с compaction, сетевой RPC, шардированный кластер и S3/FS cold offload, а также CLI-подкоманды `serve`, `client`, `shard` и `remote`. DuckDB/WASM backends и multi-master записи в один и тот же шард нет.
+Сейчас в репозитории есть парсер, typecheck, cost-based IR плана, in-memory/cold columnar store (один писатель на шард/узел, lock-free `ReadDb`), WAL+snapshot с compaction и CRC32C-верификацией, сетевой RPC, шардированный кластер, S3/FS cold offload, CLI-подкоманды (`serve`, `client`, `shard`, `remote`, `import`, `export`, `inspect`, `health`, `readiness`, `repl`), а также C99/C11 FFI (`lin-ffi`), Python wheels (`lin-py`) и `wasm32-unknown-unknown` пакет (`@lin-db/wasm`). Multi-master записи в один и тот же шард нет.
 
-## Стабильный API (0.3+)
+## Стабильный API (1.0 SemVer)
 
-Публичный контракт: `Db::{empty,fixture,open,open_with,open_read,open_follower,open_follower_with,bootstrap_follower,close,checkpoint,run,run_group,prepare,explain_as,reader,export_backup,import_backup,import_backup_into,export_wal_since,apply_wal,stats,with_quotas,with_sync_mode,with_embedder}`, `ReadDb::{run,prepare,stats,clone}`, `Quotas`, `SyncMode`, `OpenOpts`, `Embedder` / `HashingEmbedder`, плюс `parse` / `compile` / `run` / `explain*`, типы `Handle` / `Done` / `Prepared` / `Error` / `Row` / `ProjectedRow` / `Cell` / `Store` / `Plan` / `Stats` / `ReopenPhases` / `VERSION`.
+Публичный контракт: `Db::{empty,fixture,open,open_with,open_read,open_follower,open_follower_with,bootstrap_follower,close,checkpoint,run,run_batch,insert_batch,execute,execute_batch,execute_returning,scalar,run_group,transaction,prepare,prepare_named,explain_as,reader,export_backup,import_backup,import_backup_into,export_wal_since,apply_wal,stats,with_quotas,with_sync_mode,with_embedder}`, `ReadDb::{run,prepare,stats,clone}`, `SharedDb` / `SharedTransaction` / `Transaction`, `Quotas`, `SyncMode`, `OpenOpts`, `Embedder` / `HashingEmbedder`, плюс `parse` / `parse_statement_batch` / `compile` / `run` / `explain*`, типы `Handle` / `Done` / `Prepared` / `PreparedNamed` / `Error` / `Row` / `RowExt` / `ProjectedRow` / `RecordBatch` / `Column` / `Cell` / `Store` / `Plan` / `Stats` / `ReopenPhases` / `VERSION`.
 
 **Также stable:** `Queryable` / `BoundQueryable` / `query::pred`, `QueryCursor`, `FromRow` / `LinRow` / `FromCell` / `ToCell` / `map_rows` / `cell_get` / `cell_opt`, `Db::execute` / `scalar`, `Queryable::{first,first_or,first_typed,single,scalar,cursor,buffered}`, `QueryCursor::next_typed`, feature `async` (default-on): `AsyncDb` / `AsyncReadDb` / `to_vec_async` / `stream_*` (`spawn_blocking`, не async storage).
 
@@ -79,29 +79,27 @@ let _ = Queryable::from("docs").search_lex("wal").take(5).cursor(&db)?;
 let _ = Queryable::from("docs").search_vec("wal shipping").take(5).to_vec(&mut db)?;
 ```
 
-**Lazy cursor:** `filter` / `project` / `skip` / `take`, один `join`/`left_join` по FK, **`hop` depth=1**, **`search lex|hybrid` + take** (FTS idxs). Для проекций `next_projected()` возвращает compact `ProjectedRow`; обычный `Iterator<Item=Row>` сохранён совместимым. `graph` / `match` / `sort` / `union` / `search vec` / hop depth>1 — buffered. Deep `skip` дороже keyset (`.after` + `take`).
+**Lazy cursor:** `filter` / `project` / `without` / `skip` / `take`, `join`/`left_join` по FK (включая холодный уровень), **`hop` depth `1..=3`**, **`search lex|vec|hybrid` + take**. Для проекций `next_projected()` возвращает compact `ProjectedRow`; обычный `Iterator<Item=Row>` сохранён совместимым. Deep `skip` дороже keyset (`.after` + `take`).
 
-**Experimental (вне freeze):** `ship` (WAL `LIN\x06`, token, optional TLS, one sink или `wal-serve --sinks N`), `RecordBatch` / `run_batch`, `Db::run_stmt`, `RowExt`. См. [CHANGELOG](CHANGELOG.md).
+**OLAP рядом с row-API:** `Db::run` / `Prepared::run` → `Vec<Row>`; `run_batch` → [`RecordBatch`] (типизированные колонки `Int`/`Float`/`Time`/`Bool`/`Text`/`Dict`/`Binary`). Векторизованно исполняются `filter | project | without | sort | skip | take`, `summarize`, окна и hot/cold join; иначе прозрачный fallback в `Vec<Row>`. См. [CHANGELOG](CHANGELOG.md) и [docs/api-and-feature-matrix.md](docs/api-and-feature-matrix.md).
 
-**OLAP рядом с row-API:** `Db::run` / `Prepared::run` → `Vec<Row>`; `run_batch` → [`RecordBatch`] (колонки, experimental). Columnar: `filter?|project|take` и hot join `orders ⋈ users` (SoA); иначе fallback в row-maps.
+Features: `derive`, `async` — в `default` (часть `1.0` контракта). Opt-in: `parallel` (`rayon`), `gpu` (`wgpu` Metal/Vulkan/DX12), `embed-ollama` (`OllamaEmbedder`), `embed-onnx` (`OnnxEmbedder`), `compress-{zstd,lz4,flate,wal}`.
 
-Features: `derive`, `async` — в `default` (часть 0.3 контракта). Opt-in neural: `embed-ollama` (`OllamaEmbedder`), `embed-onnx` (`OnnxEmbedder`) — **не** default; hashing остаётся.
+`Db::reader()` — in-process lock-free снимок текущего `gen`. `open_read` — shared **FENCE** (можно рядом с writer; checkpoint ждёт readers). `export_wal_since` / `apply_wal` — ship WAL; **`apply_wal` на primary durable запрещён**; на **follower** (`open_follower` / `bootstrap_follower`) пишет frames в log и применяет (hot standby). In-memory `apply_wal` как раньше. `pin`/`unpin` — memory-pins. Snapshot: `0x03`/`LIN\x04`/`LIN\x07` + `LCRC` CRC32C trailer (двусторонне совместимо с `v0.7.1`, проверяется `./scripts/format-compat.sh`).
 
-`Db::reader()` — in-process снимок текущего `gen`. `open_read` — shared **FENCE** (можно рядом с writer; checkpoint ждёт readers). `export_wal_since` / `apply_wal` — ship WAL; **`apply_wal` на primary durable запрещён**; на **follower** (`open_follower` / `bootstrap_follower`) пишет frames в log и применяет (hot standby). In-memory `apply_wal` как раньше. `pin`/`unpin` — memory-pins. Snapshot: `LIN\x04` MessagePack self-contained; `cold/*.bin` — lazy mmap page-in.
+`Db::run_group([...])` и `SharedDb` group-commit исполняют конкурентные транзакции и пачки атомарно, делая общий `SyncMode::Full` WAL flush на группу. Ошибка откатывает всю группу, включая live indexes, HNSW и FTS.
 
-`Db::run_group([...])` исполняет независимые snippets атомарно и в `SyncMode::Full` делает один WAL frame + один durability flush на группу. Ошибка откатывает всю группу, включая live indexes и FTS.
-
-## Local-prod guarantees
+## Production guarantees (1.0)
 
 | Есть | Нет |
 |---|---|
-| Crash после успешного commit (`SyncMode::Full`) → log/snapshot | Multi-writer / сеть / полный MVCC |
-| Exclusive `LOCK` (writer↔writer) | ANN indexes (hashing vec есть) |
-| Shared `FENCE` — `open_read`∥writer; checkpoint ждёт readers | |
-| Durable follower: `bootstrap_follower` + `apply_wal` | |
-| Cold lazy mmap page-in | |
-| FTS postings (`FtsSeek`, checkpoint blob + validated rebuild fallback) | |
-| Quotas / `SyncMode::Normal` (opt-in) / WAL ship / pins | |
+| Crash после успешного commit (`SyncMode::Full`) → WAL + `LCRC` snapshot/segments | Multi-master запись в один и тот же шард |
+| Exclusive `LOCK` (writer↔writer) + `SharedDb` group-commit | SQL-совместимый парсер (свой пайп-диалект) |
+| Shared `FENCE` — `open_read`∥writer; lock-free `ReadDb` снимки | Полный распределённый 2PC между шардами |
+| Сетевой TCP/TLS `LinServer`, `ReplicaPoolClient`, `ShardedCluster` | |
+| Холодный уровень (`DiskEngine` `mmap` + zone maps + S3/FS `ColdObjectStore`) | |
+| FTS postings (`FtsSeek` + BM25 + фразы) и HNSW / `SQ8` векторный поиск | |
+| Quotas, `CapabilityPolicy`, телеметрия Prometheus/OTel, C/Python/WASM биндинги | |
 
 Память = snapshot + lazy cold page-in + WAL tail. Durable `Db` на `Drop` — best-effort checkpoint.
 

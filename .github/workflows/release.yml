@@ -40,7 +40,7 @@ jobs:
         with:
           package-name: lin
 
-      - name: Require workspace crate versions match
+      - name: Require workspace and binding crate versions match
         run: |
           set -euo pipefail
           expected="${{ inputs.version }}"
@@ -51,6 +51,14 @@ jobs:
             test "$got" = "$expected" || { echo "$pkg version $got != $expected"; exit 1; }
             echo "$pkg = $got"
           done
+          for manifest in bindings/lin-ffi/Cargo.toml bindings/lin-wasm/Cargo.toml bindings/lin-py/pyproject.toml; do
+            got="$(awk -F'"' '/^version = / { print $2; exit }' "$manifest")"
+            test "$got" = "$expected" || { echo "$manifest version $got != $expected"; exit 1; }
+            echo "$manifest = $got"
+          done
+          wasm_npm_ver="$(jq -r '.version' bindings/lin-wasm/package.json)"
+          test "$wasm_npm_ver" = "$expected" || { echo "bindings/lin-wasm/package.json version $wasm_npm_ver != $expected"; exit 1; }
+          echo "bindings/lin-wasm/package.json = $wasm_npm_ver"
 
       - name: Validate release version
         uses: themoretheless/.github/.github/actions/validate-package-release@a6c40a906bc786a3668362d270ca95212b5bffce # v1
@@ -73,6 +81,21 @@ jobs:
           prerelease: ${{ steps.package.outputs.prerelease }}
           tag-exists: ${{ steps.tag.outputs.exists }}
           github-token: ${{ github.token }}
+
+      - name: Build and attach Linux + WASM + Python + C ABI release artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          rustup target add wasm32-unknown-unknown
+          bash scripts/package-release-artifacts.sh target/release-dist
+          gh release upload "${{ steps.package.outputs.tag }}" \
+            target/release-dist/*.tar.gz \
+            target/release-dist/*.whl \
+            target/release-dist/sbom.cdx.json \
+            target/release-dist/provenance.json \
+            target/release-dist/RELEASE_SHA256SUMS \
+            --clobber
 
   advance-release-branch:
     name: Advance release branch

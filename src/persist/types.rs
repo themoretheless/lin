@@ -345,12 +345,12 @@ pub enum SyncMode {
     #[default]
     Full,
     /// Flush only on checkpoint / close. Faster; **crash may lose uncheckpointed
-    /// commits**. Opt-in via [`OpenOpts`] / [`crate::exec::Db::with_sync_mode`] —
+    /// commits**. Opt-in via [`crate::OpenOpts`] / [`crate::exec::Db::with_sync_mode`] —
     /// do not treat as default durable.
     Normal,
 }
 
-/// Options for durable [`Store::open_with`] / [`crate::exec::Db::open_with`].
+/// Options for durable [`crate::Store::open_with`] / [`crate::exec::Db::open_with`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct OpenMemOpts {
     pub sync: SyncMode,

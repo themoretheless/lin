@@ -463,7 +463,7 @@ fn compare_str_natural(a: &str, b: &str) -> std::cmp::Ordering {
     }
 }
 
-/// Compare two [`Cell`] values using `policy` for text cells and [`crate::eval::cmp_sort`] otherwise.
+/// Compare two [`Cell`] values using `policy` for text cells and canonical scalar ordering otherwise.
 #[inline]
 pub fn compare_cell_collated(a: &Cell, b: &Cell, policy: CollationPolicy) -> std::cmp::Ordering {
     match (a.text(), b.text()) {

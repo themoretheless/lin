@@ -178,7 +178,7 @@ pub struct IndexKey(pub smallvec::SmallVec<[IndexPart; 2]>);
 pub struct LiveIndex {
     pub def: IndexDef,
     slots: smallvec::SmallVec<[crate::store::row::OwnedFieldSlot; 2]>,
-    /// Either Vec<usize> (standard) or BitSet (for low-cardinality columns), CoW-shared across ReadDb snapshots.
+    /// Either `Vec<usize>` (standard) or `BitSet` (for low-cardinality columns), CoW-shared across `ReadDb` snapshots.
     pub forward: Arc<BTreeMap<IndexKey, PostingList>>,
     pub reverse: FxHashMap<usize, IndexKey>,
     pub use_reverse: bool,
@@ -2075,7 +2075,7 @@ fn value_part(v: &Value, now: i64) -> IndexPart {
     }
 }
 
-/// Simple bitset using Vec<u64> - no external dependency required.
+/// Simple bitset using `Vec<u64>` - no external dependency required.
 ///
 /// Maintains exact `len` in `O(1)` across all single-element and bulk operations so
 /// `count()` and `is_empty()` are 1-instruction `O(1)`.
@@ -2297,7 +2297,7 @@ impl BitSet {
         true
     }
 
-    /// Convert to Vec<usize> of set positions
+    /// Convert to `Vec<usize>` of set positions
     pub fn to_indices(&self) -> Vec<usize> {
         let mut out = Vec::with_capacity(self.len);
         self.extend_into(&mut out);

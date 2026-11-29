@@ -45,7 +45,7 @@ typedef struct LinDbHandle LinDbHandle;
 uint32_t lin_abi_version(void);
 
 /**
- * Return the static NUL-terminated UTF-8 library version string (e.g. `"0.7.1"`).
+ * Return the static NUL-terminated UTF-8 library version string (e.g. `"1.0.0"`).
  * Do NOT pass the returned pointer to `lin_string_free`.
  */
 const char *lin_version_str(void);

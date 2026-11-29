@@ -29,7 +29,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 
-pub use cache::{HotCacheConfig, HotCacheStats, HotTierCache};
+pub use cache::{ColdResidencyReport, EvictionReason, HotCacheConfig, HotCacheStats, HotTierCache};
 pub use columns::{MmapVecCol, MmapVecIvf};
 pub use index::{MmapBm25Builder, MmapBm25Index};
 pub use remote::{

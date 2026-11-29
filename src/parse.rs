@@ -3106,7 +3106,7 @@ pub fn format_program_canonical(stmts: &[Stmt]) -> String {
     out
 }
 
-/// Canonical, deterministic AST formatter that round-trips through [`parse`] to an equal [`Stmt`] (`LIN-0470`, `LIN-0471`).
+/// Canonical, deterministic AST formatter that round-trips through [`crate::parse`] to an equal [`Stmt`] (`LIN-0470`, `LIN-0471`).
 pub fn format_stmt_canonical(stmt: &Stmt) -> String {
     let mut out = String::new();
     fmt_stmt_canon(&mut out, stmt);

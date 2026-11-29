@@ -208,7 +208,7 @@ int main(int argc, char **argv) {
 
     assert(lin_abi_version() == LIN_ABI_VERSION);
     const char *ver = lin_version_str();
-    assert(ver != NULL && strcmp(ver, "0.7.1") == 0);
+    assert(ver != NULL && strcmp(ver, "1.0.0") == 0);
 
     /* Null pointer guard check */
     assert(lin_db_open_memory(NULL) == LIN_ERR_NULL_POINTER);

@@ -41,7 +41,7 @@ class TestLinPyBindings(unittest.TestCase):
     def test_abi_and_version_parity(self) -> None:
         self.assertEqual(abi_version(), LIN_ABI_VERSION)
         self.assertEqual(version(), __version__)
-        self.assertEqual(version(), "0.7.1")
+        self.assertEqual(version(), "1.0.0")
 
     def test_in_memory_ddl_insert_query_update_delete(self) -> None:
         with LinDb.open_memory() as db:
@@ -139,7 +139,7 @@ class TestLinPyBindings(unittest.TestCase):
     def test_wheel_matrix_and_pep427_wheel_packaging(self) -> None:
         report = validate_wheel_matrix(PROJECT_DIR)
         self.assertEqual(report["package"], "lin-py")
-        self.assertEqual(report["version"], "0.7.1")
+        self.assertEqual(report["version"], "1.0.0")
         self.assertEqual(tuple(report["platforms"]), REQUIRED_PLATFORMS)
         self.assertEqual(tuple(report["python_versions"]), REQUIRED_PYTHON_VERSIONS)
         self.assertEqual(report["wheel_count"], 24)

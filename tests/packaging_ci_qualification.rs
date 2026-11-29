@@ -107,12 +107,27 @@ fn workspace_crates_use_zero_nightly_feature_gates_and_consistent_versions() {
         }
     }
 
-    // Release version parity across `lin` and `lin-derive`
-    let derive_toml =
-        fs::read_to_string(root.join("lin-derive/Cargo.toml")).expect("read lin-derive/Cargo.toml");
+    // Release version parity across workspace and standalone binding manifests
+    let expected_ver = env!("CARGO_PKG_VERSION");
+    assert_eq!(expected_ver, "1.0.0");
+    for rel in [
+        "lin-derive/Cargo.toml",
+        "tools/peer-worker/Cargo.toml",
+        "bindings/lin-ffi/Cargo.toml",
+        "bindings/lin-wasm/Cargo.toml",
+        "bindings/lin-py/pyproject.toml",
+    ] {
+        let toml_text = fs::read_to_string(root.join(rel)).unwrap_or_else(|e| panic!("read {rel}: {e}"));
+        assert!(
+            toml_text.contains(&format!("version = \"{expected_ver}\"")),
+            "{rel} version must match root crate version {expected_ver}"
+        );
+    }
+    let wasm_pkg =
+        fs::read_to_string(root.join("bindings/lin-wasm/package.json")).expect("read package.json");
     assert!(
-        derive_toml.contains("version = \"0.7.1\""),
-        "lin-derive version must match root crate version"
+        wasm_pkg.contains(&format!("\"version\": \"{expected_ver}\"")),
+        "bindings/lin-wasm/package.json version must match root crate version {expected_ver}"
     );
 }
 

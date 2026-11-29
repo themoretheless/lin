@@ -22,7 +22,7 @@ use super::agg::{
     fold_summarize_rows, merge_partial_states,
 };
 
-/// Runtime statistics of a [`MaterializedSummarizeView`].
+/// Runtime statistics of a materialized `summarize` view ([`crate::Db::create_materialized_view`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MaterializedViewStats {
     pub cursor_len: usize,
