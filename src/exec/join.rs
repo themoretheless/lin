@@ -3643,6 +3643,26 @@ fn partition_into(
             }
         }
         if !need_filter
+            && let JoinLeftSource::Idxs(indices) = &source
+            && let selected = &indices[..left_len]
+            && skip_n == 0
+            && selected.len() >= 256
+            && selected.len() < 65_536
+            && let Some(shape) = col_rows.get(selected[0]).and_then(Row::shape_arc)
+            && selected.iter().all(|&i| col_rows.get(i).and_then(Row::shape_arc)
+                .is_some_and(|other| Arc::ptr_eq(shape, other)))
+        {
+            let slots: Vec<_> = names.iter().map(|name| shape.position(name)).collect();
+            let mut batch = RecordBatch::with_capacity(names_arc, selected.len());
+            for &i in selected {
+                let cells = col_rows[i].cells_slice();
+                batch.push_cells(slots.iter().map(|slot| slot
+                    .map(|pos| cells[pos].clone_for_borrow())
+                    .unwrap_or(Cell::Null)));
+            }
+            return Some(batch);
+        }
+        if !need_filter
             && matches!(source, JoinLeftSource::Scan { .. })
             && skip_n == 0
             && matches!(explicit_take, Some(None))
