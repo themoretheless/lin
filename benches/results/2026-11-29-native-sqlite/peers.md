@@ -7,13 +7,15 @@
 | Движок | Сценарий | Результат Lin |
 |---|---|---|
 | SQLite WAL/FULL | INSERT docs, 1k и 10k, три порядка ключей | На Neoverse-N2 при 1k main уступил на 30,8 мкс при упорядоченных ключах и на 54,8 мкс при перестановке последних двух. На 10k и на EPYC 9V45 при обоих размерах Lin выиграл по всем медианам. [Замеры](https://github.com/themoretheless/lin/actions/runs/46236268310) |
-| pandas | Фильтр по wing, выдача id/title как RecordBatch, Xeon 6975P-C | На 10k документов Lin занял 230,759 мкс против 204,009 мкс, на 100k — 1 704,608 против 207,386 мкс. На 1k Lin быстрее. [Замеры влитой версии](https://github.com/themoretheless/lin/actions/runs/46233929660) |
+| pandas | Фильтр по wing, выдача id/title как RecordBatch, Xeon 6975P-C | На 10k Lin занял 217,914 мкс против 205,374 у pandas. На 100k — 1 665,707 против 209,062 мкс. На 1k Lin быстрее (19,664 против 207,698 мкс). [Парные замеры](https://github.com/themoretheless/lin/actions/runs/46237419336) |
 | DuckDB Appender | INSERT в памяти, 10k и 100k, EPYC 9V74 и Neoverse-N2 | Lin выиграл 96/96 сравнений первой вставки и агрегированных повторов. [Замеры](https://github.com/themoretheless/lin/actions/runs/46235728621) |
 | PostgreSQL 16.16 | TCP INSERT из общих Rust-кортежей, 1k/10k/100k | 36/36 побед Lin. Минимальный разрыв по медианам — 0,644 мс на 1k. [Замеры](https://github.com/themoretheless/lin/actions/runs/46235842186) |
 | MySQL 8.4.13 | Тот же TCP INSERT | 36/36 побед Lin. [Замеры](https://github.com/themoretheless/lin/actions/runs/46235842186) |
 | MongoDB 8.3.17 | Тот же TCP INSERT, один узел с журналированием | 36/36 побед Lin. [Замеры](https://github.com/themoretheless/lin/actions/runs/46235842186) |
-| SQL Server | TCP INSERT из общих Rust-кортежей | Результаты сохраняются в зашифрованном артефакте. [Прогон](https://github.com/themoretheless/lin/actions/runs/46237526548) |
+| SQL Server | TCP INSERT из общих Rust-кортежей | На main завершены 12 пар на каждый размер 1k/10k/100k. Результаты в зашифрованном артефакте. [Прогон main](https://github.com/themoretheless/lin/actions/runs/46237889022) |
 | Kusto | Пропущен по решению пользователя | Сравнительных данных в этой серии нет. |
+
+В шести раундах с чередованием порядка запуска сборка двух колонок за один проход ускорила Lin на 10k во всех шести парах. Медиана парной экономии составила 6,076 мкс. На 1k кандидат уступил предыдущей версии в пяти парах из шести, медиана потери 0,195 мкс. На 100k используется прежний параллельный путь.
 
 Далее приведены исторические серии, включая первоначальную ревизию 095fb24fa, и эксперименты с последующими версиями.
 
