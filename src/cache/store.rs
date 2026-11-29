@@ -72,6 +72,9 @@ impl Default for PubSubHub {
     }
 }
 
+/// Messages kept per subscriber before the oldest are dropped.
+const MAX_SUBSCRIBER_QUEUE: usize = 65_536;
+
 impl PubSubHub {
     pub(crate) fn mark_seen(&mut self, eid: u64) -> bool {
         if !self.seen_events.insert(eid) {
@@ -109,6 +112,11 @@ impl PubSubHub {
         for q in subs.iter() {
             let (lock, cvar) = &**q;
             if let Ok(mut guard) = lock.lock() {
+                // A subscriber that stopped reading must not grow its queue forever:
+                // it loses its oldest messages instead.
+                if guard.len() >= MAX_SUBSCRIBER_QUEUE {
+                    guard.pop_front();
+                }
                 guard.push_back(msg.clone());
                 cvar.notify_one();
                 delivered += 1;

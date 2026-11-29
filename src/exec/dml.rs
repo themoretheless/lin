@@ -1234,6 +1234,7 @@ impl Db {
             collection,
             built,
             BuiltShape {
+                cpu_budget: None,
                 all_uniform,
                 all_embedded,
                 needs_id,
@@ -1265,6 +1266,7 @@ impl Db {
         caller_wants_rows: bool,
     ) -> Result<(Vec<Row>, Vec<Edge>, Option<crate::persist::PreparedInsert>), Error> {
         let BuiltShape {
+            cpu_budget,
             all_uniform,
             all_embedded,
             needs_id,
@@ -1501,6 +1503,7 @@ impl Db {
                 next_id,
                 collection,
                 shared.clone(),
+                cpu_budget,
                 uniform_keys,
                 bytes,
                 mode,
@@ -2486,44 +2489,38 @@ pub(crate) fn build_batch_insert_rows(
         out
     };
 
+    let mut cpu_budget = None;
     let rows = if n >= 256 && (can_inline_embed || needs_hash || n >= 4096) {
         let min_chunk = if can_inline_embed { 128 } else { 1024 };
         let threads = std::thread::available_parallelism()
             .map(|p| p.get())
-            .unwrap_or(1)
-            .min(8)
+            .unwrap_or(1);
+        if cfg!(target_arch = "aarch64") && n <= 1024 {
+            cpu_budget = std::num::NonZeroU8::new(threads.min(8) as u8);
+        }
+        let threads = threads.min(8)
             .min((n + min_chunk - 1) / min_chunk);
-        if cfg!(target_arch = "x86_64") && threads == 4 && n <= 1024 {
-            let chunk = n.div_ceil(4);
-            let (mut rows, second, (third, fourth)) = crate::work_steal::steal3(
-                crate::work_steal::StealLane::MaintFts, true,
-                || build_range(0, chunk),
-                crate::work_steal::StealLane::MaintIdx,
-                || build_range(chunk, 2 * chunk),
-                || std::thread::scope(|scope| {
-                    let third = scope.spawn(|| build_range(2 * chunk, 3 * chunk));
-                    let fourth = build_range(3 * chunk, n);
-                    (third.join().unwrap(), fourth)
-                }),
-            );
-            rows.reserve(n - rows.len());
-            rows.extend(second);
-            rows.extend(third);
-            rows.extend(fourth);
-            rows
-        } else if threads > 1 {
+        if threads > 1 {
             #[cfg(not(target_arch = "aarch64"))]
             let chunk_size = (n + threads - 1) / threads;
             let build_range = &build_range;
             #[cfg(not(target_arch = "aarch64"))]
             let chunks: Vec<Vec<Row>> = std::thread::scope(|scope| {
                 let mut handles = Vec::with_capacity(threads);
+                let boundary = |part: usize| {
+                    if cfg!(target_arch = "x86_64") && threads == 4 && n <= 1024 {
+                        // The last workers enter later. Give earlier workers a larger range.
+                        n * part / 4 + (n / 192) * part * (4 - part)
+                    } else {
+                        (part * chunk_size).min(n)
+                    }
+                };
                 for c in 0..threads {
-                    let start = c * chunk_size;
-                    if start >= n {
+                    let start = boundary(c);
+                    let end = boundary(c + 1);
+                    if start >= end {
                         break;
                     }
-                    let end = (start + chunk_size).min(n);
                     handles.push(scope.spawn(move || build_range(start, end)));
                 }
                 handles.into_iter().map(|h| h.join().unwrap()).collect()
@@ -2558,6 +2555,7 @@ pub(crate) fn build_batch_insert_rows(
     Some((
         rows,
         BuiltShape {
+            cpu_budget,
             all_uniform: true,
             all_embedded: !needs_embed || can_inline_embed,
             needs_id,
@@ -2590,6 +2588,7 @@ fn cell_lossless_kind(cell: &Cell) -> u8 {
 /// What [`build_insert_rows`] (or a column batch) established about the built rows.
 #[derive(Clone, Copy)]
 pub(crate) struct BuiltShape {
+    pub cpu_budget: Option<std::num::NonZeroU8>,
     /// Every row has the same fields in the same order.
     pub all_uniform: bool,
     /// Every row that needs an embedding already has one.

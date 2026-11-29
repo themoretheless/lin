@@ -44,6 +44,29 @@ pub struct CacheNode {
     /// Lock-free flag (`cluster.ring.nodes().len() > 1`) skipping routing & Raft RPCs on 1-node instances.
     pub(crate) has_peers: Arc<AtomicBool>,
     bound_addr: Arc<Mutex<Option<SocketAddr>>>,
+    /// Accepted client sockets by connection id. Bounds how many threads clients can make
+    /// the node spawn, and lets `stop` wake connections blocked in a read.
+    connections: Arc<Mutex<rustc_hash::FxHashMap<u64, TcpStream>>>,
+    next_connection_id: Arc<std::sync::atomic::AtomicU64>,
+}
+
+/// Client connections served at once; further ones are closed on accept.
+const MAX_CONNECTIONS: usize = 4096;
+/// A peer that stops reading its responses is dropped after this long.
+const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Removes a connection from the registry when its thread ends, however it ends.
+struct ConnectionSlot {
+    connections: Arc<Mutex<rustc_hash::FxHashMap<u64, TcpStream>>>,
+    id: u64,
+}
+
+impl Drop for ConnectionSlot {
+    fn drop(&mut self) {
+        if let Ok(mut conns) = self.connections.lock() {
+            conns.remove(&self.id);
+        }
+    }
 }
 
 impl CacheNode {
@@ -86,6 +109,8 @@ impl CacheNode {
             mutation_order: Arc::new(Mutex::new(())),
             has_peers: Arc::new(AtomicBool::new(multi)),
             bound_addr: Arc::new(Mutex::new(None)),
+            connections: Arc::new(Mutex::new(rustc_hash::FxHashMap::default())),
+            next_connection_id: Arc::new(std::sync::atomic::AtomicU64::new(1)),
         })
     }
 
@@ -119,6 +144,12 @@ impl CacheNode {
         if let Ok(mut stopped) = lock.lock() {
             *stopped = true;
             cvar.notify_all();
+        }
+        // Connections idle in a blocking read never look at the stop flag: close them.
+        if let Ok(mut conns) = self.connections.lock() {
+            for (_, sock) in conns.drain() {
+                let _ = sock.shutdown(std::net::Shutdown::Both);
+            }
         }
         let listen_sock = self
             .bound_addr
@@ -1643,8 +1674,13 @@ impl CacheNode {
                     if self.stop.load(Ordering::Acquire) {
                         break;
                     }
+                    let Some(slot) = self.register_connection(&stream) else {
+                        // Over the limit (or the socket is already unusable): refuse.
+                        continue;
+                    };
                     let node = self.clone();
                     thread::spawn(move || {
+                        let _slot = slot;
                         let _ = node.handle_connection(stream);
                     });
                 }
@@ -1660,6 +1696,21 @@ impl CacheNode {
 
         let _ = gossip_handle.join();
         Ok(())
+    }
+
+    fn register_connection(&self, stream: &TcpStream) -> Option<ConnectionSlot> {
+        let handle = stream.try_clone().ok()?;
+        let _ = stream.set_write_timeout(Some(CLIENT_WRITE_TIMEOUT));
+        let mut conns = self.connections.lock().ok()?;
+        if conns.len() >= MAX_CONNECTIONS {
+            return None;
+        }
+        let id = self.next_connection_id.fetch_add(1, Ordering::Relaxed);
+        conns.insert(id, handle);
+        Some(ConnectionSlot {
+            connections: Arc::clone(&self.connections),
+            id,
+        })
     }
 
     fn background_loop(&self) {

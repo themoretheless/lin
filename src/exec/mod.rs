@@ -5933,6 +5933,7 @@ impl Db {
                 }
             }
             let shape = dml::BuiltShape {
+                cpu_budget: None,
                 // Without nulls every row has the batch's fields, in one sorted order.
                 all_uniform: !has_null,
                 all_embedded: !needs_embed,
@@ -6431,6 +6432,7 @@ impl Db {
         let n = rows.len();
         let needs_embed = self.embedder.is_some() && col.has_vec();
         let shape = dml::BuiltShape {
+            cpu_budget: None,
             all_uniform: false,
             all_embedded: !needs_embed,
             needs_id: false,
