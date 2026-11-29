@@ -12,12 +12,14 @@ for block in range(48):
         for position, order in enumerate(orders[block % 6]):
             env = dict(os.environ, LIN_BENCH_KEY_ORDER=order, LIN_EXTRA_DIR=str(Path(os.environ["RUNNER_TEMP"]) / order))
             times = {}
-            engines = ("lin-wal", "sqlite")
-            if (block // 6 + position) % 2:
-                engines = engines[::-1]
+            # Each key order sees all six engine permutations eight times.
+            schedule = list(permutations(("baseline", "candidate", "sqlite")))
+            engines = schedule[block % 6]
             for engine in engines:
+                binary = Path(os.environ["RUNNER_TEMP"]) / ("baseline" if engine == "sqlite" else engine)
+                mode = "sqlite" if engine == "sqlite" else "lin-wal"
                 with TemporaryDirectory() as path:
-                    raw = subprocess.check_output(["target/release/embedded-native", engine, str(size), "1", path], env=env)
+                    raw = subprocess.check_output([str(binary), mode, str(size), "1", path], env=env)
                 total, = json.loads(raw)
                 times[engine] = total
             data.append([block, size, order, position, engines, times])

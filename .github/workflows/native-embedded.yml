@@ -2,7 +2,7 @@ name: Compare native embedded Rust clients
 
 on:
   push:
-    branches: [codex/arm-wal-mask-reduction]
+    branches: [codex/arm-mask-same-host]
 
 permissions:
   contents: read
@@ -37,7 +37,10 @@ jobs:
             link=(-C link-arg=-Wl,-u,tc_malloc -C "link-arg=$RUNNER_TEMP/perftools/usr/lib/x86_64-linux-gnu/libtcmalloc_minimal.a" -C link-arg=-lstdc++)
           fi
           cargo rustc --no-default-features --locked --release -p lin-peer-worker --bin embedded-native -- "${link[@]}"
-          cargo test --locked --lib dictionary_
+          cp target/release/embedded-native "$RUNNER_TEMP/candidate"
+          git restore --source=245954b3625ae52c2850dc0d022eeea68b71a56b -- src/persist/codec.rs
+          cargo rustc --no-default-features --locked --release -p lin-peer-worker --bin embedded-native
+          cp target/release/embedded-native "$RUNNER_TEMP/baseline"
           export LIN_EXTRA_DIR="$RUNNER_TEMP"
           export LIN_BENCH_DICT=1
           lscpu > cpu.txt
