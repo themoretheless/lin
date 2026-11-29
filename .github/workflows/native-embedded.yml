@@ -2,7 +2,7 @@ name: Compare native embedded Rust clients
 
 on:
   push:
-    branches: [codex/paired-sqlite-fts5]
+    branches: [codex/interleaved-key-orders]
 
 permissions:
   contents: read
@@ -15,7 +15,7 @@ jobs:
   peers:
     strategy:
       matrix:
-        runner: [ubuntu-22.04, ubuntu-24.04-arm]
+        runner: [ubuntu-24.04-arm]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     env:
@@ -40,14 +40,17 @@ jobs:
           export LIN_EXTRA_DIR="$RUNNER_TEMP"
           export LIN_BENCH_DICT=1
           lscpu > cpu.txt
-          for n in 1000 10000; do
-            LIN_EXPORT_EXTRA="$LIN_EXTRA_DIR/$n.json" target/release/embedded-native lin-wal "$n" 1 "$(mktemp -d)"
+          for order in ordered late shuffled; do
+            mkdir -p "$RUNNER_TEMP/$order"
+            for n in 1000 10000; do
+              LIN_BENCH_KEY_ORDER="$order" LIN_EXPORT_EXTRA="$RUNNER_TEMP/$order/$n.json" target/release/embedded-native lin-wal "$n" 1 "$(mktemp -d)"
+            done
           done
-          python3 scripts/paired-sqlite-fts.py
+          python3 scripts/interleaved-orders.py
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: native-embedded-${{ matrix.runner }}
           path: |
             cpu.txt
-            fts-results.json
+            interleaved-orders.json
