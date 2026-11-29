@@ -7940,12 +7940,22 @@ impl Db {
             };
             let reuse_len = rows.len();
             let mut emitted = 0usize;
-            for i in memchr::memchr_iter(code, codes) {
+            let mut emit = |i: usize| {
                 write_or_push_id_title(&mut rows, emitted, reuse_len, shape, &docs_id[i], &docs_title[i]);
                 emitted += 1;
-                if emitted >= max_take {
-                    break;
+            };
+            // Dense matches make repeatedly searching for the next byte more expensive
+            // than walking the dictionary codes once. The sample only selects the scan.
+            let dense = limit.is_none() && codes.len() >= 1024
+                && codes[..64].iter().filter(|&&value| value == code).count() >= 16;
+            if dense {
+                for (i, &value) in codes.iter().enumerate() {
+                    if value == code {
+                        emit(i);
+                    }
                 }
+            } else {
+                memchr::memchr_iter(code, codes).take(max_take).for_each(emit);
             }
             rows.truncate(emitted);
             return Some(rows);
