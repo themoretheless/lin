@@ -2406,7 +2406,8 @@ pub(crate) fn build_batch_insert_rows(
     let width = shape.names().len();
 
     #[derive(Clone, Copy)]
-    enum BatchSlot {
+    enum BatchSlot<'a> {
+        Cells(&'a [Cell]),
         Col(usize),
         Hash(usize),
         Embed,
@@ -2418,7 +2419,11 @@ pub(crate) fn build_batch_insert_rows(
         } else if target == "embedding" && can_inline_embed {
             slots.push(BatchSlot::Embed);
         } else {
-            slots.push(BatchSlot::Col(find_col(target)?));
+            let ci = find_col(target)?;
+            slots.push(match &batch.cols[ci] {
+                Column::Cells(cells) => BatchSlot::Cells(cells),
+                _ => BatchSlot::Col(ci),
+            });
         }
     }
 
@@ -2455,6 +2460,7 @@ pub(crate) fn build_batch_insert_rows(
                 let eval_slot = |slot: BatchSlot, emb_vec: &mut Option<Arc<[f32]>>| -> Cell {
                     match slot {
                         BatchSlot::Col(ci) => batch.cols[ci].get(i),
+                        BatchSlot::Cells(cells) => cells.get(i).map(Cell::clone_for_borrow).unwrap_or(Cell::Null),
                         BatchSlot::Hash(bi) => {
                             let body = get_col_text(Some(bi), i).unwrap_or("");
                             Cell::SmallText(content_hash_inline(body))
@@ -2515,18 +2521,8 @@ pub(crate) fn build_batch_insert_rows(
                 let worker_chunk = n / (threads + 1);
                 let last_start = worker_chunk * (threads - 1);
                 let mut handles = Vec::with_capacity(threads - 1);
-                let workers = threads - 1;
-                let mut start = 0;
-                for worker in 1..=workers {
-                    // Earlier workers can build rows while the caller starts later workers.
-                    let lead = if n < 2048 {
-                        worker_chunk * worker * (workers - worker) / (4 * workers)
-                    } else {
-                        0
-                    };
-                    let end = worker * worker_chunk + lead;
-                    handles.push(scope.spawn(move || build_range(start, end)));
-                    start = end;
+                for start in (0..last_start).step_by(worker_chunk) {
+                    handles.push(scope.spawn(move || build_range(start, start + worker_chunk)));
                 }
                 let last = build_range(last_start, n);
                 handles
