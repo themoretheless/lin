@@ -805,7 +805,9 @@ class Sql:
                         cur.executemany(sql, rows)
                         conn.commit()
                         timings.append(float(time.perf_counter_ns() - t0))
-                    fetched = conn.execute("SELECT id, OCTET_LENGTH(embedding), LENGTH(body) FROM docs").fetchall()
+                    # SQLite gained OCTET_LENGTH only in 3.43; LENGTH of a BLOB is its byte count.
+                    blob_len = "LENGTH" if self.engine == "sqlite" else "OCTET_LENGTH"
+                    fetched = conn.execute(f"SELECT id, {blob_len}(embedding), LENGTH(body) FROM docs").fetchall()
                     got = [[r[0], int(r[1]) // 4, int(r[2])] for r in fetched]
                 elif case == "mutation_churn":
                     base_rows = [(f"mc-{i}", f"churn://{i}", "rag" if i % 2 == 0 else "sys", f"init {i}", f"body {i}", f"h-{i}") for i in range(n)]
