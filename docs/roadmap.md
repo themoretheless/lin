@@ -2,7 +2,7 @@
 
 Срез: **2026-11-29**, ветка `main`. Единственный файл с планом в репозитории: в нём хранится только несделанное. Всё реализованное перенесено в [CHANGELOG](../CHANGELOG.md), профильные документы `docs/` ([api-and-feature-matrix.md](api-and-feature-matrix.md), [storage-and-compatibility.md](storage-and-compatibility.md), [query-semantics.md](query-semantics.md), [migration-and-operations-runbooks.md](migration-and-operations-runbooks.md), [benchmark-and-evidence-guide.md](benchmark-and-evidence-guide.md)) и отчёты `benches/results/` ([2026-11-20-roadmap-acceptance](../benches/results/2026-11-20-roadmap-acceptance/report.md), [2026-11-29-g-perf-qualification](../benches/results/2026-11-29-g-perf-qualification/report.md)).
 
-Открыто **4** пунктов общего backlog (часть II: исключительно проверки, требующие внешнего endpoint Kusto, нативных ОС Linux/Windows или физических GPU Vulkan/DX12; закрыто **1993 из 2000** пунктов) и **1** платформенно-зависимый замер части I (`P4.2` на физическом Linux `ext4` / `xfs`).
+Открыто **4** пунктов общего backlog (часть II: исключительно проверки, требующие внешнего endpoint Kusto, нативной Windows или физических GPU Vulkan/DX12; закрыто **1996 из 2000** пунктов) и **1** платформенно-зависимый замер части I (`P4.2` на физическом Linux `ext4` / `xfs`).
 
 ID `LIN-xxxx` и `Rank` стабильны и не перенумеровываются (закрытые пункты удалены). Перед взятием пункта со статусом `candidate` или `qualification` сначала сверять с текущим кодом.
 
@@ -91,9 +91,9 @@ ID `LIN-xxxx` и `Rank` стабильны и не перенумеровыва�
 
 Для каждой строки итоговый критерий — её конкретный результат плюс указанный gate. Если критерий требует недоступной платформы/endpoint, статус остаётся непроверенным; mock/compile не заменяет live qualification.
 
-### Приоритетный список — 7 пунктов
+### Приоритетный список — 4 пунктов
 
-Количества: P1: 1, P2: 1, P3: 5; статусы: blocked_external: 1, candidate: 0, qualification: 6.
+Количества: P1: 1, P2: 0, P3: 3; статусы: blocked_external: 1, candidate: 0, qualification: 3.
 
 #### P1: 1 пунктов
 
@@ -101,12 +101,12 @@ ID `LIN-xxxx` и `Rank` стабильны и не перенумеровыва�
 |---:|---|---|---|---|---|---|---|
 | 22 | LIN-0006 | [D01](#d01) | Получить тестовый endpoint Kusto | OPS | blocked_external | M | G-OPS |
 
-#### P2: 1 пунктов
+#### P2: 0 пунктов
 
 | Rank | ID | Область | Задача | Тип | Статус | Объём | Gate |
 |---:|---|---|---|---|---|---|---|
 
-#### P3: 5 пунктов
+#### P3: 3 пунктов
 
 | Rank | ID | Область | Задача | Тип | Статус | Объём | Gate |
 |---:|---|---|---|---|---|---|---|
