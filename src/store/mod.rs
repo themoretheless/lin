@@ -3798,6 +3798,12 @@ impl Store {
                     return;
                 }
             }
+            // This path eagerly indexes incoming URIs even for the first large slab.
+            if rows.len() >= 512 && self.docs_by_uri.is_empty()
+                && rows[0].get_str("uri").and_then(Cell::text).is_some()
+            {
+                self.docs_by_uri.reserve(rows.len());
+            }
             let by_id = by_id_slot(&mut self.by_id, collection);
             let first = &rows[0];
             let uniform = first.shape_arc().is_some_and(|fs| {
