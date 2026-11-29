@@ -22,6 +22,12 @@ pub(crate) enum JoinFieldPlan {
 #[derive(Debug)]
 pub(crate) struct DocsProjection {
     epoch: u64,
+    groups: Vec<Option<WingGroup>>,
+}
+
+#[derive(Debug)]
+struct WingGroup {
+    positions: Vec<usize>,
     ids: Column,
     titles: Column,
 }
@@ -3735,9 +3741,14 @@ fn partition_into(
         }
 
         if name == "docs" && !need_filter && left_len >= 32_768
-            && names.as_slice() == ["id", "title"]
+            && names.as_slice() == ["id", "title"] && skip_n == 0
             && !self.store.is_disk_backed(name) && !self.store.has_deferred_doc_ops()
+            && let Some(crate::ast::Pred::Cmp { field, op: crate::ast::CmpOp::Eq, .. }) = filter
+            && field.leaf() == Some("wing")
             && let JoinLeftSource::Idxs(indices) = &source
+            && let Some((codes, _)) = self.store.docs_wing.as_indices()
+            && codes.len() == col_rows.len()
+            && let Some(&code) = indices.first().and_then(|&i| codes.get(i))
         {
             let epoch = self.store.collections.epoch();
             let cached = self.docs_projection.read().unwrap_or_else(|e| e.into_inner())
@@ -3745,38 +3756,47 @@ fn partition_into(
             let mirror = cached.or_else(|| {
                 let mut lock = self.docs_projection.write().unwrap_or_else(|e| e.into_inner());
                 if let Some(m) = lock.as_ref().filter(|m| m.epoch == epoch) { return Some(m.clone()); }
-                let diag = std::env::var_os("LIN_PROJECTION_DIAG");
-                if let Some(path) = diag.as_deref() {
-                    for _ in 0..8 { profile_projection_rows(col_rows, &indices[..left_len], path); }
+                if let Some(path) = std::env::var_os("LIN_PROJECTION_DIAG") {
+                    for _ in 0..8 { profile_projection_rows(col_rows, &indices[..left_len], &path); }
                 }
                 let init = std::time::Instant::now();
-                let mut ids = Column::tagged_text(col_rows.len());
-                let mut titles = Column::tagged_text(col_rows.len());
+                let mut counts = [0usize; 256];
+                for &wing in codes { counts[usize::from(wing)] += 1; }
+                let mut groups: Vec<_> = counts.into_iter().map(|n| (n >= 32_768).then(|| WingGroup {
+                    positions: Vec::with_capacity(n),
+                    ids: Column::tagged_text(n),
+                    titles: Column::tagged_text(n),
+                })).collect();
                 let mut id_slot = crate::store::row::FieldSlot::new("id");
                 let mut title_slot = crate::store::row::FieldSlot::new("title");
-                for row in col_rows {
-                    ids.push_tagged_text(id_slot.get(row))?;
-                    titles.push_tagged_text(title_slot.get(row))?;
+                for (i, (&wing, row)) in codes.iter().zip(col_rows).enumerate() {
+                    if let Some(group) = &mut groups[usize::from(wing)] {
+                        group.ids.push_tagged_text(id_slot.get(row))?;
+                        group.titles.push_tagged_text(title_slot.get(row))?;
+                        group.positions.push(i);
+                    }
                 }
-                let m = Arc::new(DocsProjection { epoch, ids, titles });
+                let m = Arc::new(DocsProjection { epoch, groups });
                 let init_ns = init.elapsed().as_nanos();
                 if let Some(path) = std::env::var_os("LIN_PROJECTION_INIT") {
                     use std::io::Write;
+                    let bytes = m.groups.capacity() * std::mem::size_of::<Option<WingGroup>>() +
+                        m.groups.iter().flatten().map(|g| g.positions.capacity() * std::mem::size_of::<usize>() +
+                            g.ids.heap_bytes() + g.titles.heap_bytes()).sum::<usize>();
                     let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
-                    writeln!(f, "{} {} {}", col_rows.len(), init_ns, m.ids.heap_bytes() + m.titles.heap_bytes()).unwrap();
+                    writeln!(f, "{} {} {}", col_rows.len(), init_ns, bytes).unwrap();
                 }
                 *lock = Some(m.clone());
                 Some(m)
             });
-            if let Some(m) = mirror {
-                let selected = &indices[..left_len];
-                let ids = m.ids.gather_tagged(selected);
-                let titles = m.titles.gather_tagged(selected);
-                if let (Some(ids), Some(titles)) = (ids, titles) {
-                    let mut batch = RecordBatch { names: names_arc, cols: vec![ids, titles] };
-                    finish_batch(&mut batch, skip_n, explicit_take);
-                    return Some(batch);
-                }
+            if let Some(group) = mirror.as_ref().and_then(|m| m.groups[usize::from(code)].as_ref())
+                && group.positions.as_slice() == &indices[..left_len]
+            {
+                // The index supplied the identical ordered selection. Clone the column
+                // buffers so callers retain a fully independent, materialized result.
+                let mut batch = RecordBatch { names: names_arc, cols: vec![group.ids.clone(), group.titles.clone()] };
+                finish_batch(&mut batch, skip_n, explicit_take);
+                return Some(batch);
             }
         }
 

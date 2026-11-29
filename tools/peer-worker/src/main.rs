@@ -837,6 +837,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let first_start = Instant::now();
             let initial = query.run_batch(db)?;
             let first_ns = first_start.elapsed().as_nanos();
+            if let Some(path) = std::env::var_os("LIN_PROJECTION_FIRST") {
+                use std::io::Write;
+                let mut f = std::fs::OpenOptions::new().append(true).create(true).open(path)?;
+                writeln!(f, "{first_ns}")?;
+            }
             let before = canonical(&initial.to_rows(), &fields);
             drop(initial);
             for _ in 0..3 {
