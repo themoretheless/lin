@@ -177,6 +177,207 @@ pub fn parse_program_with_limits(
     Ok(stmts)
 }
 
+/// Split and parse a `;`-separated multi-statement batch (`D12`: `LIN-0459`),
+/// properly ignoring `;` inside string literals (`"..."`), `--` line comments,
+/// `/.../` regex literals, and nested delimiters.
+pub fn parse_statement_batch(src: &str) -> Result<Vec<Stmt>, Error> {
+    parse_statement_batch_with_limits(src, DEFAULT_MAX_QUERY_BYTES, DEFAULT_MAX_AST_DEPTH)
+}
+
+pub fn parse_statement_batch_with_limits(
+    src: &str,
+    max_bytes: usize,
+    max_depth: usize,
+) -> Result<Vec<Stmt>, Error> {
+    if src.len() > max_bytes {
+        return Err(Error::new(format!(
+            "query length {} exceeds maximum allowed {} bytes",
+            src.len(),
+            max_bytes
+        )));
+    }
+    let spans = split_semicolon_batch_spans(src)?;
+    let mut out = Vec::with_capacity(spans.len());
+    for (seg_start, seg_end) in spans {
+        let seg = &src[seg_start..seg_end];
+        let mut p = Parser::new_with_limits(seg, max_depth);
+        loop {
+            p.skip();
+            if p.eof() {
+                break;
+            }
+            match p.parse_stmt() {
+                Ok(stmt) => out.push(stmt),
+                Err(mut err) => {
+                    if let Some(pos) = err.pos {
+                        err.pos = Some(seg_start + pos);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        return Err(Error::parse("empty statement batch"));
+    }
+    Ok(out)
+}
+
+fn split_semicolon_batch_spans(src: &str) -> Result<Vec<(usize, usize)>, Error> {
+    let bytes = src.as_bytes();
+    let mut spans = Vec::new();
+    let mut seg_start = 0usize;
+    let mut i = 0usize;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut brace_depth = 0usize;
+    let mut expect_regex = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        // Line comment `-- ... \n`
+        if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Double-quoted string literal `"..."`
+        if b == b'"' {
+            let open_pos = i;
+            i += 1;
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                let (line, col) = offset_to_line_col(src, open_pos);
+                return Err(Error::at(
+                    bytes.len(),
+                    format!("unterminated string (opened at {line}:{col})"),
+                ));
+            }
+            expect_regex = false;
+            continue;
+        }
+        // Regex literal `/.../` after `~` or `regex`
+        if b == b'/' && expect_regex {
+            let open_pos = i;
+            i += 1;
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i] == b'\n' {
+                    break;
+                }
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'/' {
+                    i += 1;
+                    while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                        i += 1;
+                    }
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                let (line, col) = offset_to_line_col(src, open_pos);
+                return Err(Error::at(
+                    open_pos,
+                    format!("unterminated regex literal (line {line}:{col})"),
+                ));
+            }
+            expect_regex = false;
+            continue;
+        }
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if is_ident_start_byte(b) {
+            let id_start = i;
+            i += 1;
+            while i < bytes.len() && is_ident_continue_byte(bytes[i]) {
+                i += 1;
+            }
+            expect_regex = &src[id_start..i] == "regex";
+            continue;
+        }
+        match b {
+            b'~' => {
+                expect_regex = true;
+                i += 1;
+            }
+            b'(' => {
+                paren_depth += 1;
+                expect_regex = false;
+                i += 1;
+            }
+            b')' => {
+                paren_depth = paren_depth.saturating_sub(1);
+                expect_regex = false;
+                i += 1;
+            }
+            b'[' => {
+                bracket_depth += 1;
+                expect_regex = false;
+                i += 1;
+            }
+            b']' => {
+                bracket_depth = bracket_depth.saturating_sub(1);
+                expect_regex = false;
+                i += 1;
+            }
+            b'{' => {
+                brace_depth += 1;
+                expect_regex = false;
+                i += 1;
+            }
+            b'}' => {
+                brace_depth = brace_depth.saturating_sub(1);
+                expect_regex = false;
+                i += 1;
+            }
+            b';' if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 => {
+                if has_non_comment_tokens(&src[seg_start..i]) {
+                    spans.push((seg_start, i));
+                }
+                i += 1;
+                seg_start = i;
+                expect_regex = false;
+            }
+            _ => {
+                expect_regex = false;
+                i += 1;
+            }
+        }
+    }
+
+    if seg_start < bytes.len() && has_non_comment_tokens(&src[seg_start..]) {
+        spans.push((seg_start, bytes.len()));
+    }
+    Ok(spans)
+}
+
+fn has_non_comment_tokens(seg: &str) -> bool {
+    let mut p = Parser::new_with_limits(seg, DEFAULT_MAX_AST_DEPTH);
+    p.skip();
+    !p.eof()
+}
+
 struct Parser<'a> {
     src: &'a str,
     pos: usize,
@@ -675,6 +876,12 @@ impl<'a> Parser<'a> {
                 "index" => return Ok(Stmt::Decl(self.parse_index()?)),
                 "owned" => return Ok(Stmt::Decl(self.parse_owned()?)),
                 "col" => return Ok(Stmt::Decl(self.parse_col()?)),
+                "constraint" => {
+                    if let Some(decl) = self.try_parse_constraint_decl()? {
+                        return Ok(Stmt::Decl(decl));
+                    }
+                    self.pos = save;
+                }
                 "rel" => return Ok(Stmt::Decl(self.parse_rel()?)),
                 "fk" => return Ok(Stmt::Decl(self.parse_fk()?)),
                 "guard" => return Ok(Stmt::Decl(self.parse_guard()?)),
@@ -1855,10 +2062,11 @@ impl<'a> Parser<'a> {
                 return Ok(v);
             }
         }
-        if b == b'$' {
+        if b == b'$' || b == b':' {
+            let sigil = b as char;
             self.pos += 1;
             if !self.starts_ident() {
-                return Err(self.err("expected parameter name after `$`"));
+                return Err(self.err(format!("expected parameter name after `{sigil}`")));
             }
             let start = self.pos;
             let bytes = self.src.as_bytes();
@@ -2279,8 +2487,37 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_col(&mut self) -> Result<Decl, Error> {
+        let mut strict = false;
+        let mut append = false;
+        // Support `col strict items { ... }` while still allowing a collection named `strict` (`col strict { ... }`).
+        loop {
+            let save = self.pos;
+            if self.eat_kw("strict") {
+                if self.peek_after_skip() == Some('{') {
+                    self.pos = save;
+                    break;
+                }
+                strict = true;
+            } else if self.eat_kw("append") {
+                if self.peek_after_skip() == Some('{') {
+                    self.pos = save;
+                    break;
+                }
+                append = true;
+            } else {
+                break;
+            }
+        }
         let name = self.expect_ident()?;
-        let append = self.eat_kw("append");
+        loop {
+            if self.eat_kw("append") {
+                append = true;
+            } else if self.eat_kw("strict") {
+                strict = true;
+            } else {
+                break;
+            }
+        }
         self.expect_char('{')?;
         let mut fields = Vec::new();
         loop {
@@ -2301,22 +2538,148 @@ impl<'a> Parser<'a> {
         Ok(Decl::Col {
             name,
             append,
+            strict,
             fields,
         })
     }
 
     fn parse_type_expr(&mut self) -> Result<TypeExpr, Error> {
-        if self.eat_kw("vec") {
+        let base = if self.eat_char('(') {
+            let inner = self.parse_type_expr()?;
+            self.expect_char(')')?;
+            inner
+        } else if self.eat_kw("vec") {
             self.expect_char('[')?;
             let dim = self.expect_int()?;
             self.expect_char(']')?;
             self.expect_char('@')?;
             let model = self.parse_hyphen_ident()?;
-            return Ok(TypeExpr::Vec { dim, model });
+            TypeExpr::Vec { dim, model }
+        } else {
+            let first = self.expect_ident()?;
+            let _ = self.eat_kw("unique");
+            if self.peek_after_skip() == Some('|') {
+                let mut members = vec![first];
+                while self.eat_char('|') {
+                    let next = self.expect_ident()?;
+                    members.push(next);
+                }
+                TypeExpr::Union(members)
+            } else {
+                TypeExpr::Named(first)
+            }
+        };
+        if self.eat_char('!') {
+            Ok(TypeExpr::Annotated {
+                inner: Box::new(base),
+                nullable: false,
+            })
+        } else if self.eat_char('?') {
+            Ok(TypeExpr::Annotated {
+                inner: Box::new(base),
+                nullable: true,
+            })
+        } else {
+            Ok(base)
         }
-        let name = self.expect_ident()?;
-        let _ = self.eat_kw("unique");
-        Ok(TypeExpr::Named(name))
+    }
+
+    fn try_parse_constraint_decl(&mut self) -> Result<Option<Decl>, Error> {
+        use crate::constraints::{
+            CheckConstraint, ConstraintKind, ConstraintValidationMode, NamedConstraint,
+            NullDistinctness,
+        };
+        let save = self.pos;
+        let Some(cname) = self.eat_ident_str() else {
+            self.pos = save;
+            return Ok(None);
+        };
+        if !self.eat_kw("on") {
+            self.pos = save;
+            return Ok(None);
+        }
+        let name = cname.to_string();
+        let collection = self.expect_ident()?;
+
+        let kind = if self.eat_kw("unique") {
+            let fields = self.parse_delimited(
+                '[',
+                ']',
+                "expected `,` or `]` in unique constraint",
+                Some("empty unique constraint"),
+                Self::expect_ident,
+            )?;
+            let mut null_distinctness = NullDistinctness::Distinct;
+            if self.eat_kw("nulls") {
+                if self.eat_kw("not") {
+                    self.expect_kw("distinct")?;
+                    null_distinctness = NullDistinctness::NotDistinct;
+                } else {
+                    self.expect_kw("distinct")?;
+                    null_distinctness = NullDistinctness::Distinct;
+                }
+            }
+            let partial_pred = if self.eat_kw("where") {
+                Some(self.parse_pred()?)
+            } else {
+                None
+            };
+            ConstraintKind::Unique {
+                fields,
+                null_distinctness,
+                partial_pred,
+            }
+        } else if self.eat_kw("check") {
+            self.expect_char('(')?;
+            self.skip();
+            let pred_start = self.pos;
+            let pred = self.parse_pred()?;
+            let expr_src = self.src[pred_start..self.pos].trim().to_string();
+            self.expect_char(')')?;
+            ConstraintKind::Check(CheckConstraint::from_pred(pred, expr_src))
+        } else if self.eat_kw("not") {
+            self.expect_kw("null")?;
+            let field = self.expect_ident()?;
+            ConstraintKind::NotNull { field }
+        } else if self.eat_kw("fk") || self.eat_kw("foreign") {
+            let _ = self.eat_kw("key");
+            let field = self.expect_ident()?;
+            if !self.eat_op("->") && !self.eat_kw("references") {
+                return Err(self.err("expected `->` or `references` in foreign key constraint"));
+            }
+            let ref_collection = self.expect_ident()?;
+            self.expect_char('.')?;
+            let ref_field = self.expect_ident()?;
+            ConstraintKind::ForeignKey {
+                field,
+                ref_collection,
+                ref_field,
+            }
+        } else {
+            return Err(
+                self.err("expected `unique`, `check`, `not null`, or `fk` in constraint declaration")
+            );
+        };
+
+        let mode = if self.eat_kw("deferred") {
+            ConstraintValidationMode::Deferred
+        } else if self.eat_kw("novalidate") {
+            ConstraintValidationMode::Novalidate
+        } else if self.eat_kw("not") {
+            self.expect_kw("valid")?;
+            ConstraintValidationMode::Novalidate
+        } else {
+            let _ = self.eat_kw("immediate");
+            ConstraintValidationMode::Immediate
+        };
+
+        Ok(Some(Decl::Constraint(NamedConstraint {
+            name,
+            collection,
+            kind,
+            mode,
+            validated: mode != ConstraintValidationMode::Novalidate,
+        })))
     }
 
     fn parse_rel(&mut self) -> Result<Decl, Error> {
@@ -2639,6 +3002,14 @@ fn inspect_stmt(
                         inspect_pred(p, params);
                     }
                 }
+                Decl::Constraint(c) => {
+                    cols.insert(c.collection.clone());
+                    if let crate::constraints::ConstraintKind::ForeignKey { ref_collection, .. } =
+                        &c.kind
+                    {
+                        cols.insert(ref_collection.clone());
+                    }
+                }
                 Decl::Rel { .. } | Decl::RelReverse { .. } | Decl::Owned { .. } => {}
             }
         }
@@ -2926,9 +3297,13 @@ fn fmt_decl_canon(out: &mut String, d: &Decl) {
         Decl::Col {
             name,
             append,
+            strict,
             fields,
         } => {
             out.push_str("col ");
+            if *strict {
+                out.push_str("strict ");
+            }
             out.push_str(name);
             if *append {
                 out.push_str(" append");
@@ -3018,6 +3393,40 @@ fn fmt_decl_canon(out: &mut String, d: &Decl) {
             }
             out.push_str(" }");
         }
+        Decl::Constraint(c) => {
+            let _ = write!(out, "constraint {} on {} ", c.name, c.collection);
+            match &c.kind {
+                crate::constraints::ConstraintKind::Unique {
+                    fields,
+                    null_distinctness,
+                    partial_pred,
+                } => {
+                    let _ = write!(out, "unique [{}] {null_distinctness}", fields.join(", "));
+                    if let Some(p) = partial_pred {
+                        out.push_str(" where ");
+                        fmt_pred_canon(out, p, 0);
+                    }
+                }
+                crate::constraints::ConstraintKind::Check(chk) => {
+                    out.push_str("check (");
+                    fmt_pred_canon(out, &chk.pred, 0);
+                    out.push(')');
+                }
+                crate::constraints::ConstraintKind::NotNull { field } => {
+                    let _ = write!(out, "not null {field}");
+                }
+                crate::constraints::ConstraintKind::ForeignKey {
+                    field,
+                    ref_collection,
+                    ref_field,
+                } => {
+                    let _ = write!(out, "fk {field} -> {ref_collection}.{ref_field}");
+                }
+            }
+            if c.mode != crate::constraints::ConstraintValidationMode::Immediate {
+                let _ = write!(out, " {}", c.mode);
+            }
+        }
     }
 }
 
@@ -3027,6 +3436,25 @@ fn fmt_type_expr_canon(out: &mut String, ty: &TypeExpr) {
         TypeExpr::Named(n) => out.push_str(n),
         TypeExpr::Vec { dim, model } => {
             let _ = write!(out, "vec[{dim}]@{model}");
+        }
+        TypeExpr::Union(parts) => {
+            for (i, p) in parts.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(" | ");
+                }
+                out.push_str(p);
+            }
+        }
+        TypeExpr::Annotated { inner, nullable } => {
+            let parens = matches!(**inner, TypeExpr::Union(_));
+            if parens {
+                out.push('(');
+            }
+            fmt_type_expr_canon(out, inner);
+            if parens {
+                out.push(')');
+            }
+            out.push(if *nullable { '?' } else { '!' });
         }
     }
 }

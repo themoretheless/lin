@@ -759,6 +759,25 @@ fn write_type_expr(out: &mut String, t: &TypeExpr) {
                 let _ = write!(out, "vec[{dim}, {model:?}]");
             }
         }
+        TypeExpr::Union(parts) => {
+            for (i, p) in parts.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(" | ");
+                }
+                out.push_str(p);
+            }
+        }
+        TypeExpr::Annotated { inner, nullable } => {
+            let needs_parens = matches!(**inner, TypeExpr::Union(_));
+            if needs_parens {
+                out.push('(');
+            }
+            write_type_expr(out, inner);
+            if needs_parens {
+                out.push(')');
+            }
+            out.push(if *nullable { '?' } else { '!' });
+        }
     }
 }
 
@@ -768,9 +787,15 @@ fn fmt_decl(d: &Decl) -> String {
         Decl::Col {
             name,
             append,
+            strict,
             fields,
         } => {
-            let kw = if *append { "append col" } else { "col" };
+            let kw = match (*append, *strict) {
+                (true, true) => "col strict append",
+                (true, false) => "append col",
+                (false, true) => "col strict",
+                (false, false) => "col",
+            };
             let _ = write!(out, "{kw} {name} {{ ");
             for (i, (k, t)) in fields.iter().enumerate() {
                 if i > 0 {
@@ -851,6 +876,9 @@ fn fmt_decl(d: &Decl) -> String {
                 write_type_expr(&mut out, t);
             }
             out.push_str(" }");
+        }
+        Decl::Constraint(c) => {
+            let _ = write!(out, "constraint {} on {}", c.name, c.collection);
         }
     }
     out

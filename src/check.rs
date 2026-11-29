@@ -97,11 +97,14 @@ fn unknown_collection_err(name: &str, cat: &Catalog, env: Option<&Bindings>) -> 
 }
 
 fn unknown_col_field_err(field: &str, col: &catalog::Collection) -> Error {
-    if let Some(sug) = suggest_closest(field, col.fields.keys().map(String::as_str)) {
+    let err = if let Some(sug) = suggest_closest(field, col.fields.keys().map(String::as_str)) {
         Error::new(format!("unknown field: {field} (did you mean '{sug}'?)"))
     } else {
         Error::new(format!("unknown field: {field}"))
-    }
+    };
+    err.with_code(crate::error::ErrorCode::CheckSchema)
+        .with_collection(col.name.clone())
+        .with_field(field.to_string())
 }
 
 fn unknown_qualified_field_err(col_name: &str, field: &str, col: &catalog::Collection) -> Error {
@@ -188,9 +191,19 @@ pub(crate) fn check_single_insert_borrowed(
         let info = col
             .field(name)
             .ok_or_else(|| unknown_col_field_err(name, col))?;
-        check_value_as(value, info.ty, cat)?;
+        check_field_value(value, collection, name, info, cat)?;
     }
+    check_missing_non_null_fields(fields.iter().map(|(k, _)| *k), collection, col)?;
     Ok(())
+}
+
+pub(crate) fn check_pred_on_collection(
+    pred: &Pred,
+    collection: &str,
+    cat: &Catalog,
+) -> Result<(), Error> {
+    let scope = scope_of(collection, cat)?;
+    check_pred(pred, &scope, cat)
 }
 
 pub(crate) fn check_query_only(q: &Query, cat: &Catalog) -> Result<(), Error> {
@@ -228,14 +241,18 @@ pub fn check_program(stmts: &[Stmt], cat: &Catalog) -> Result<(Bindings, Option<
     Ok((env, staged))
 }
 
-fn check_records_bulk(
-    records: &[Record],
-    col: &catalog::Collection,
+fn check_records_bulk<'a>(
+    records: &'a [Record],
+    collection: &str,
+    col: &'a catalog::Collection,
     cat: &Catalog,
 ) -> Result<(), Error> {
-    let mut shape_cache: smallvec::SmallVec<[(&str, Type); 12]> = smallvec::SmallVec::new();
+    let has_non_null = col.fields.values().any(catalog::FieldInfo::is_non_null);
+    let mut shape_cache: smallvec::SmallVec<[(&'a str, &'a catalog::FieldInfo); 12]> =
+        smallvec::SmallVec::new();
     for record in records {
-        if !shape_cache.is_empty()
+        if !has_non_null
+            && !shape_cache.is_empty()
             && record.fields.len() == shape_cache.len()
             && record
                 .fields
@@ -243,8 +260,8 @@ fn check_records_bulk(
                 .zip(shape_cache.iter())
                 .all(|((k, _), (ck, _))| k.as_str() == *ck)
         {
-            for ((_, value), &(_, ty)) in record.fields.iter().zip(shape_cache.iter()) {
-                check_value_as(value, ty, cat)?;
+            for ((fname, value), &(_, info)) in record.fields.iter().zip(shape_cache.iter()) {
+                check_field_value(value, collection, fname, info, cat)?;
             }
             continue;
         }
@@ -253,8 +270,15 @@ fn check_records_bulk(
             let info = col
                 .field(name)
                 .ok_or_else(|| unknown_col_field_err(name, col))?;
-            check_value_as(value, info.ty, cat)?;
-            shape_cache.push((name.as_str(), info.ty));
+            check_field_value(value, collection, name, info, cat)?;
+            shape_cache.push((name.as_str(), info));
+        }
+        if has_non_null {
+            check_missing_non_null_fields(
+                record.fields.iter().map(|(k, _)| k.as_str()),
+                collection,
+                col,
+            )?;
         }
     }
     Ok(())
@@ -275,7 +299,7 @@ fn check_in(stmt: &Stmt, cat: &Catalog, env: &Bindings) -> Result<(), Error> {
             if records.is_empty() {
                 return Err(Error::new("empty list"));
             }
-            check_records_bulk(records, facts, cat)?;
+            check_records_bulk(records, "facts", facts, cat)?;
         }
         Stmt::AppendEdges { edges } => {
             if edges.is_empty() {
@@ -308,7 +332,7 @@ fn check_in(stmt: &Stmt, cat: &Catalog, env: &Bindings) -> Result<(), Error> {
             if records.len() != 1 && !edges.is_empty() {
                 return Err(Error::new("with not allowed on bulk insert"));
             }
-            check_records_bulk(records, col, cat)?;
+            check_records_bulk(records, collection, col, cat)?;
             for e in edges {
                 if cat.rel(&e.rel).is_none() {
                     return Err(Error::new(format!("unknown rel: {}", e.rel)));
@@ -411,6 +435,35 @@ fn check_in(stmt: &Stmt, cat: &Catalog, env: &Bindings) -> Result<(), Error> {
     Ok(())
 }
 
+fn check_type_expr_decl(ty: &TypeExpr, allow_owned: bool, cat: &Catalog) -> Result<(), Error> {
+    match ty {
+        TypeExpr::Named(n) => {
+            if Type::from_name(n).is_none()
+                && crate::scalars::ScalarKind::from_name(n).is_none()
+                && !(allow_owned && cat.owned.contains_key(n))
+            {
+                return Err(Error::new(format!("unknown type: {n}"))
+                    .with_code(crate::error::ErrorCode::CheckType));
+            }
+        }
+        TypeExpr::Vec { dim, .. } => {
+            if *dim <= 0 {
+                return Err(
+                    Error::new("vec dim must be positive")
+                        .with_code(crate::error::ErrorCode::CheckType),
+                );
+            }
+        }
+        TypeExpr::Union(parts) => {
+            catalog::UnionType::from_names(parts)?;
+        }
+        TypeExpr::Annotated { inner, .. } => {
+            check_type_expr_decl(inner, allow_owned, cat)?;
+        }
+    }
+    Ok(())
+}
+
 fn check_decl(d: &Decl, cat: &Catalog) -> Result<(), Error> {
     match d {
         Decl::Col { name, fields, .. } => {
@@ -418,18 +471,7 @@ fn check_decl(d: &Decl, cat: &Catalog) -> Result<(), Error> {
                 return Err(Error::new(format!("collection exists: {name}")));
             }
             for (_, ty) in fields {
-                match ty {
-                    TypeExpr::Named(n) => {
-                        if Type::from_name(n).is_none() && !cat.owned.contains_key(n) {
-                            return Err(Error::new(format!("unknown type: {n}")));
-                        }
-                    }
-                    TypeExpr::Vec { dim, .. } => {
-                        if *dim <= 0 {
-                            return Err(Error::new("vec dim must be positive"));
-                        }
-                    }
-                }
+                check_type_expr_decl(ty, true, cat)?;
             }
         }
         Decl::Rel { name, .. } => {
@@ -496,18 +538,14 @@ fn check_decl(d: &Decl, cat: &Catalog) -> Result<(), Error> {
                 return Err(Error::new("empty owned"));
             }
             for (fname, ty) in fields {
-                match ty {
-                    TypeExpr::Named(n) => {
-                        if Type::from_name(n).is_none() {
-                            return Err(Error::new(format!("unknown type: {n}")));
-                        }
-                    }
-                    TypeExpr::Vec { .. } => {}
-                }
+                check_type_expr_decl(ty, false, cat)?;
                 if fname.is_empty() {
                     return Err(Error::new("empty owned field"));
                 }
             }
+        }
+        Decl::Constraint(c) => {
+            crate::constraints::validate_constraint_schema(c, cat)?;
         }
         Decl::Index {
             collection,
@@ -1056,6 +1094,68 @@ fn pred_fields_present_in_record(pred: &Pred, record: &Record) -> bool {
     }
 }
 
+fn check_field_value(
+    value: &Value,
+    collection: &str,
+    fname: &str,
+    info: &catalog::FieldInfo,
+    cat: &Catalog,
+) -> Result<(), Error> {
+    if matches!(value, Value::Param(_)) {
+        return Ok(());
+    }
+    if let Value::Name(n) = value
+        && n == "null"
+    {
+        if info.is_non_null() {
+            return Err(Error::new(format!(
+                "non-null field `{collection}.{fname}` cannot be null"
+            ))
+            .with_code(crate::error::ErrorCode::CheckSchema)
+            .with_collection(collection.to_string())
+            .with_field(fname.to_string()));
+        }
+        return Ok(());
+    }
+    if let Some(ref u) = info.union {
+        if !u.matches_ast_value(value, cat) {
+            let got = value_type(value, cat)
+                .map(Type::name)
+                .unwrap_or("invalid literal");
+            return Err(Error::new(format!(
+                "type mismatch on `{collection}.{fname}`: expected {u}, found {got}"
+            ))
+            .with_code(crate::error::ErrorCode::CheckType)
+            .with_collection(collection.to_string())
+            .with_field(fname.to_string()));
+        }
+        return Ok(());
+    }
+    check_value_as(value, info.ty, cat)
+}
+
+fn check_missing_non_null_fields<'a>(
+    present_keys: impl Iterator<Item = &'a str>,
+    collection: &str,
+    col: &catalog::Collection,
+) -> Result<(), Error> {
+    let mut present: smallvec::SmallVec<[&str; 16]> = smallvec::SmallVec::new();
+    for k in present_keys {
+        present.push(k);
+    }
+    for (fname, info) in &col.fields {
+        if info.is_non_null() && !present.contains(&fname.as_str()) {
+            return Err(Error::new(format!(
+                "non-null field `{collection}.{fname}` cannot be missing on insert"
+            ))
+            .with_code(crate::error::ErrorCode::CheckSchema)
+            .with_collection(collection.to_string())
+            .with_field(fname.clone()));
+        }
+    }
+    Ok(())
+}
+
 fn check_record_col(
     record: &Record,
     collection: &str,
@@ -1074,7 +1174,14 @@ fn check_record_col(
         {
             layer_raw = s.as_ref() == "raw";
         }
-        check_value_as(value, info.ty, cat)?;
+        check_field_value(value, collection, name, info, cat)?;
+    }
+    if !is_update {
+        check_missing_non_null_fields(
+            record.fields.iter().map(|(k, _)| k.as_str()),
+            collection,
+            col,
+        )?;
     }
     if is_update {
         for (name, _) in &record.fields {
@@ -1329,7 +1436,22 @@ fn check_pred_inner<'p>(
             if values.is_empty() {
                 return Err(Error::new("empty `in` list"));
             }
+            let union_opt = field
+                .leaf()
+                .and_then(|lf| base_col.and_then(|c| c.field(lf)))
+                .and_then(|fi| fi.union.as_ref());
             for v in values {
+                if let Some(u) = union_opt {
+                    if !u.matches_ast_value(v, cat) {
+                        let rty = value_type(v, cat)?;
+                        return Err(Error::new(format!(
+                            "type mismatch in `in`: {u} vs {}",
+                            rty.name()
+                        ))
+                        .with_code(crate::error::ErrorCode::CheckType));
+                    }
+                    continue;
+                }
                 let rty = value_type(v, cat)?;
                 if !types_ok(rty, lty) && !types_ok(lty, rty) {
                     return Err(Error::new(format!(
@@ -1342,6 +1464,36 @@ fn check_pred_inner<'p>(
         }
         Pred::Cmp { field, op, value } => {
             let lty = require_pred_field(scope, base_col, field, cat, last_field)?;
+            if let Some(u) = field
+                .leaf()
+                .and_then(|lf| base_col.and_then(|c| c.field(lf)))
+                .and_then(|fi| fi.union.as_ref())
+            {
+                if !u.matches_ast_value(value, cat) {
+                    let rty = value_type(value, cat)?;
+                    return Err(Error::new(format!(
+                        "type mismatch: {u} {} {}",
+                        op.as_str(),
+                        rty.name()
+                    ))
+                    .with_code(crate::error::ErrorCode::CheckType));
+                }
+                if matches!(op, CmpOp::Gt | CmpOp::Lt | CmpOp::Ge | CmpOp::Le)
+                    && !matches!(value, Value::Param(_))
+                {
+                    let rty = value_type(value, cat)?;
+                    let ord_ok = matches!(rty, Type::I64 | Type::F64 | Type::Time | Type::Dur);
+                    if !ord_ok {
+                        return Err(Error::new(format!(
+                            "type mismatch: {u} {} {}",
+                            op.as_str(),
+                            rty.name()
+                        ))
+                        .with_code(crate::error::ErrorCode::CheckType));
+                    }
+                }
+                return Ok(());
+            }
             let rty = value_type(value, cat)?;
             match op {
                 CmpOp::Eq | CmpOp::Ne => {
@@ -1800,8 +1952,357 @@ fn stmt_context(stmt: &Stmt) -> (Option<&str>, Option<&Query>) {
         Stmt::Decl(Decl::Guard { collection, .. })
         | Stmt::Decl(Decl::Filter { collection, .. })
         | Stmt::Decl(Decl::Index { collection, .. }) => (Some(collection.as_str()), None),
+        Stmt::Decl(Decl::Constraint(c)) => (Some(c.collection.as_str()), None),
         _ => (None, None),
     }
+}
+
+/// Static expectation recorded for a `:param` / `$param` placeholder in [`crate::PreparedNamed`] (`LIN-0458`).
+#[derive(Debug, Clone)]
+pub(crate) struct ParamExpectation {
+    pub collection: Option<String>,
+    pub field: Option<String>,
+    pub expected_type: Type,
+    pub field_info: Option<catalog::FieldInfo>,
+    pub allow_null_literal: bool,
+    pub strict_numeric_or_type: bool,
+}
+
+impl ParamExpectation {
+    pub(crate) fn validate_value(
+        &self,
+        param_name: &str,
+        value: &Value,
+        cat: &Catalog,
+    ) -> Result<(), Error> {
+        if matches!(value, Value::Param(_)) {
+            return Err(Error::check(format!(
+                "parameter `{param_name}` cannot bind another unbound parameter placeholder"
+            ))
+            .with_code(crate::error::ErrorCode::CheckSchema));
+        }
+        if let Value::Name(n) = value
+            && n == "null"
+        {
+            if !self.allow_null_literal {
+                return Err(Error::check(format!(
+                    "parameter `{param_name}` cannot bind `null` in this context"
+                ))
+                .with_code(crate::error::ErrorCode::CheckType));
+            }
+            if let Some(ref fi) = self.field_info
+                && fi.is_non_null()
+            {
+                return Err(Error::check(format!(
+                    "parameter `{param_name}` cannot bind `null` to non-null field `{}`",
+                    self.field.as_deref().unwrap_or(param_name)
+                ))
+                .with_code(crate::error::ErrorCode::CheckSchema));
+            }
+            return Ok(());
+        }
+        if let Some(ref fi) = self.field_info
+            && let Some(ref u) = fi.union
+        {
+            if !u.matches_ast_value(value, cat) {
+                let got = value_type(value, cat)
+                    .map(Type::name)
+                    .unwrap_or("invalid value");
+                return Err(Error::check(format!(
+                    "type mismatch for parameter `{param_name}`: expected {u}, found {got}"
+                ))
+                .with_code(crate::error::ErrorCode::CheckType));
+            }
+            return Ok(());
+        }
+        let got = value_type(value, cat).map_err(|e| e.with_code(crate::error::ErrorCode::CheckType))?;
+        let ok = if self.strict_numeric_or_type && self.expected_type == Type::I64 {
+            matches!(got, Type::I64)
+        } else {
+            types_ok(got, self.expected_type)
+        };
+        if !ok {
+            let mut err = Error::check(format!(
+                "type mismatch for parameter `{param_name}`: expected {}, found {}",
+                self.expected_type.name(),
+                got.name()
+            ))
+            .with_code(crate::error::ErrorCode::CheckType);
+            if let Some(ref col) = self.collection {
+                err = err.with_collection(col.clone());
+            }
+            if let Some(ref fld) = self.field {
+                err = err.with_field(fld.clone());
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+}
+
+/// Extract ordered parameter names and static type/nullability expectations across `stmts` (`LIN-0458`).
+pub(crate) fn collect_param_expectations(
+    stmts: &[Stmt],
+    cat: &Catalog,
+) -> (Vec<String>, BTreeMap<String, Vec<ParamExpectation>>) {
+    let mut order: Vec<String> = Vec::new();
+    let mut map: BTreeMap<String, Vec<ParamExpectation>> = BTreeMap::new();
+    let mut env = Bindings::new();
+    let mut staged: Option<Catalog> = None;
+
+    let mut push_exp = |pname: &str, exp: ParamExpectation| {
+        if !order.iter().any(|x| x == pname) {
+            order.push(pname.to_string());
+        }
+        map.entry(pname.to_string()).or_default().push(exp);
+    };
+
+    fn walk_pred_params(
+        pred: &Pred,
+        scope: &Scope,
+        cat: &Catalog,
+        push: &mut dyn FnMut(&str, ParamExpectation),
+    ) {
+        match pred {
+            Pred::And(a, b) | Pred::Or(a, b) => {
+                walk_pred_params(a, scope, cat, push);
+                walk_pred_params(b, scope, cat, push);
+            }
+            Pred::Not(inner) => walk_pred_params(inner, scope, cat, push),
+            Pred::Cmp { field, value, .. } => {
+                if let Value::Param(pname) = value {
+                    let fname = field.as_str();
+                    let expected_type = scope.ty_of(&fname, cat).unwrap_or(Type::Var);
+                    let finfo = field
+                        .leaf()
+                        .and_then(|lf| cat.collection(&scope.primary).and_then(|c| c.field(lf)))
+                        .cloned();
+                    push(
+                        pname,
+                        ParamExpectation {
+                            collection: Some(scope.primary.clone()),
+                            field: Some(fname),
+                            expected_type,
+                            field_info: finfo,
+                            allow_null_literal: false,
+                            strict_numeric_or_type: false,
+                        },
+                    );
+                }
+            }
+            Pred::In { field, values } => {
+                let fname = field.as_str();
+                let expected_type = scope.ty_of(&fname, cat).unwrap_or(Type::Var);
+                let finfo = field
+                    .leaf()
+                    .and_then(|lf| cat.collection(&scope.primary).and_then(|c| c.field(lf)))
+                    .cloned();
+                for v in values {
+                    if let Value::Param(pname) = v {
+                        push(
+                            pname,
+                            ParamExpectation {
+                                collection: Some(scope.primary.clone()),
+                                field: Some(fname.clone()),
+                                expected_type,
+                                field_info: finfo.clone(),
+                                allow_null_literal: false,
+                                strict_numeric_or_type: false,
+                            },
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn walk_query_params(
+        q: &Query,
+        cat: &Catalog,
+        env: &Bindings,
+        push: &mut dyn FnMut(&str, ParamExpectation),
+    ) {
+        let mut cur_scope = match &q.source {
+            Source::Collection(name) => scope_of(name, cat)
+                .ok()
+                .or_else(|| env.get(name).cloned())
+                .unwrap_or_else(|| Scope {
+                    primary: name.clone(),
+                    base_from_catalog: false,
+                    fields: BTreeMap::new(),
+                }),
+            Source::Page(_) => scope_of("docs", cat).unwrap_or_else(|_| Scope::edges()),
+            Source::Catalog => scope_of("catalog", cat).unwrap_or_else(|_| Scope::edges()),
+        };
+        for step in &q.steps {
+            match step {
+                Step::Filter(p) => walk_pred_params(p, &cur_scope, cat, push),
+                Step::Union(rhs) => walk_query_params(rhs, cat, env, push),
+                Step::Join { collection, .. } => {
+                    let _ = cur_scope.add_join(collection, cat);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    for stmt in stmts {
+        let view = staged.as_ref().unwrap_or(cat);
+        match stmt {
+            Stmt::Query(q) | Stmt::IdbSlice { query: q } => {
+                walk_query_params(q, view, &env, &mut push_exp);
+            }
+            Stmt::Let { name, query } => {
+                walk_query_params(query, view, &env, &mut push_exp);
+                if let Ok(s) = check_query(query, view, &env) {
+                    env.insert(name.clone(), s);
+                }
+            }
+            Stmt::Insert {
+                collection,
+                records,
+                edges,
+            } => {
+                let col_opt = view.collection(collection);
+                for rec in records {
+                    for (fname, val) in &rec.fields {
+                        if let Value::Param(pname) = val {
+                            let finfo = col_opt.and_then(|c| c.field(fname)).cloned();
+                            let expected_type = finfo.as_ref().map_or(Type::Var, |f| f.ty);
+                            push_exp(
+                                pname,
+                                ParamExpectation {
+                                    collection: Some(collection.clone()),
+                                    field: Some(fname.clone()),
+                                    expected_type,
+                                    field_info: finfo,
+                                    allow_null_literal: true,
+                                    strict_numeric_or_type: true,
+                                },
+                            );
+                        }
+                    }
+                }
+                for edge in edges {
+                    if let EdgeTarget::Value(Value::Param(pname)) = &edge.target {
+                        push_exp(
+                            pname,
+                            ParamExpectation {
+                                collection: Some(collection.clone()),
+                                field: None,
+                                expected_type: Type::Id,
+                                field_info: None,
+                                allow_null_literal: false,
+                                strict_numeric_or_type: false,
+                            },
+                        );
+                    }
+                }
+            }
+            Stmt::Update {
+                collection,
+                pred,
+                record,
+                ..
+            } => {
+                if let Some(p) = pred
+                    && let Ok(sc) = scope_of(collection, view)
+                {
+                    walk_pred_params(p, &sc, view, &mut push_exp);
+                }
+                let col_opt = view.collection(collection);
+                for (fname, val) in &record.fields {
+                    if let Value::Param(pname) = val {
+                        let finfo = col_opt.and_then(|c| c.field(fname)).cloned();
+                        let expected_type = finfo.as_ref().map_or(Type::Var, |f| f.ty);
+                        push_exp(
+                            pname,
+                            ParamExpectation {
+                                collection: Some(collection.clone()),
+                                field: Some(fname.clone()),
+                                expected_type,
+                                field_info: finfo,
+                                allow_null_literal: true,
+                                strict_numeric_or_type: true,
+                            },
+                        );
+                    }
+                }
+            }
+            Stmt::Delete {
+                collection, pred, ..
+            } => {
+                if let Ok(sc) = scope_of(collection, view) {
+                    walk_pred_params(pred, &sc, view, &mut push_exp);
+                }
+            }
+            Stmt::AppendFacts { records } => {
+                let col_opt = view.collection("facts");
+                for rec in records {
+                    for (fname, val) in &rec.fields {
+                        if let Value::Param(pname) = val {
+                            let finfo = col_opt.and_then(|c| c.field(fname)).cloned();
+                            let expected_type = finfo.as_ref().map_or(Type::Text, |f| f.ty);
+                            push_exp(
+                                pname,
+                                ParamExpectation {
+                                    collection: Some("facts".into()),
+                                    field: Some(fname.clone()),
+                                    expected_type,
+                                    field_info: finfo,
+                                    allow_null_literal: false,
+                                    strict_numeric_or_type: false,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+            Stmt::AppendEdges { edges } => {
+                for e in edges {
+                    for val in [&e.from, &e.to] {
+                        if let Value::Param(pname) = val {
+                            push_exp(
+                                pname,
+                                ParamExpectation {
+                                    collection: None,
+                                    field: None,
+                                    expected_type: Type::Id,
+                                    field_info: None,
+                                    allow_null_literal: false,
+                                    strict_numeric_or_type: false,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+            Stmt::DeleteEdge { from, to, .. } => {
+                for val in [from, to] {
+                    if let Value::Param(pname) = val {
+                        push_exp(
+                            pname,
+                            ParamExpectation {
+                                collection: None,
+                                field: None,
+                                expected_type: Type::Id,
+                                field_info: None,
+                                allow_null_literal: false,
+                                strict_numeric_or_type: false,
+                            },
+                        );
+                    }
+                }
+            }
+            Stmt::Decl(d) => {
+                let _ = staged.get_or_insert_with(|| cat.clone()).apply_decl(d);
+            }
+            _ => {}
+        }
+    }
+
+    (order, map)
 }
 
 fn diagnostic_from_error(

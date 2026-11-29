@@ -372,6 +372,7 @@ impl Prepared {
                         crate::ast::Decl::Index { collection, .. }
                         | crate::ast::Decl::Filter { collection, .. }
                         | crate::ast::Decl::Guard { collection, .. } => Some(collection.clone()),
+                        crate::ast::Decl::Constraint(c) => Some(c.collection.clone()),
                         _ => None,
                     };
                     output_fields.clear();
@@ -388,6 +389,187 @@ impl Prepared {
             output_fields,
             catalog_hash: self.catalog_hash,
         }
+    }
+}
+
+// ============================================================================
+// D12 (`LIN-0458`) — Named Parameter Binding (`PreparedNamed` & `BoundNamed`)
+// ============================================================================
+
+/// Prepared statement or batch template supporting `:param_name` and `$param_name` placeholders
+/// with static missing/unused/type-mismatch validation and injection-free AST substitution (`LIN-0458`).
+#[derive(Debug, Clone)]
+pub struct PreparedNamed {
+    pub template: String,
+    pub(crate) stmts: Arc<[Stmt]>,
+    pub plan: Arc<Plan>,
+    pub(crate) catalog_snapshot: Catalog,
+    pub(crate) catalog_hash: u64,
+    pub(crate) writes: bool,
+    pub(crate) append_only: bool,
+    pub(crate) schema: bool,
+    pub(crate) param_names: Vec<String>,
+    pub(crate) expectations: std::collections::BTreeMap<String, Vec<crate::check::ParamExpectation>>,
+}
+
+/// Validated, AST-bound statement bundle produced by [`PreparedNamed::bind`] (`LIN-0458`).
+#[derive(Debug, Clone)]
+pub struct BoundNamed {
+    pub(crate) stmts: Vec<Stmt>,
+    pub plan: Arc<Plan>,
+    pub(crate) catalog_hash: u64,
+    pub(crate) writes: bool,
+    pub(crate) append_only: bool,
+    pub(crate) schema: bool,
+}
+
+impl PreparedNamed {
+    #[inline]
+    pub fn template(&self) -> &str {
+        &self.template
+    }
+
+    #[inline]
+    pub fn parameter_names(&self) -> &[String] {
+        &self.param_names
+    }
+
+    #[inline]
+    pub fn is_stale_for(&self, db: &Db) -> bool {
+        self.catalog_hash != db.catalog.hash_u64()
+    }
+
+    /// Validate all bound `params` (checking missing, unused, and type/nullability mismatches)
+    /// and substitute AST [`Value`]s directly without string interpolation (`LIN-0458`).
+    pub fn bind(&self, params: &[(&str, Value)]) -> Result<BoundNamed, Error> {
+        let mut seen_provided: rustc_hash::FxHashSet<&str> =
+            rustc_hash::FxHashSet::with_capacity_and_hasher(params.len(), Default::default());
+
+        for (raw_name, val) in params {
+            let clean = raw_name
+                .strip_prefix(':')
+                .or_else(|| raw_name.strip_prefix('$'))
+                .unwrap_or(raw_name);
+            if clean.is_empty() {
+                return Err(
+                    Error::check("named parameter cannot have an empty name")
+                        .with_code(crate::error::ErrorCode::CheckSchema),
+                );
+            }
+            if !self.expectations.contains_key(clean) {
+                return Err(Error::check(format!(
+                    "unused named parameter `{raw_name}` (declared: [{}])",
+                    self.param_names.join(", ")
+                ))
+                .with_code(crate::error::ErrorCode::CheckSchema));
+            }
+            if let Some(exps) = self.expectations.get(clean) {
+                for exp in exps {
+                    exp.validate_value(clean, val, &self.catalog_snapshot)?;
+                }
+            }
+            seen_provided.insert(clean);
+        }
+
+        for req in &self.param_names {
+            if !seen_provided.contains(req.as_str()) {
+                return Err(Error::check(format!(
+                    "missing named parameter `{req}`"
+                ))
+                .with_code(crate::error::ErrorCode::CheckSchema));
+            }
+        }
+
+        let bound_stmts: Vec<Stmt> = if self.param_names.is_empty() {
+            self.stmts.to_vec()
+        } else {
+            self.stmts
+                .iter()
+                .map(|s| crate::eval::bind_stmt_ast_values(s, params))
+                .collect()
+        };
+
+        // Re-check the concrete bound AST against the catalog snapshot to catch cross-field
+        // guards, non-null requirements, and union invariants!
+        crate::check::check_program(&bound_stmts, &self.catalog_snapshot)?;
+
+        Ok(BoundNamed {
+            stmts: bound_stmts,
+            plan: Arc::clone(&self.plan),
+            catalog_hash: self.catalog_hash,
+            writes: self.writes,
+            append_only: self.append_only,
+            schema: self.schema,
+        })
+    }
+
+    /// Bind `params` and execute, returning materialized rows (`Handle`).
+    pub fn query(&self, db: &mut Db, params: &[(&str, Value)]) -> Result<super::Handle, Error> {
+        self.bind(params)?.run(db)
+    }
+
+    /// Bind `params` and execute on a read-only [`ReadDb`] snapshot.
+    pub fn query_read(
+        &self,
+        db: &ReadDb,
+        params: &[(&str, Value)],
+    ) -> Result<super::Handle, Error> {
+        self.bind(params)?.run_read(db)
+    }
+
+    /// Bind `params` and execute without materializing output rows (`Done`).
+    pub fn execute(&self, db: &mut Db, params: &[(&str, Value)]) -> Result<Done, Error> {
+        self.bind(params)?.execute(db)
+    }
+}
+
+impl BoundNamed {
+    #[inline]
+    pub fn statements(&self) -> &[Stmt] {
+        &self.stmts
+    }
+
+    pub fn run(&self, db: &mut Db) -> Result<super::Handle, Error> {
+        if self.catalog_hash != db.catalog.hash_u64() {
+            crate::check::check_program(&self.stmts, &db.catalog)?;
+        }
+        db.run_bound_stmts(
+            &self.stmts,
+            &self.plan,
+            self.writes,
+            self.append_only,
+            self.schema,
+            true,
+        )
+    }
+
+    pub fn run_read(&self, db: &ReadDb) -> Result<super::Handle, Error> {
+        if self.writes {
+            return Err(
+                Error::permission_denied("read-only snapshot: writes not allowed")
+                    .with_code(crate::error::ErrorCode::PermissionDenied),
+            );
+        }
+        if self.catalog_hash != db.as_db().catalog.hash_u64() {
+            crate::check::check_program(&self.stmts, &db.as_db().catalog)?;
+        }
+        db.as_db().run_bound_stmts_readonly(&self.stmts, &self.plan)
+    }
+
+    pub fn execute(&self, db: &mut Db) -> Result<Done, Error> {
+        if self.catalog_hash != db.catalog.hash_u64() {
+            crate::check::check_program(&self.stmts, &db.catalog)?;
+        }
+        Ok(db
+            .run_bound_stmts(
+                &self.stmts,
+                &self.plan,
+                self.writes,
+                self.append_only,
+                self.schema,
+                false,
+            )?
+            .done)
     }
 }
 
@@ -1153,9 +1335,10 @@ impl Db {
         else {
             return None;
         };
-        // Deletes from a foreign-key target take the general path, which checks that no
-        // row still references what is deleted.
-        if catalog.fks.iter().any(|fk| fk.to_col == *collection) {
+        // Deletes from a foreign-key target or constrained collection take the general path.
+        if catalog.fks.iter().any(|fk| fk.to_col == *collection)
+            || !catalog.constraints.is_empty()
+        {
             return None;
         }
         if pred_has_param(pred) {
@@ -1231,7 +1414,13 @@ impl Db {
         else {
             return None;
         };
-        if pred_has_param(pred) || record_has_param(record) {
+        if pred_has_param(pred)
+            || record_has_param(record)
+            || !catalog.constraints.is_empty()
+            || catalog
+                .collection(collection)
+                .is_some_and(|c| c.has_extended_validation(catalog))
+        {
             return None;
         }
         let (field, key) = point_key(pred)?;

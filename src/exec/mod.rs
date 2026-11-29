@@ -29,7 +29,7 @@ mod tests;
 
 pub use crate::persist::{OpenConfig, OpenMemOpts as OpenOpts, SyncMode};
 pub use matview::MaterializedViewStats;
-pub use prepared::{Prepared, PreparedSchemaInfo};
+pub use prepared::{BoundNamed, Prepared, PreparedNamed, PreparedSchemaInfo};
 pub use shared::{SharedDb, SharedTransaction};
 pub use tx::Transaction;
 
@@ -549,6 +549,28 @@ pub struct ExecutionStats {
     pub truncated_by_max_rows: bool,
     pub used_exact_vector_search: bool,
     pub generation: u64,
+}
+
+/// Per-statement execution summary inside [`BatchExecutionReceipt`] (`LIN-0459`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatementExecutionSummary {
+    pub index: usize,
+    pub rows_affected: usize,
+    pub rows_returned: usize,
+    pub generation: u64,
+    pub message: Option<String>,
+}
+
+/// Atomic batch execution receipt returned by [`Db::execute_batch`] (`LIN-0459`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BatchExecutionReceipt {
+    pub statement_count: usize,
+    pub total_rows_affected: usize,
+    pub statements: Vec<StatementExecutionSummary>,
+    pub last_rows: Vec<Row>,
+    pub base_generation: u64,
+    pub committed_generation: u64,
+    pub elapsed_us: u64,
 }
 
 #[derive(Clone, Default)]
@@ -4912,6 +4934,28 @@ impl Db {
             self.store.next_id = prev_next_id;
             return Err(e);
         }
+        if let Some(col_def) = self.catalog.collection(collection)
+            && col_def.has_extended_validation(&self.catalog)
+        {
+            let mode = col_def.effective_schema_mode(&self.catalog);
+            if let Err(e) = col_def.validate_row(&row, mode, false) {
+                self.store.next_id = prev_next_id;
+                return Err(e);
+            }
+        }
+        if !self.catalog.constraints.is_empty()
+            && let Err(e) = crate::constraints::check_write_constraints(
+                self,
+                collection,
+                std::slice::from_ref(&row),
+                &[],
+                false,
+                now,
+            )
+        {
+            self.store.next_id = prev_next_id;
+            return Err(e);
+        }
         if needs_embed
             && let Err(e) = self.maybe_embed_rows(collection, std::slice::from_mut(&mut row))
         {
@@ -5474,6 +5518,11 @@ impl Db {
             && !self.store.hnsw.contains_key(collection);
         if self.follower
             || self.cold_program_packs.is_some()
+            || !self.catalog.constraints.is_empty()
+            || self
+                .catalog
+                .collection(collection)
+                .is_some_and(|c| c.has_extended_validation(&self.catalog))
             || (!self.disk_overlay_point_dml(collection) && !can_init_cold_table)
         {
             return Ok(None);
@@ -5998,6 +6047,7 @@ impl Db {
         }
         let base_gen = self.store.r#gen;
         let base_next_id = self.store.next_id;
+        tx::mark_db_tx_open(self);
         Ok(Transaction {
             db: self,
             base_gen,
@@ -6010,6 +6060,382 @@ impl Db {
             disk_savepoint: false,
             mutation_count: 0,
             journal_bytes: 0,
+        })
+    }
+
+    // ========================================================================
+    // D11 / D12 / D13 Public Schema, Constraint, Named Parameter & Batch APIs
+    // ========================================================================
+
+    /// Active database-wide [`crate::catalog::SchemaMode`] (`Permissive` by default) (`LIN-0495`).
+    #[inline]
+    pub fn schema_mode(&self) -> crate::catalog::SchemaMode {
+        self.catalog.schema_mode()
+    }
+
+    /// Set the database-wide [`crate::catalog::SchemaMode`] (`Permissive` vs `Strict`) (`LIN-0495`).
+    pub fn set_schema_mode(&mut self, mode: crate::catalog::SchemaMode) {
+        self.catalog.set_schema_mode(mode);
+        self.clear_plan_cache();
+        self.reader_cache = None;
+    }
+
+    /// Builder-style [`crate::catalog::SchemaMode`] setter (`LIN-0495`).
+    pub fn with_schema_mode(mut self, mode: crate::catalog::SchemaMode) -> Self {
+        self.set_schema_mode(mode);
+        self
+    }
+
+    /// Validate a [`Row`] against `collection`'s schema, nullability, union types, and active [`crate::catalog::SchemaMode`] (`LIN-0493`..`LIN-0495`).
+    pub fn validate_row(&self, collection: &str, row: &Row) -> Result<(), Error> {
+        let col = self.catalog.collection(collection).ok_or_else(|| {
+            Error::missing_schema(format!("unknown collection: {collection}"))
+                .with_collection(collection)
+        })?;
+        let mode = col.effective_schema_mode(&self.catalog);
+        col.validate_row(row, mode, false)
+    }
+
+    /// Insert pre-built [`Row`]s into `collection`, enforcing active [`crate::catalog::SchemaMode`],
+    /// [`crate::catalog::FieldNullability`], [`crate::catalog::UnionType`], and named constraints (`LIN-0493`..`LIN-0495`).
+    pub fn insert_rows_checked(&mut self, collection: &str, mut rows: Vec<Row>) -> Result<Done, Error> {
+        if self.read_only {
+            return Err(Error::permission_denied(
+                "read-only database: writes not allowed",
+            ));
+        }
+        let col = self
+            .catalog
+            .collection(collection)
+            .ok_or_else(|| {
+                Error::missing_schema(format!("unknown collection: {collection}"))
+                    .with_collection(collection)
+            })?
+            .clone();
+        if col.append_only {
+            return Err(Error::check(format!(
+                "{collection} is append-only; use `append`"
+            )));
+        }
+        if rows.is_empty() {
+            return Ok(Done {
+                r#gen: self.store.r#gen,
+                n: 0,
+            });
+        }
+        let mode = col.effective_schema_mode(&self.catalog);
+        for row in &rows {
+            col.validate_row(row, mode, false)?;
+        }
+        // In Permissive mode, strip undeclared extra fields only if passing through typed batch,
+        // OR preserve them via `insert_bulk_built`! Using `insert_bulk_built` directly preserves
+        // dynamic extra fields in `Permissive` mode while `validate_row` above rejected them in `Strict` mode!
+        let prev_next_id = self.store.next_id;
+        for row in &mut rows {
+            if row.get("id").and_then(Cell::text).is_none() {
+                row.insert("id", Cell::text_arc(self.store.alloc_id()));
+            }
+        }
+        let base_gen = self.store.r#gen;
+        let undo = if self.store.is_disk_backed(collection) {
+            Undo::Full(Box::new(self.store.mem_backup()))
+        } else {
+            Undo::Append(self.store.append_mark())
+        };
+        if self.store.is_disk_backed(collection) {
+            self.store.promote_disk_col(collection);
+        }
+        let n = rows.len();
+        let needs_embed = self.embedder.is_some() && col.has_vec();
+        let shape = dml::BuiltShape {
+            all_uniform: false,
+            all_embedded: !needs_embed,
+            needs_id: false,
+            lossless_cols: false,
+            hashing_dim: None,
+            now: now_ms(),
+        };
+        match self.insert_bulk_built(collection, rows, shape, None, &[], false, false) {
+            Ok((_, new_edges, _)) => {
+                if self.is_durable() {
+                    let start = self.store.collection(collection).len() - n;
+                    let inserted = &self.store.collection(collection)[start..];
+                    let pack = crate::persist::rows_to_insert_pack(
+                        collection.to_string(),
+                        inserted,
+                        new_edges,
+                    );
+                    if let Some(p) = self.persist.as_mut() {
+                        if let Err(e) = self.store.durable_commit(p, pack) {
+                            self.store.next_id = prev_next_id;
+                            self.rollback(undo, None, base_gen);
+                            return Err(e);
+                        }
+                    } else if self.store.is_native_disk()
+                        && let Err(e) = self.store.commit_pack_to_native_disk(&pack)
+                    {
+                        self.store.next_id = prev_next_id;
+                        self.rollback(undo, None, base_gen);
+                        return Err(e);
+                    }
+                }
+                self.store.r#gen += 1;
+                self.reader_cache = None;
+                Ok(Done {
+                    r#gen: self.store.r#gen,
+                    n,
+                })
+            }
+            Err(e) => {
+                self.store.next_id = prev_next_id;
+                self.rollback(undo, None, base_gen);
+                Err(e)
+            }
+        }
+    }
+
+    /// Register a [`crate::constraints::NamedConstraint`] on this database (`LIN-0421`, `LIN-0429`).
+    ///
+    /// - `Immediate` / `Deferred`: validates all existing rows in `collection` immediately.
+    /// - `Novalidate`: registers without scanning historical rows (`validated = false`).
+    pub fn add_constraint(
+        &mut self,
+        mut constraint: crate::constraints::NamedConstraint,
+    ) -> Result<(), Error> {
+        if self.read_only || self.follower {
+            return Err(Error::permission_denied(
+                "cannot add constraint on a read-only or follower database",
+            ));
+        }
+        crate::constraints::validate_constraint_schema(&constraint, &self.catalog)?;
+        if constraint.mode == crate::constraints::ConstraintValidationMode::Novalidate {
+            constraint.validated = false;
+        } else {
+            crate::constraints::verify_full_constraint(self, &constraint, now_ms())?;
+            constraint.validated = true;
+        }
+        self.catalog
+            .constraints
+            .insert(constraint.name.clone(), constraint);
+        self.catalog.refresh_hash();
+        self.clear_plan_cache();
+        self.reader_cache = None;
+        Ok(())
+    }
+
+    /// Remove a named constraint from the catalog (`LIN-0421`).
+    pub fn drop_constraint(
+        &mut self,
+        name: &str,
+    ) -> Result<crate::constraints::NamedConstraint, Error> {
+        let removed = self.catalog.constraints.remove(name).ok_or_else(|| {
+            Error::not_found(format!("unknown constraint `{name}`")).with_constraint(name)
+        })?;
+        self.catalog.refresh_hash();
+        self.clear_plan_cache();
+        self.reader_cache = None;
+        Ok(removed)
+    }
+
+    /// Look up a [`crate::constraints::NamedConstraint`] by name.
+    pub fn constraint(&self, name: &str) -> Option<&crate::constraints::NamedConstraint> {
+        self.catalog.constraints.get(name)
+    }
+
+    /// Begin an online two-phase constraint rollout (`AddNotValid`) (`LIN-0430`).
+    pub fn stage_constraint_not_valid(
+        &mut self,
+        constraint: crate::constraints::NamedConstraint,
+    ) -> Result<crate::constraints::StagedConstraintMigration, Error> {
+        crate::constraints::StagedConstraintMigration::add_not_valid(self, constraint)
+    }
+
+    /// Run chunked validation over an existing named constraint and emit per-chunk
+    /// [`crate::constraints::ValidationProgressReceipt`]s (`LIN-0432`).
+    pub fn validate_constraint_chunked(
+        &self,
+        name: &str,
+        chunk_size: usize,
+    ) -> Result<Vec<crate::constraints::ValidationProgressReceipt>, Error> {
+        let c = self.catalog.constraints.get(name).ok_or_else(|| {
+            Error::not_found(format!("unknown constraint `{name}`")).with_constraint(name)
+        })?;
+        let mut mig = crate::constraints::StagedConstraintMigration::new_inspector(
+            c.name.clone(),
+            c.collection.clone(),
+        );
+        mig.validate_all_batched(self, chunk_size)
+    }
+
+    /// Validate and promote a `Novalidate` constraint to `validated = true` (`LIN-0430`).
+    pub fn mark_constraint_validated(
+        &mut self,
+        name: &str,
+        target_mode: crate::constraints::ConstraintValidationMode,
+    ) -> Result<crate::constraints::ValidationProgressReceipt, Error> {
+        let col = self
+            .catalog
+            .constraints
+            .get(name)
+            .ok_or_else(|| {
+                Error::not_found(format!("unknown constraint `{name}`")).with_constraint(name)
+            })?
+            .collection
+            .clone();
+        let mut mig = crate::constraints::StagedConstraintMigration::new_inspector(
+            name.to_string(),
+            col,
+        );
+        mig.mark_validated(self, target_mode)
+    }
+
+    /// Prepare a named-parameter template (`:param_name` or `$param_name`) (`LIN-0458`).
+    pub fn prepare_named(&self, template: &str) -> Result<PreparedNamed, Error> {
+        if template.len() > self.quotas.max_query_bytes {
+            return Err(Error::resource_limit(format!(
+                "query length {} exceeds max_query_bytes quota {}",
+                template.len(),
+                self.quotas.max_query_bytes
+            )));
+        }
+        let stmts = parse::parse_statement_batch_with_limits(
+            template,
+            self.quotas.max_query_bytes,
+            self.quotas.max_ast_depth,
+        )?;
+        let ast_bytes = crate::ast::estimate_ast_bytes(&stmts);
+        if ast_bytes > self.quotas.max_ast_bytes {
+            return Err(Error::resource_limit(format!(
+                "prepared AST size {ast_bytes} exceeds max_ast_bytes quota {}",
+                self.quotas.max_ast_bytes
+            )));
+        }
+        let (_, staged) = check::check_program(&stmts, &self.catalog)?;
+        let plan_cat = staged.as_ref().unwrap_or(&self.catalog);
+        let plan = Arc::new(plan::plan_program(&stmts, plan_cat)?);
+        let (param_names, expectations) = check::collect_param_expectations(&stmts, &self.catalog);
+        let writes = stmts.iter().any(stmt_writes);
+        let append_only = writes && stmts.iter().all(|s| stmt_append_only(s) || !stmt_writes(s));
+        let schema = stmts.iter().any(stmt_schema);
+
+        Ok(PreparedNamed {
+            template: template.to_string(),
+            stmts: Arc::from(stmts),
+            plan,
+            catalog_snapshot: self.catalog.clone(),
+            catalog_hash: self.catalog.hash_u64(),
+            writes,
+            append_only,
+            schema,
+            param_names,
+            expectations,
+        })
+    }
+
+    /// Prepare, validate, bind, and run a named-parameter query/DML template (`LIN-0458`).
+    pub fn query_named(
+        &mut self,
+        template: &str,
+        params: &[(&str, Value)],
+    ) -> Result<Handle, Error> {
+        let prep = self.prepare_named(template)?;
+        prep.query(self, params)
+    }
+
+    /// Prepare, validate, bind, and execute a named-parameter DML template (`LIN-0458`).
+    pub fn execute_named(
+        &mut self,
+        template: &str,
+        params: &[(&str, Value)],
+    ) -> Result<Done, Error> {
+        let prep = self.prepare_named(template)?;
+        prep.execute(self, params)
+    }
+
+    /// Execute a `;`-separated multi-statement batch atomically (all-or-nothing) (`LIN-0459`).
+    pub fn execute_batch(&mut self, src: &str) -> Result<BatchExecutionReceipt, Error> {
+        let t0 = Instant::now();
+        if self.read_only {
+            return Err(Error::permission_denied(
+                "read-only database: batch writes not allowed",
+            ));
+        }
+        if src.len() > self.quotas.max_query_bytes {
+            return Err(Error::resource_limit(format!(
+                "batch length {} exceeds max_query_bytes quota {}",
+                src.len(),
+                self.quotas.max_query_bytes
+            )));
+        }
+        let stmts = parse::parse_statement_batch_with_limits(
+            src,
+            self.quotas.max_query_bytes,
+            self.quotas.max_ast_depth,
+        )?;
+        let ast_bytes = crate::ast::estimate_ast_bytes(&stmts);
+        if ast_bytes > self.quotas.max_ast_bytes {
+            return Err(Error::resource_limit(format!(
+                "batch AST size {ast_bytes} exceeds max_ast_bytes quota {}",
+                self.quotas.max_ast_bytes
+            )));
+        }
+        // Validate the full batch AST against staged catalog transitions upfront.
+        check::check_program(&stmts, &self.catalog)?;
+
+        let base_generation = self.store.r#gen;
+        let statement_count = stmts.len();
+        let mut summaries = Vec::with_capacity(statement_count);
+        let mut total_rows_affected = 0usize;
+        let mut last_rows = Vec::new();
+
+        // If the batch uses `let` bindings across statements, execute as one atomic program inside `tx`;
+        // otherwise execute statement-by-statement inside `tx` to capture exact per-statement summaries!
+        let has_let = stmts.iter().any(|s| matches!(s, Stmt::Let { .. }));
+        {
+            let mut tx = self.transaction()?;
+            if has_let {
+                let prep = tx.db.prepare_stmts_checked(stmts)?;
+                let h = tx.run_prepared(&prep)?;
+                total_rows_affected = h.done.n;
+                summaries.push(StatementExecutionSummary {
+                    index: 0,
+                    rows_affected: h.done.n,
+                    rows_returned: h.rows.len(),
+                    generation: h.done.r#gen,
+                    message: h.message.clone(),
+                });
+                last_rows = h.into_rows();
+            } else {
+                for (idx, stmt) in stmts.into_iter().enumerate() {
+                    let is_query = matches!(stmt, Stmt::Query(_) | Stmt::IdbSlice { .. });
+                    let prep = tx.db.prepare_stmts_checked(vec![stmt])?;
+                    let h = tx.run_prepared(&prep)?;
+                    if !is_query {
+                        total_rows_affected = total_rows_affected.saturating_add(h.done.n);
+                    }
+                    summaries.push(StatementExecutionSummary {
+                        index: idx,
+                        rows_affected: h.done.n,
+                        rows_returned: h.rows.len(),
+                        generation: h.done.r#gen,
+                        message: h.message.clone(),
+                    });
+                    last_rows = h.into_rows();
+                }
+            }
+            tx.commit()?;
+        }
+
+        let committed_generation = self.store.r#gen;
+        let elapsed_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+        Ok(BatchExecutionReceipt {
+            statement_count,
+            total_rows_affected,
+            statements: summaries,
+            last_rows,
+            base_generation,
+            committed_generation,
+            elapsed_us,
         })
     }
 

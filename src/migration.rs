@@ -667,14 +667,8 @@ pub fn dry_run_migration(db: &Db, plan: &[MigrationPlan]) -> Result<MigrationDry
                     continue;
                 }
                 let fts = *ty == Type::Text;
-                col.fields.insert(
-                    field.clone(),
-                    FieldInfo {
-                        ty: *ty,
-                        fts,
-                        unique: false,
-                    },
-                );
+                col.fields
+                    .insert(field.clone(), FieldInfo::simple(*ty, fts, false));
                 if fts {
                     rebuilt_fts.insert(collection.clone());
                 }
@@ -819,12 +813,13 @@ pub fn dry_run_migration(db: &Db, plan: &[MigrationPlan]) -> Result<MigrationDry
                 }
                 let col_mut = staged_cat.collections.get_mut(collection).unwrap();
                 let info = col_mut.fields.remove(from).unwrap();
+                let info_fts = info.fts;
                 col_mut.fields.insert(to.clone(), info);
                 if let Some(ref mut fpred) = col_mut.filter {
                     rename_field_in_pred(fpred, from, to);
                     col_mut.filter_src = Some(fpred.to_string());
                 }
-                if info.fts {
+                if info_fts {
                     rebuilt_fts.insert(collection.clone());
                 }
                 // Rewrite affected indexes
@@ -1167,14 +1162,8 @@ pub fn apply_migration(
                         )));
                     }
                     let fts = *ty == Type::Text;
-                    col.fields.insert(
-                        field.clone(),
-                        FieldInfo {
-                            ty: *ty,
-                            fts,
-                            unique: false,
-                        },
-                    );
+                    col.fields
+                        .insert(field.clone(), FieldInfo::simple(*ty, fts, false));
                     if fts {
                         rebuilt_fts.insert(collection.clone());
                     }
@@ -1288,12 +1277,13 @@ pub fn apply_migration(
                     }
                     let col_mut = db.catalog.collections.get_mut(collection).unwrap();
                     let info = col_mut.fields.remove(from).unwrap();
+                    let info_fts = info.fts;
                     col_mut.fields.insert(to.clone(), info);
                     if let Some(ref mut fpred) = col_mut.filter {
                         rename_field_in_pred(fpred, from, to);
                         col_mut.filter_src = Some(fpred.to_string());
                     }
-                    if info.fts {
+                    if info_fts {
                         rebuilt_fts.insert(collection.clone());
                     }
 

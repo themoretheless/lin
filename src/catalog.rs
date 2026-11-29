@@ -1,9 +1,237 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::fmt;
 use std::sync::Arc;
 
-use crate::ast::{Decl, Pred, Query, Source, Step, TypeExpr};
-use crate::error::Error;
+use serde::{Deserialize, Serialize};
+use smallvec::SmallVec;
+
+use crate::ast::{Decl, Pred, Query, Source, Step, TypeExpr, Value};
+use crate::constraints::{NamedConstraint, validate_constraint_schema};
+use crate::error::{Error, ErrorCode};
+use crate::row::FromCell;
+use crate::scalars::{BinaryPayload, Decimal128, DurationVal, ScalarKind, UuidVal};
+use crate::store::{Cell, Row};
+
+/// Explicit nullability policy for a schema field (`D13`: `LIN-0493`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum FieldNullability {
+    #[default]
+    Nullable,
+    NonNull,
+}
+
+impl FieldNullability {
+    #[inline]
+    pub const fn is_non_null(self) -> bool {
+        matches!(self, FieldNullability::NonNull)
+    }
+
+    #[inline]
+    pub const fn is_nullable(self) -> bool {
+        matches!(self, FieldNullability::Nullable)
+    }
+}
+
+/// Union scalar type (`SmallVec<[ScalarKind; 4]>`) allowing a field to hold values of any
+/// listed scalar member (`D13`: `LIN-0494`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct UnionType(pub SmallVec<[ScalarKind; 4]>);
+
+impl Serialize for UnionType {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        self.0.as_slice().serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for UnionType {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let v = Vec::<ScalarKind>::deserialize(deserializer)?;
+        Ok(UnionType(SmallVec::from_vec(v)))
+    }
+}
+
+impl UnionType {
+    /// Construct a normalized `UnionType` from an iterator of [`ScalarKind`]s.
+    pub fn new(kinds: impl IntoIterator<Item = ScalarKind>) -> Result<Self, Error> {
+        let mut out: SmallVec<[ScalarKind; 4]> = SmallVec::new();
+        for k in kinds {
+            if !out.contains(&k) {
+                out.push(k);
+            }
+        }
+        if out.is_empty() {
+            return Err(
+                Error::check("union type requires at least one scalar member")
+                    .with_code(ErrorCode::CheckType),
+            );
+        }
+        Ok(Self(out))
+    }
+
+    /// Parse a slice of type member names (`["i64", "text", "bool"]`) into a `UnionType`.
+    pub fn from_names<S: AsRef<str>>(names: &[S]) -> Result<Self, Error> {
+        let mut out: SmallVec<[ScalarKind; 4]> = SmallVec::new();
+        for raw in names {
+            let n = raw.as_ref().trim();
+            let k = ScalarKind::from_name(n).ok_or_else(|| {
+                Error::check(format!("unknown union member scalar type: {n}"))
+                    .with_code(ErrorCode::CheckType)
+            })?;
+            if !out.contains(&k) {
+                out.push(k);
+            }
+        }
+        if out.is_empty() {
+            return Err(
+                Error::check("union type requires at least one scalar member")
+                    .with_code(ErrorCode::CheckType),
+            );
+        }
+        Ok(Self(out))
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[ScalarKind] {
+        &self.0
+    }
+
+    #[inline]
+    pub fn contains(&self, kind: ScalarKind) -> bool {
+        self.0.contains(&kind)
+    }
+
+    #[inline]
+    pub fn has_textish(&self) -> bool {
+        self.0.iter().any(|k| {
+            matches!(
+                k,
+                ScalarKind::Text
+                    | ScalarKind::Id
+                    | ScalarKind::Uri
+                    | ScalarKind::Rel
+                    | ScalarKind::Decimal
+                    | ScalarKind::Binary
+                    | ScalarKind::Uuid
+            )
+        })
+    }
+
+    #[inline]
+    pub fn has_numeric(&self) -> bool {
+        self.0
+            .iter()
+            .any(|k| matches!(k, ScalarKind::I64 | ScalarKind::F64))
+    }
+
+    /// Check whether a runtime [`Cell`] satisfies any member of this union (`LIN-0494`).
+    pub fn matches_cell(&self, cell: &Cell) -> bool {
+        if matches!(cell, Cell::Null) {
+            return false;
+        }
+        self.0.iter().any(|kind| match kind {
+            ScalarKind::Text | ScalarKind::Id | ScalarKind::Uri | ScalarKind::Rel => {
+                cell.text().is_some()
+            }
+            ScalarKind::I64 => matches!(cell, Cell::Int(_)),
+            ScalarKind::F64 => matches!(cell, Cell::Float(f) if f.is_finite()),
+            ScalarKind::Bool => matches!(cell, Cell::Bool(_)),
+            ScalarKind::Time => matches!(cell, Cell::Time(_)),
+            ScalarKind::Dur => {
+                matches!(cell, Cell::Int(_) | Cell::Time(_))
+                    || cell.text().is_some_and(|s| DurationVal::parse(s).is_ok())
+            }
+            ScalarKind::Decimal => cell
+                .text()
+                .is_some_and(|s| Decimal128::parse(s).is_ok()),
+            ScalarKind::Binary => BinaryPayload::from_cell(cell).is_ok(),
+            ScalarKind::Uuid => UuidVal::from_cell(cell).is_ok(),
+        })
+    }
+
+    /// Check whether an AST [`Value`] satisfies any member of this union (`LIN-0494`).
+    pub fn matches_ast_value(&self, value: &Value, cat: &Catalog) -> bool {
+        match value {
+            Value::Param(_) => true,
+            Value::Int(_) => self.contains(ScalarKind::I64),
+            Value::Float(f) => f.is_finite() && self.contains(ScalarKind::F64),
+            Value::Bool(_) => self.contains(ScalarKind::Bool),
+            Value::Timestamp(_) | Value::Now | Value::NowMinus(_) => {
+                self.contains(ScalarKind::Time)
+            }
+            Value::Duration(_) => self.contains(ScalarKind::Dur) || self.contains(ScalarKind::I64),
+            Value::String(s) => {
+                if self.0.iter().any(|k| {
+                    matches!(
+                        k,
+                        ScalarKind::Text | ScalarKind::Id | ScalarKind::Uri | ScalarKind::Rel
+                    )
+                }) {
+                    return true;
+                }
+                self.0.iter().any(|k| match k {
+                    ScalarKind::Decimal => Decimal128::parse(s).is_ok(),
+                    ScalarKind::Binary => {
+                        s.strip_prefix("b64:")
+                            .is_some_and(|b| BinaryPayload::from_base64(b).is_ok())
+                            || s.strip_prefix("hex:")
+                                .or_else(|| s.strip_prefix("0x"))
+                                .is_some_and(|h| BinaryPayload::from_hex(h).is_ok())
+                    }
+                    ScalarKind::Uuid => UuidVal::parse(s).is_ok(),
+                    ScalarKind::Dur => DurationVal::parse(s).is_ok(),
+                    _ => false,
+                })
+            }
+            Value::Name(n) => {
+                if cat.rel(n).is_some() {
+                    self.contains(ScalarKind::Rel) || self.contains(ScalarKind::Text)
+                } else {
+                    false
+                }
+            }
+        }
+    }
+}
+
+impl fmt::Display for UnionType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (i, k) in self.0.iter().enumerate() {
+            if i > 0 {
+                f.write_str(" | ")?;
+            }
+            f.write_str(k.name())?;
+        }
+        Ok(())
+    }
+}
+
+/// Catalog and collection validation mode (`D13`: `LIN-0495`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum SchemaMode {
+    /// Default backwards-compatible mode: plain fields are nullable and dynamic `Row` helpers
+    /// preserve `v0.7.1` permissive behavior.
+    #[default]
+    Permissive,
+    /// Rejects undeclared extra fields and missing/`Null` `NonNull` fields with structured
+    /// [`ErrorCode`] diagnostics.
+    Strict,
+}
+
+impl fmt::Display for SchemaMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SchemaMode::Permissive => f.write_str("permissive"),
+            SchemaMode::Strict => f.write_str("strict"),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Type {
@@ -63,17 +291,166 @@ impl Type {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FieldInfo {
     pub ty: Type,
     pub fts: bool,
     pub unique: bool,
+    pub nullability: FieldNullability,
+    pub union: Option<UnionType>,
+}
+
+impl FieldInfo {
+    #[inline]
+    pub const fn simple(ty: Type, fts: bool, unique: bool) -> Self {
+        Self {
+            ty,
+            fts,
+            unique,
+            nullability: FieldNullability::Nullable,
+            union: None,
+        }
+    }
+
+    #[inline]
+    pub const fn is_non_null(&self) -> bool {
+        self.nullability.is_non_null()
+    }
+
+    #[inline]
+    pub const fn is_nullable(&self) -> bool {
+        self.nullability.is_nullable()
+    }
+
+    pub fn type_display(&self) -> String {
+        let base = match &self.union {
+            Some(u) => u.to_string(),
+            None => self.ty.name().to_string(),
+        };
+        if self.is_non_null() {
+            format!("{base}!")
+        } else {
+            base
+        }
+    }
+
+    /// Validate a single [`Cell`] against this field's nullability, union, or scalar type.
+    pub fn validate_cell(&self, collection: &str, field: &str, cell: &Cell) -> Result<(), Error> {
+        if matches!(cell, Cell::Null) {
+            if self.is_non_null() {
+                return Err(Error::check(format!(
+                    "non-null field `{collection}.{field}` cannot be null"
+                ))
+                .with_code(ErrorCode::CheckSchema)
+                .with_collection(collection)
+                .with_field(field));
+            }
+            return Ok(());
+        }
+        if let Some(ref u) = self.union {
+            if !u.matches_cell(cell) {
+                return Err(Error::check(format!(
+                    "type mismatch on `{collection}.{field}`: expected {u}, got {}",
+                    cell.compact()
+                ))
+                .with_code(ErrorCode::CheckType)
+                .with_collection(collection)
+                .with_field(field));
+            }
+            return Ok(());
+        }
+        let ok = match (cell, self.ty) {
+            (Cell::Vec(_), Type::Vec) => true,
+            (
+                Cell::Text(_) | Cell::SmallText(_),
+                Type::Text | Type::Var | Type::Id | Type::Uri | Type::Rel,
+            ) => true,
+            (Cell::Int(_), Type::I64 | Type::F64 | Type::Time | Type::Dur | Type::Var) => true,
+            (Cell::Float(f), Type::F64 | Type::Var) => f.is_finite(),
+            (Cell::Bool(_), Type::Bool | Type::Var) => true,
+            (Cell::Time(_), Type::Time | Type::Dur | Type::Var) => true,
+            _ => false,
+        };
+        if !ok {
+            return Err(Error::check(format!(
+                "type mismatch on `{collection}.{field}`: expected {}, got {}",
+                self.ty.name(),
+                cell.compact()
+            ))
+            .with_code(ErrorCode::CheckType)
+            .with_collection(collection)
+            .with_field(field));
+        }
+        Ok(())
+    }
+}
+
+pub fn field_info_from_type_expr(fname: &str, ty_expr: &TypeExpr) -> Result<FieldInfo, Error> {
+    match ty_expr {
+        TypeExpr::Annotated { inner, nullable } => {
+            let mut info = field_info_from_type_expr(fname, inner)?;
+            info.nullability = if *nullable {
+                FieldNullability::Nullable
+            } else {
+                FieldNullability::NonNull
+            };
+            Ok(info)
+        }
+        TypeExpr::Union(parts) => {
+            let u = UnionType::from_names(parts)?;
+            let fts = u.contains(ScalarKind::Text);
+            Ok(FieldInfo {
+                ty: Type::Var,
+                fts,
+                unique: fname == "id" || fname == "uri",
+                nullability: FieldNullability::Nullable,
+                union: Some(u),
+            })
+        }
+        TypeExpr::Named(n) => {
+            if let Some(ty) = Type::from_name(n) {
+                Ok(FieldInfo {
+                    ty,
+                    fts: ty == Type::Text,
+                    unique: fname == "id" || fname == "uri",
+                    nullability: FieldNullability::Nullable,
+                    union: None,
+                })
+            } else if let Some(sk) = ScalarKind::from_name(n) {
+                let ty = sk.to_catalog_type();
+                let union = matches!(sk, ScalarKind::Decimal | ScalarKind::Binary | ScalarKind::Uuid)
+                    .then(|| UnionType(smallvec::smallvec![sk]));
+                Ok(FieldInfo {
+                    ty,
+                    fts: false,
+                    unique: fname == "id" || fname == "uri",
+                    nullability: FieldNullability::Nullable,
+                    union,
+                })
+            } else {
+                Err(Error::new(format!("unknown type: {n}")).with_code(ErrorCode::CheckType))
+            }
+        }
+        TypeExpr::Vec { dim, .. } => {
+            if *dim <= 0 {
+                return Err(Error::new("vec dim must be positive").with_code(ErrorCode::CheckType));
+            }
+            Ok(FieldInfo {
+                ty: Type::Vec,
+                fts: false,
+                unique: false,
+                nullability: FieldNullability::Nullable,
+                union: None,
+            })
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct Collection {
     pub name: String,
     pub append_only: bool,
+    pub schema_mode: Option<SchemaMode>,
     pub fields: BTreeMap<String, FieldInfo>,
     /// Applied as the first `Filter` on reads from this collection.
     pub filter: Option<Pred>,
@@ -91,6 +468,72 @@ impl Collection {
 
     pub fn field(&self, name: &str) -> Option<&FieldInfo> {
         self.fields.get(name)
+    }
+
+    #[inline]
+    pub fn effective_schema_mode(&self, cat: &Catalog) -> SchemaMode {
+        if self.schema_mode == Some(SchemaMode::Strict) || cat.schema_mode == SchemaMode::Strict {
+            SchemaMode::Strict
+        } else {
+            SchemaMode::Permissive
+        }
+    }
+
+    #[inline]
+    pub fn has_extended_validation(&self, cat: &Catalog) -> bool {
+        self.effective_schema_mode(cat) == SchemaMode::Strict
+            || self
+                .fields
+                .values()
+                .any(|f| f.is_non_null() || f.union.is_some())
+    }
+
+    /// Validate a full `Row` (`is_update_patch = false`) or update patch (`is_update_patch = true`)
+    /// against this collection's [`SchemaMode`], [`FieldNullability`], and [`UnionType`] rules
+    /// (`LIN-0493`, `LIN-0494`, `LIN-0495`).
+    pub fn validate_row(
+        &self,
+        row: &Row,
+        mode: SchemaMode,
+        is_update_patch: bool,
+    ) -> Result<(), Error> {
+        for (k, cell) in row {
+            match self.fields.get(k) {
+                Some(info) => {
+                    info.validate_cell(&self.name, k, cell)?;
+                }
+                None => {
+                    // System content `hash` on `body`-bearing collections is auto-computed.
+                    if k == "hash" && self.fields.contains_key("body") {
+                        continue;
+                    }
+                    if mode == SchemaMode::Strict {
+                        return Err(Error::check(format!(
+                            "strict schema violation: undeclared field `{}.{k}`",
+                            self.name
+                        ))
+                        .with_code(ErrorCode::CheckSchema)
+                        .with_collection(self.name.clone())
+                        .with_field(k.clone()));
+                    }
+                }
+            }
+        }
+        if !is_update_patch {
+            for (fname, info) in &self.fields {
+                if info.is_non_null() && matches!(row.get(fname.as_str()), None | Some(Cell::Null))
+                {
+                    return Err(Error::check(format!(
+                        "non-null field `{}.{fname}` cannot be missing or null",
+                        self.name
+                    ))
+                    .with_code(ErrorCode::CheckSchema)
+                    .with_collection(self.name.clone())
+                    .with_field(fname.clone()));
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -148,6 +591,8 @@ pub struct Catalog {
     pub guards: Vec<Guard>,
     pub indexes: BTreeMap<String, IndexDef>,
     pub owned: BTreeMap<String, Vec<(String, FieldInfo)>>,
+    pub constraints: BTreeMap<String, NamedConstraint>,
+    pub schema_mode: SchemaMode,
     pub embed_id: String,
     cached_hash_u64: u64,
     cached_hash_hex: Arc<str>,
@@ -162,6 +607,16 @@ impl Catalog {
     #[inline]
     pub fn hash_str(&self) -> &str {
         &self.cached_hash_hex
+    }
+
+    #[inline]
+    pub fn schema_mode(&self) -> SchemaMode {
+        self.schema_mode
+    }
+
+    pub fn set_schema_mode(&mut self, mode: SchemaMode) {
+        self.schema_mode = mode;
+        self.refresh_hash();
     }
 
     pub fn set_embed_id(&mut self, embed_id: impl Into<String>) {
@@ -244,6 +699,7 @@ impl Catalog {
             Decl::Col {
                 name,
                 append,
+                strict,
                 fields,
             } => {
                 if self.collections.contains_key(name) {
@@ -252,7 +708,7 @@ impl Catalog {
                 let mut map = BTreeMap::new();
                 for (fname, ty) in fields {
                     match ty {
-                        TypeExpr::Named(n) => {
+                        TypeExpr::Named(n) if self.owned.contains_key(n) => {
                             if let Some(owned) = self.owned.get(n) {
                                 for (of, info) in owned {
                                     if map.contains_key(of) {
@@ -260,30 +716,36 @@ impl Catalog {
                                             "owned field collision: {name}.{of}"
                                         )));
                                     }
-                                    map.insert(of.clone(), *info);
+                                    map.insert(of.clone(), info.clone());
                                 }
-                            } else {
-                                let ty = Type::from_name(n)
-                                    .ok_or_else(|| Error::new(format!("unknown type: {n}")))?;
-                                map.insert(
-                                    fname.clone(),
-                                    FieldInfo {
-                                        ty,
-                                        fts: ty == Type::Text,
-                                        unique: fname == "id" || fname == "uri",
-                                    },
-                                );
                             }
                         }
-                        TypeExpr::Vec { .. } => {
-                            map.insert(
-                                fname.clone(),
-                                FieldInfo {
-                                    ty: Type::Vec,
-                                    fts: false,
-                                    unique: false,
-                                },
-                            );
+                        TypeExpr::Annotated { inner, nullable }
+                            if matches!(&**inner, TypeExpr::Named(n) if self.owned.contains_key(n)) =>
+                        {
+                            let TypeExpr::Named(n) = &**inner else {
+                                unreachable!()
+                            };
+                            if let Some(owned) = self.owned.get(n) {
+                                for (of, info) in owned {
+                                    if map.contains_key(of) {
+                                        return Err(Error::new(format!(
+                                            "owned field collision: {name}.{of}"
+                                        )));
+                                    }
+                                    let mut cloned = info.clone();
+                                    cloned.nullability = if *nullable {
+                                        FieldNullability::Nullable
+                                    } else {
+                                        FieldNullability::NonNull
+                                    };
+                                    map.insert(of.clone(), cloned);
+                                }
+                            }
+                        }
+                        other => {
+                            let info = field_info_from_type_expr(fname, other)?;
+                            map.insert(fname.clone(), info);
                         }
                     }
                 }
@@ -295,6 +757,7 @@ impl Catalog {
                     Collection {
                         name: name.clone(),
                         append_only: *append,
+                        schema_mode: strict.then_some(SchemaMode::Strict),
                         fields: map,
                         filter: None,
                         filter_src: None,
@@ -379,22 +842,9 @@ impl Catalog {
                 }
                 let mut owned_fields = Vec::new();
                 for (fname, ty) in fields {
-                    let (ty, fts) = match ty {
-                        TypeExpr::Named(n) => {
-                            let ty = Type::from_name(n)
-                                .ok_or_else(|| Error::new(format!("unknown type: {n}")))?;
-                            (ty, ty == Type::Text)
-                        }
-                        TypeExpr::Vec { .. } => (Type::Vec, false),
-                    };
-                    owned_fields.push((
-                        fname.clone(),
-                        FieldInfo {
-                            ty,
-                            fts,
-                            unique: false,
-                        },
-                    ));
+                    let mut info = field_info_from_type_expr(fname, ty)?;
+                    info.unique = false;
+                    owned_fields.push((fname.clone(), info));
                 }
                 if owned_fields.is_empty() {
                     return Err(Error::new("empty owned"));
@@ -420,6 +870,10 @@ impl Catalog {
                 };
                 self.indexes.insert(label, def);
             }
+            Decl::Constraint(c) => {
+                validate_constraint_schema(c, self)?;
+                self.constraints.insert(c.name.clone(), c.clone());
+            }
         }
         self.refresh_hash();
         Ok(())
@@ -427,7 +881,7 @@ impl Catalog {
 }
 
 fn field(ty: Type, fts: bool, unique: bool) -> FieldInfo {
-    FieldInfo { ty, fts, unique }
+    FieldInfo::simple(ty, fts, unique)
 }
 
 fn col(name: &str, append_only: bool, fields: &[(&str, Type, bool, bool)]) -> Collection {
@@ -438,6 +892,7 @@ fn col(name: &str, append_only: bool, fields: &[(&str, Type, bool, bool)]) -> Co
     Collection {
         name: name.to_string(),
         append_only,
+        schema_mode: None,
         fields: map,
         filter: None,
         filter_src: None,
@@ -614,6 +1069,8 @@ fn build_fixture() -> Catalog {
         }],
         indexes: BTreeMap::new(),
         owned: BTreeMap::new(),
+        constraints: BTreeMap::new(),
+        schema_mode: SchemaMode::Permissive,
         embed_id: "nomic-embed-text/768".into(),
         cached_hash_u64: 0,
         cached_hash_hex: Arc::from(""),
@@ -667,11 +1124,20 @@ fn compute_catalog_hash_u64(cat: &Catalog) -> u64 {
         h.write_bytes(n.as_bytes());
         h.write_byte(b':');
         h.write_byte(if c.append_only { b'A' } else { b'M' });
+        if c.schema_mode == Some(SchemaMode::Strict) {
+            h.write_bytes(b"+strict");
+        }
         h.write_byte(b'{');
         for (f, info) in &c.fields {
             h.write_bytes(f.as_bytes());
             h.write_byte(b':');
             h.write_bytes(info.ty.name().as_bytes());
+            if let Some(ref u) = info.union {
+                let _ = write!(&mut h, "+u({u})");
+            }
+            if info.is_non_null() {
+                h.write_bytes(b"+nn");
+            }
             if info.fts {
                 h.write_bytes(b"+fts");
             }
@@ -751,6 +1217,15 @@ fn compute_catalog_hash_u64(cat: &Catalog) -> u64 {
         h.write_byte(b'?');
         let _ = write!(&mut h, "{}", g.pred);
         h.write_byte(b';');
+    }
+    if cat.schema_mode == SchemaMode::Strict {
+        h.write_bytes(b"|mode=strict");
+    }
+    if !cat.constraints.is_empty() {
+        h.write_byte(b'|');
+        for (cname, c) in &cat.constraints {
+            let _ = write!(&mut h, "{cname}@{}:{}:{};", c.collection, c.mode, c.validated);
+        }
     }
     h.0
 }
