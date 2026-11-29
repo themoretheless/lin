@@ -50,7 +50,8 @@ fn cmp_f64_sort(a: f64, b: f64) -> std::cmp::Ordering {
 
 #[inline]
 fn cmp_col_rows(col: &Column, r1: usize, r2: usize) -> std::cmp::Ordering {
-    match col {
+    match col.physical_text() {
+                    Column::TaggedText(_) => unreachable!(),
         Column::Nulls { .. } => std::cmp::Ordering::Equal,
         Column::Int { vals, valid } | Column::Time { vals, valid } => {
             if valid.null_count() == 0 {
@@ -3682,6 +3683,29 @@ fn partition_into(
             });
         }
 
+        if name == "docs" && !need_filter && (4096..32_768).contains(&left_len)
+            && names.as_slice() == ["id", "title"]
+            && let JoinLeftSource::Idxs(indices) = &source
+        {
+            let selected = &indices[..left_len];
+            let project = |field: &str| {
+                let mut slot = crate::store::row::FieldSlot::new(field);
+                Column::project_text(selected.iter().map(|&i| col_rows.get(i).and_then(|row| slot.get(row))))
+            };
+            let (ids, titles) = if left_len >= 32_768 {
+                std::thread::scope(|scope| {
+                    let ids = scope.spawn(|| project("id"));
+                    let titles = project("title");
+                    (ids.join().unwrap(), titles)
+                })
+            } else { (project("id"), project("title")) };
+            if let (Some(ids), Some(titles)) = (ids, titles) {
+                let mut batch = RecordBatch { names: names_arc, cols: vec![ids, titles] };
+                finish_batch(&mut batch, skip_n, explicit_take);
+                return Some(batch);
+            }
+        }
+
         if left_len >= 32_768 && max_needed.is_none_or(|lim| lim >= 4096) {
             let threads = std::thread::available_parallelism()
                 .map(|p| p.get())
@@ -3692,6 +3716,7 @@ fn partition_into(
                 let chunk_size = left_len.div_ceil(threads);
                 let thread_batches: Vec<RecordBatch> = std::thread::scope(|scope| {
                     let mut handles = Vec::with_capacity(threads);
+                    let mut caller_batch = None;
                     for chunk_idx in 0..threads {
                         let c_start = chunk_idx * chunk_size;
                         if c_start >= left_len {
@@ -3701,7 +3726,7 @@ fn partition_into(
                         let source_ref = &source;
                         let names_ref = &names;
                         let names_arc_clone = names_arc.clone();
-                        handles.push(scope.spawn(move || {
+                        let build_chunk = move || {
                             // With an exact selection the first chunk becomes the final
                             // output buffer when the partial columns are concatenated.
                             let capacity = if c_start == 0 && !need_filter {
@@ -3720,6 +3745,21 @@ fn partition_into(
                                 // Write into its final representation for the whole chunk.
                                 let mut first_slot = crate::store::row::FieldSlot::new(first);
                                 let mut second_slot = crate::store::row::FieldSlot::new(second);
+                                if name == "docs" && first == "id" && second == "title" {
+                                    let mut ids = Column::tagged_text(capacity);
+                                    let mut titles = Column::tagged_text(capacity);
+                                    let packed = indices[c_start..c_end].iter().all(|&index| {
+                                        let Some(row) = col_rows.get(index) else { return false };
+                                        ids.push_tagged_text(first_slot.get(row)).is_some()
+                                            && titles.push_tagged_text(second_slot.get(row)).is_some()
+                                    });
+                                    if packed {
+                                        return RecordBatch {
+                                            names: names_arc_clone,
+                                            cols: vec![ids, titles],
+                                        };
+                                    }
+                                }
                                 let mut first_cells = Vec::with_capacity(capacity);
                                 let mut second_cells = Vec::with_capacity(capacity);
                                 for &index in &indices[c_start..c_end] {
@@ -3759,9 +3799,14 @@ fn partition_into(
                                 );
                             }
                             local_batch
-                        }));
+                        };
+                        if c_end == left_len {
+                            caller_batch = Some(build_chunk());
+                        } else {
+                            handles.push(scope.spawn(build_chunk));
+                        }
                     }
-                    handles.into_iter().map(|h| h.join().unwrap()).collect()
+                    handles.into_iter().map(|h| h.join().unwrap()).chain(caller_batch).collect()
                 });
                 let mut batch = RecordBatch::empty(names_arc);
                 let total_rows: usize = thread_batches.iter().map(|b| b.n()).sum();

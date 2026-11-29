@@ -304,6 +304,12 @@ impl Validity {
     }
 }
 
+/// Owned UTF-8 projection with the original Text/SmallText discriminant for each row.
+#[derive(Debug, Clone)]
+pub struct TaggedText {
+    packed: Column,
+    arc_tags: Vec<bool>,
+}
 /// One column of a [`RecordBatch`].
 ///
 /// Integers, timestamps, floats and booleans are stored as dense native buffers (8 or 1
@@ -331,6 +337,7 @@ pub enum Column {
         codes: Vec<u32>,
         valid: Validity,
     },
+    TaggedText(Box<TaggedText>),
     Cells(Vec<Cell>),
 }
 
@@ -341,6 +348,39 @@ impl Default for Column {
 }
 
 impl Column {
+    pub(crate) fn physical_text(&self) -> &Self {
+        match self { Self::TaggedText(t) => &t.packed, other => other }
+    }
+
+    pub(crate) fn tagged_text(capacity: usize) -> Self {
+        Self::TaggedText(Box::new(TaggedText {
+            packed: Self::new_text_with_capacity(capacity, capacity.saturating_mul(12)),
+            arc_tags: Vec::with_capacity(capacity),
+        }))
+    }
+
+    pub(crate) fn push_tagged_text(&mut self, cell: Option<&Cell>) -> Option<()> {
+        let Self::TaggedText(t) = self else { return None };
+        let Self::Text { offsets, data, valid } = &mut t.packed else { return None };
+        let text = match cell {
+            Some(Cell::Text(s)) => Some(s.as_ref()),
+            Some(Cell::SmallText(s)) => Some(s.as_str()),
+            None | Some(Cell::Null) => None,
+            _ => return None,
+        };
+        t.arc_tags.push(matches!(cell, Some(Cell::Text(_))));
+        valid.push(text.is_some());
+        if let Some(text) = text { data.extend_from_slice(text.as_bytes()); }
+        offsets.push(u32::try_from(data.len()).ok()?);
+        Some(())
+    }
+
+    pub(crate) fn project_text<'a>(cells: impl ExactSizeIterator<Item = Option<&'a Cell>>) -> Option<Self> {
+        let mut column = Self::tagged_text(cells.len());
+        for cell in cells { column.push_tagged_text(cell)?; }
+        Some(column)
+    }
+
     pub fn new() -> Self {
         Column::Nulls { n: 0, cap: 0 }
     }
@@ -351,6 +391,7 @@ impl Column {
 
     pub fn len(&self) -> usize {
         match self {
+            Self::TaggedText(t) => t.arc_tags.len(),
             Column::Nulls { n, .. } => *n,
             Column::Int { vals, .. } | Column::Time { vals, .. } => vals.len(),
             Column::Float { vals, .. } => vals.len(),
@@ -371,6 +412,7 @@ impl Column {
 
     #[inline]
     pub fn push(&mut self, cell: Cell) {
+        if matches!(self, Self::TaggedText(_)) { *self = Self::Cells(std::mem::take(self).into_cells()); }
         if let Column::Cells(c) = self {
             c.push(cell);
             return;
@@ -537,6 +579,7 @@ impl Column {
     /// Value at `i` (`Cell::Null` when absent or out of range).
     pub fn get(&self, i: usize) -> Cell {
         match self {
+            Self::TaggedText(t) => match t.packed.text_at(i) { Some(s) if t.arc_tags[i] => Cell::Text(Arc::from(s)), Some(s) => Cell::from_text(s), None => Cell::Null },
             Column::Nulls { .. } => Cell::Null,
             Column::Int { vals, valid } if valid.is_valid(i) => Cell::Int(vals[i]),
             Column::Time { vals, valid } if valid.is_valid(i) => Cell::Time(vals[i]),
@@ -570,6 +613,7 @@ impl Column {
     #[inline]
     pub fn text_at(&self, i: usize) -> Option<&str> {
         match self {
+            Self::TaggedText(t) => t.packed.text_at(i),
             Column::Text {
                 offsets,
                 data,
@@ -591,6 +635,7 @@ impl Column {
 
     pub fn is_null(&self, i: usize) -> bool {
         match self {
+            Self::TaggedText(t) => t.packed.is_null(i),
             Column::Nulls { .. } => true,
             Column::Int { valid, .. }
             | Column::Time { valid, .. }
@@ -856,10 +901,11 @@ impl Column {
                     codes: Vec::new(),
                     valid: Validity::all_valid(0),
                 },
-                Column::Cells(_) => Column::Cells(Vec::new()),
+                Column::Cells(_) | Column::TaggedText(_) => Column::Cells(Vec::new()),
             };
         }
         match self {
+            Self::TaggedText(_) => Column::Cells(indices.iter().map(|&i| self.get(i as usize)).collect()),
             Column::Nulls { .. } => Column::Nulls { n, cap: n },
             Column::Int { vals, valid } => Column::Int {
                 vals: indices.iter().map(|&i| vals[i as usize]).collect(),
@@ -996,6 +1042,7 @@ impl Column {
 
     pub fn reserve(&mut self, additional: usize) {
         match self {
+            Self::TaggedText(t) => { t.arc_tags.reserve(additional); t.packed.reserve(additional); },
             Column::Nulls { n, cap } => *cap = (*cap).max(*n + additional),
             Column::Int { vals, .. } | Column::Time { vals, .. } => vals.reserve(additional),
             Column::Float { vals, .. } => vals.reserve(additional),
@@ -1011,6 +1058,7 @@ impl Column {
             return;
         }
         match self {
+            Self::TaggedText(t) => { t.arc_tags.truncate(n); t.packed.truncate(n); },
             Column::Nulls { n: len, .. } => *len = n,
             Column::Int { vals, valid } | Column::Time { vals, valid } => {
                 vals.truncate(n);
@@ -1057,6 +1105,7 @@ impl Column {
             return;
         }
         match self {
+            Self::TaggedText(t) => { t.arc_tags.drain(..n); t.packed.drain_prefix(n); },
             Column::Nulls { n: l, .. } => *l -= n,
             Column::Int { vals, valid } | Column::Time { vals, valid } => {
                 vals.drain(0..n);
@@ -1110,6 +1159,11 @@ impl Column {
             return;
         }
         match (&mut *self, other) {
+            (Column::TaggedText(a), Column::TaggedText(b))
+                if a.packed.as_text().unwrap().1.len().checked_add(b.packed.as_text().unwrap().1.len()).is_some_and(|len| u32::try_from(len).is_ok()) => {
+                a.arc_tags.extend(b.arc_tags);
+                a.packed.extend(b.packed);
+            }
             (Column::Cells(a), Column::Cells(b)) => a.extend(b),
             (Column::Int { vals: a, valid: va }, Column::Int { vals: b, valid: vb })
             | (Column::Time { vals: a, valid: va }, Column::Time { vals: b, valid: vb }) => {
@@ -1228,6 +1282,7 @@ impl Column {
     /// Estimated heap bytes held by this column.
     pub fn heap_bytes(&self) -> usize {
         match self {
+            Self::TaggedText(t) => t.packed.heap_bytes() + t.arc_tags.capacity() + std::mem::size_of::<TaggedText>(),
             Column::Nulls { .. } => 0,
             Column::Int { vals, valid } | Column::Time { vals, valid } => {
                 vals.capacity() * 8 + valid.words.capacity() * 8
@@ -1267,6 +1322,7 @@ impl Column {
     #[inline]
     pub fn as_view(&self) -> ColumnView<'_> {
         match self {
+            Self::TaggedText(t) => t.packed.as_view(),
             Column::Nulls { n, .. } => ColumnView::Nulls(*n),
             Column::Int { vals, valid } => ColumnView::Int(vals.as_slice(), valid),
             Column::Float { vals, valid } => ColumnView::Float(vals.as_slice(), valid),
@@ -1302,6 +1358,7 @@ impl Column {
         let end = range.end.min(len);
         let n = end.saturating_sub(start);
         match self {
+            Self::TaggedText(_) => Column::Cells((start..end).map(|i| self.get(i)).collect()),
             Column::Nulls { .. } => Column::Nulls { n, cap: n },
             Column::Int { vals, valid } => Column::Int {
                 vals: if n == 0 { Vec::new() } else { vals[start..end].to_vec() },
@@ -1359,6 +1416,7 @@ impl Column {
     /// Number of null entries in this column.
     pub fn null_count(&self) -> usize {
         match self {
+            Self::TaggedText(t) => t.packed.null_count(),
             Column::Nulls { n, .. } => *n,
             Column::Int { valid, .. }
             | Column::Time { valid, .. }
@@ -1674,6 +1732,7 @@ fn eval_col_cmp_indices(
 ) -> bool {
     use crate::ast::CmpOp;
     match col {
+        Column::TaggedText(t) => return eval_col_cmp_indices(&t.packed, op, lit, out),
         Column::Nulls { n, .. } => {
             out.clear();
             if matches!(op, CmpOp::Ne) {
@@ -2044,6 +2103,7 @@ fn sorted_col_indices(col: &Column, desc: bool, skip: usize, end: usize) -> Vec<
     let n = col.len();
     debug_assert!(skip < end && end <= n);
     match col {
+        Column::TaggedText(t) => return sorted_col_indices(&t.packed, desc, skip, end),
         Column::Nulls { .. } => (skip as u32..end as u32).collect(),
         Column::Int { vals, valid } | Column::Time { vals, valid } => {
             if valid.null_count() == 0 {
@@ -3219,6 +3279,7 @@ impl RecordBatch {
             .zip(self.cols.iter())
             .map(|(name, col)| {
                 let (kind, payload_bytes, validity_bytes) = match col {
+                    Column::TaggedText(_) => ("TaggedText", col.heap_bytes(), 0),
                     Column::Nulls { .. } => ("Nulls", 0, 0),
                     Column::Int { vals, valid } => {
                         ("Int", vals.capacity() * 8, valid.words.capacity() * 8)
@@ -3320,7 +3381,7 @@ impl RecordBatch {
                 )));
             }
             match col {
-                Column::Nulls { .. } | Column::Cells(_) => {}
+                Column::Nulls { .. } | Column::TaggedText(_) | Column::Cells(_) => {}
                 Column::Int { vals, valid } | Column::Time { vals, valid } => {
                     inspect_validity_invariants(name, vals.len(), valid)?;
                 }
@@ -3416,7 +3477,7 @@ impl RecordBatch {
                 let len = col.len();
                 let null_count = col.null_count();
                 let valid_bytes = if null_count == 0 { 0 } else { len.div_ceil(8) };
-                let buffer_lengths_bytes = match col {
+                let buffer_lengths_bytes = match col.physical_text() {
                     Column::Nulls { .. } => Vec::new(),
                     Column::Int { .. } | Column::Time { .. } | Column::Float { .. } => {
                         vec![valid_bytes, len * 8]
@@ -3427,6 +3488,7 @@ impl RecordBatch {
                     }
                     Column::Dict { codes, .. } => vec![valid_bytes, codes.len() * 4],
                     Column::Cells(cells) => vec![cells.len() * std::mem::size_of::<Cell>()],
+                    Column::TaggedText(_) => unreachable!(),
                 };
                 ArrowColumnExport {
                     schema,
@@ -3452,6 +3514,7 @@ fn column_arrow_descriptor(name: &str, col: &Column) -> ArrowSchemaDescriptor {
         Column::Time { .. } => ("tsm:UTC", false),
         Column::Text { .. } => ("u", false),
         Column::Dict { .. } => ("I", false),
+        Column::TaggedText(_) => ("u", false),
         Column::Cells(_) => ("+ud:0,1,2,3,4,5,6", false),
     };
     ArrowSchemaDescriptor {
@@ -3534,7 +3597,7 @@ fn merge_column_segments(
             Column::Bool { .. } => Kind::Bool,
             Column::Time { .. } => Kind::Time,
             Column::Text { .. } | Column::Dict { .. } => Kind::Text,
-            Column::Cells(_) => Kind::Cells,
+            Column::TaggedText(_) | Column::Cells(_) => Kind::Cells,
         }
     };
 
@@ -3791,6 +3854,7 @@ fn read_validity(cur: &mut &[u8], row_count: usize) -> Result<Validity, Error> {
 
 fn write_wire_column(out: &mut Vec<u8>, col: &Column) {
     match col {
+        Column::TaggedText(_) => return write_wire_column(out, &Column::Cells(col.iter().collect())),
         Column::Nulls { .. } => out.push(0),
         Column::Int { vals, valid } => {
             out.push(1);
@@ -4534,6 +4598,23 @@ mod tests {
 
     fn cells(col: &Column) -> Vec<Cell> {
         col.iter().collect()
+    }
+
+    #[test]
+    fn projected_text_retains_tags_and_owns_the_result() {
+        let source = [Cell::Text(Arc::from("a")), Cell::from_text("a"), Cell::Null,
+            Cell::Text(Arc::from("")), Cell::from_text(""), Cell::Text(Arc::from("long text exceeding inline capacity"))];
+        let expected = serde_json::to_value(&source).unwrap();
+        let column = Column::project_text(source.iter().map(Some)).unwrap();
+        for cell in &source {
+            if let Cell::Text(s) = cell { assert_eq!(Arc::strong_count(s), 1); }
+        }
+        drop(source);
+        assert_eq!(serde_json::to_value(column.iter().collect::<Vec<_>>()).unwrap(), expected);
+        let batch = RecordBatch { names: vec!["title".to_string()].into(), cols: vec![column] };
+        let reference = batch.to_rows();
+        let consumed = batch.into_rows();
+        assert_eq!(serde_json::to_value(consumed).unwrap(), serde_json::to_value(reference).unwrap());
     }
 
     #[test]

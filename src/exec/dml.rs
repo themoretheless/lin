@@ -2434,6 +2434,7 @@ pub(crate) fn build_batch_insert_rows(
     }
 
     let lossless_cols = batch.cols.iter().all(|col| match col {
+        Column::TaggedText(_) => col.null_count() == 0,
         Column::Nulls { .. } => false,
         Column::Int { valid, .. }
         | Column::Float { valid, .. }
