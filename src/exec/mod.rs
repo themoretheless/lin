@@ -78,6 +78,15 @@ pub struct Handle {
     pub ms: f64,
 }
 
+/// Pre-mutation and post-mutation row receipt returned by [`Db::execute_returning`]
+/// and [`Transaction::execute_returning`] (`D07`: `LIN-0275`).
+#[derive(Debug, Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+pub struct ReturningReceipt {
+    pub affected: usize,
+    pub old_rows: Vec<Row>,
+    pub new_rows: Vec<Row>,
+}
+
 #[inline]
 fn shape_orders_3() -> &'static Arc<crate::store::RowShape> {
     static SHAPE: OnceLock<Arc<crate::store::RowShape>> = OnceLock::new();
@@ -1025,25 +1034,167 @@ impl Db {
     }
 
     /// Write a portable backup into `data_dir` and open it as a follower.
+    ///
+    /// Stages snapshot, head, and empty log files so an I/O fault (`ENOSPC`) or interrupted
+    /// transfer never leaves a half-written active follower directory (`LIN-1417`, `LIN-1697`).
     pub fn bootstrap_follower(
         backup: impl AsRef<Path>,
         data_dir: impl AsRef<Path>,
     ) -> Result<Self, Error> {
         let snap = crate::persist::read_backup(backup.as_ref())?;
         let dir = data_dir.as_ref();
-        crate::persist::ensure_dir(dir)?;
-        crate::persist::write_snapshot(dir, &snap)?;
-        crate::persist::write_head(
-            dir,
-            &crate::persist::Head {
-                r#gen: snap.r#gen,
-                catalog_hash: snap.catalog_hash.clone(),
-                embed_id: snap.embed_id.clone(),
-            },
-        )?;
-        let log_path = dir.join(crate::persist::LOG_NAME);
-        std::fs::write(&log_path, []).map_err(|e| Error::runtime(format!("persist: {e}")))?;
+        crate::persist::validate_data_dir(dir)?;
+        let parent = dir
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent).map_err(crate::persist::io_err)?;
+
+        // Check any directory-scoped FaultFs attached to `dir` before staging.
+        crate::persist::fault_fs::check_path_op(
+            crate::persist::FaultOp::Write,
+            &dir.join(crate::persist::SNAPSHOT_NAME),
+            64,
+        )
+        .map_err(crate::persist::io_err_from_os)?;
+
+        let stage_dir = parent.join(format!(
+            ".{}.bootstrap-{}-{}.tmp",
+            dir.file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("follower"),
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&stage_dir);
+
+        let stage_res = (|| -> Result<(), Error> {
+            crate::persist::ensure_dir(&stage_dir)?;
+            crate::persist::write_snapshot(&stage_dir, &snap)?;
+            crate::persist::write_head(
+                &stage_dir,
+                &crate::persist::Head {
+                    r#gen: snap.r#gen,
+                    catalog_hash: snap.catalog_hash.clone(),
+                    embed_id: snap.embed_id.clone(),
+                },
+            )?;
+            let staged_log = stage_dir.join(crate::persist::LOG_NAME);
+            crate::persist::fault_fs::check_path_op(
+                crate::persist::FaultOp::Append,
+                &dir.join(crate::persist::LOG_NAME),
+                0,
+            )
+            .map_err(crate::persist::io_err_from_os)?;
+            std::fs::write(&staged_log, []).map_err(crate::persist::io_err)?;
+            crate::persist::sync_dir_checked(&stage_dir)?;
+
+            if !dir.exists() {
+                crate::persist::fault_fs::check_path_op(
+                    crate::persist::FaultOp::Rename,
+                    dir,
+                    0,
+                )
+                .map_err(crate::persist::io_err_from_os)?;
+                std::fs::rename(&stage_dir, dir).map_err(crate::persist::io_err)?;
+                let _ = crate::persist::sync_dir_checked(parent);
+            } else {
+                crate::persist::ensure_dir(dir)?;
+                for name in [
+                    crate::persist::SNAPSHOT_NAME,
+                    crate::persist::HEAD_NAME,
+                    crate::persist::LOG_NAME,
+                ] {
+                    let dst = dir.join(name);
+                    crate::persist::fault_fs::check_path_op(
+                        crate::persist::FaultOp::Rename,
+                        &dst,
+                        0,
+                    )
+                    .map_err(crate::persist::io_err_from_os)?;
+                    std::fs::rename(stage_dir.join(name), &dst).map_err(crate::persist::io_err)?;
+                }
+                crate::persist::sync_dir_checked(dir)?;
+                let _ = std::fs::remove_dir_all(&stage_dir);
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = stage_res {
+            let _ = std::fs::remove_dir_all(&stage_dir);
+            return Err(err);
+        }
         Self::open_follower(dir)
+    }
+
+    /// Attach or remove a pluggable [`crate::persist::FaultFs`] I/O fault shim on this durable `Db` (`LIN-1705`).
+    pub fn set_fault_fs(&mut self, fault_fs: Option<Arc<crate::persist::FaultFs>>) {
+        if let Some(p) = self.persist.as_mut() {
+            p.set_fault_fs(fault_fs);
+        }
+    }
+
+    /// Return the active [`crate::persist::FaultFs`] shim if one is attached to this durable `Db`.
+    pub fn fault_fs(&self) -> Option<&Arc<crate::persist::FaultFs>> {
+        self.persist.as_ref().and_then(|p| p.fault_fs.as_ref())
+    }
+
+    /// Shrink excess collection, index, cache, WAL encode scratch, and thread-local row pool
+    /// capacities, returning approximate freed bytes (`D07`: `LIN-0260`).
+    pub fn shrink_buffers_to_fit(&mut self) -> usize {
+        let mut freed = self.store.shrink_buffers_to_fit();
+        self.reader_cache = None;
+        self.reader_plan_cache = None;
+        let pc_ex = self.plan_cache.capacity().saturating_sub(self.plan_cache.len());
+        freed = freed.saturating_add(pc_ex * std::mem::size_of::<(String, Prepared)>());
+        self.plan_cache.shrink_to_fit();
+        let qc_ex = self.query_cache.capacity().saturating_sub(self.query_cache.len());
+        freed = freed.saturating_add(qc_ex * std::mem::size_of::<(u64, Prepared)>());
+        self.query_cache.shrink_to_fit();
+        let pw_ex = self.pulled_wal.capacity().saturating_sub(self.pulled_wal.len());
+        freed = freed.saturating_add(pw_ex);
+        self.pulled_wal.shrink_to_fit();
+        if let Ok(mut mirrors) = self.col_mirrors.write() {
+            mirrors.clear();
+            mirrors.shrink_to_fit();
+        }
+        if let Ok(mut vmat) = self.vec_matrices.write() {
+            vmat.clear();
+            vmat.shrink_to_fit();
+        }
+        if let Some(p) = self.persist.as_mut() {
+            let eb_ex = p.encode_buf.capacity().saturating_sub(p.encode_buf.len());
+            freed = freed.saturating_add(eb_ex);
+            p.encode_buf.clear();
+            p.encode_buf.shrink_to_fit();
+            let wi_ex = p.wal_index.capacity().saturating_sub(p.wal_index.len());
+            freed = freed.saturating_add(wi_ex * std::mem::size_of::<(u64, u64)>());
+            p.wal_index.shrink_to_fit();
+        }
+        freed = freed.saturating_add(crate::store::value::purge_thread_row_pools());
+        freed
+    }
+
+    /// Execute a DML statement (`insert`, `update`, `delete`) atomically and return exact
+    /// pre-mutation `old_rows` and post-mutation `new_rows` (`D07`: `LIN-0275`).
+    pub fn execute_returning(&mut self, src: &str) -> Result<ReturningReceipt, Error> {
+        if self.read_only {
+            return Err(Error::permission_denied(
+                "read-only database: writes not allowed",
+            ));
+        }
+        if self.follower {
+            return Err(Error::runtime(
+                "follower: read-only — apply_wal for replication, open primary for writes",
+            ));
+        }
+        let mut tx = self.transaction()?;
+        let receipt = tx.execute_returning(src)?;
+        tx.commit()?;
+        Ok(receipt)
     }
 
     /// Open a durable data dir as a read-only snapshot (no log truncate / no head write).
@@ -1330,11 +1481,7 @@ impl Db {
                 self.store.checkpoint(p)?;
             }
             if let Some(p) = self.persist.as_mut() {
-                let mut cur_offset = p.log_bytes;
-                for &(raw, ref rec) in &to_apply {
-                    p.wal_index.push((rec.r#gen, cur_offset));
-                    cur_offset += raw.len() as u64;
-                }
+                let prev_offset = p.log_bytes;
                 if to_apply.len() == 1 {
                     crate::persist::append_validated_frames(
                         &mut p.log,
@@ -1354,6 +1501,11 @@ impl Db {
                         p.sync,
                         &mut p.log_bytes,
                     )?;
+                }
+                let mut cur_offset = prev_offset;
+                for &(raw, ref rec) in &to_apply {
+                    p.wal_index.push((rec.r#gen, cur_offset));
+                    cur_offset += raw.len() as u64;
                 }
                 p.writes_since_snapshot += to_apply.len() as u32;
             }
@@ -1784,11 +1936,45 @@ impl Db {
         n: usize,
         mut run: impl FnMut(&mut Self, usize) -> Result<Handle, Error>,
     ) -> Vec<Result<Handle, Error>> {
+        let savepoint = if n > 1
+            && self
+                .persist
+                .as_ref()
+                .is_some_and(|p| p.sync == SyncMode::Full)
+        {
+            let p = self.persist.as_ref().unwrap();
+            Some((
+                Box::new(self.store.mem_backup()),
+                Box::new(self.catalog.clone()),
+                self.store.r#gen,
+                p.log_bytes,
+                p.wal_index.len(),
+                p.writes_since_snapshot,
+            ))
+        } else {
+            None
+        };
         let mut results: Vec<Result<Handle, Error>> = Vec::with_capacity(n);
         let synced = self.with_group_sync(n, |db| {
             results.extend((0..n).map(|i| run(db, i)));
         });
         if let Err(err) = synced {
+            if let Some((mem_bak, cat_bak, base_gen, saved_log_bytes, saved_idx_len, saved_writes)) =
+                savepoint
+            {
+                self.rollback(Undo::Full(mem_bak), Some(cat_bak), base_gen);
+                if let Some(p) = self.persist.as_mut() {
+                    let _ = p.log.set_len(saved_log_bytes);
+                    let _ = std::io::Seek::seek(
+                        &mut p.log,
+                        std::io::SeekFrom::Start(saved_log_bytes),
+                    );
+                    p.log_bytes = saved_log_bytes;
+                    p.wal_index.truncate(saved_idx_len);
+                    p.writes_since_snapshot = saved_writes;
+                    p.catalog_hash = self.catalog.hash_str().to_string();
+                }
+            }
             for r in &mut results {
                 if r.is_ok() {
                     *r = Err(err.clone());
@@ -2151,7 +2337,7 @@ impl Db {
                         table: collection.to_string(),
                         rows,
                     }])?;
-                self.store.r#gen += 1;
+                self.store.r#gen = self.store.r#gen.saturating_add(1);
                 if let Some(p) = self.persist.as_mut() {
                     self.store.maybe_checkpoint(p)?;
                 }
@@ -2190,7 +2376,7 @@ impl Db {
                 if !edges_to_apply.is_empty() {
                     self.store.edges.extend(edges_to_apply);
                 }
-                self.store.r#gen += 1;
+                self.store.r#gen = self.store.r#gen.saturating_add(1);
                 if want_rows { rows } else { Vec::new() }
             } else {
                 let edges_to_apply = new_edges.clone();
@@ -2949,9 +3135,9 @@ impl Db {
         let wrote = pack.is_some();
         if wrote {
             if self.is_durable() {
-                self.store.r#gen = base_gen + 1;
+                self.store.r#gen = base_gen.saturating_add(1);
             } else {
-                self.store.r#gen += 1;
+                self.store.r#gen = self.store.r#gen.saturating_add(1);
             }
         }
         let mut h = handle;
@@ -3040,7 +3226,7 @@ impl Db {
             };
             self.store.r#gen = base_gen;
             self.store.durable_commit(p, combined)?;
-            return Ok(base_gen + 1);
+            return Ok(base_gen.saturating_add(1));
         }
         fn flatten_packs(p: Pack, out: &mut Vec<Pack>) {
             match p {
@@ -3088,7 +3274,7 @@ impl Db {
                     write_err = Some(e);
                     break;
                 }
-                db.store.r#gen += 1;
+                db.store.r#gen = db.store.r#gen.saturating_add(1);
             }
         });
         if let Some(err) = write_err.or_else(|| sync_res.err()) {
@@ -3330,7 +3516,7 @@ impl Db {
         }
         if self.store.is_native_disk() {
             self.store.commit_pack_to_native_disk(&pack)?;
-            self.store.r#gen += 1;
+            self.store.r#gen = self.store.r#gen.saturating_add(1);
             return Ok(pack);
         }
         let Some(p) = self.persist.as_mut() else {
@@ -3342,7 +3528,7 @@ impl Db {
             self.store.durable_commit(p, pack.clone())?;
         }
         self.apply_pack_disk_mem_only(&pack)?;
-        self.store.r#gen += 1;
+        self.store.r#gen = self.store.r#gen.saturating_add(1);
         if let Some(p) = self.persist.as_mut() {
             self.store.maybe_checkpoint(p)?;
         }
@@ -3358,7 +3544,7 @@ impl Db {
         }
         if self.store.is_native_disk() {
             self.store.commit_pack_to_native_disk(&pack)?;
-            self.store.r#gen += 1;
+            self.store.r#gen = self.store.r#gen.saturating_add(1);
             return Ok(());
         }
         let Some(p) = self.persist.as_mut() else {
@@ -3453,7 +3639,7 @@ impl Db {
                 }
             }
         }
-        self.store.r#gen += 1;
+        self.store.r#gen = self.store.r#gen.saturating_add(1);
         if let Some(p) = self.persist.as_mut() {
             self.store.maybe_checkpoint(p)?;
         }
@@ -3918,7 +4104,7 @@ impl Db {
             {
                 self.store
                     .point_delete_docs_at_in_memory(idx, pd.prepared_kd_kt.as_ref());
-                self.store.r#gen += 1;
+                self.store.r#gen = self.store.r#gen.saturating_add(1);
                 return Ok(Handle {
                     plan: Arc::clone(plan),
                     rows: Vec::new(),
@@ -3962,7 +4148,7 @@ impl Db {
                 && (!want_rows || self.store.collection("docs").len() >= 64)
             {
                 self.store.point_delete_docs_at_in_memory(idx, None);
-                self.store.r#gen += 1;
+                self.store.r#gen = self.store.r#gen.saturating_add(1);
                 return Ok(Handle {
                     plan: Arc::clone(plan),
                     rows: Vec::new(),
@@ -3974,29 +4160,23 @@ impl Db {
                     ms: 0.0,
                 });
             }
-            let mut out = self.store.delete_rows_at(&pd.collection, &[idx]);
             if let Some(p) = self.persist.as_mut() {
+                let doomed = self.store.collection(&pd.collection)[idx].clone();
                 let pack = Pack::Delete {
                     collection: pd.collection.clone(),
-                    rows: if want_rows {
-                        out.clone()
-                    } else {
-                        std::mem::take(&mut out)
-                    },
+                    rows: vec![doomed],
                 };
                 self.store.durable_commit(p, pack)?;
             } else if self.store.is_native_disk() {
+                let doomed = self.store.collection(&pd.collection)[idx].clone();
                 let pack = Pack::Delete {
                     collection: pd.collection.clone(),
-                    rows: if want_rows {
-                        out.clone()
-                    } else {
-                        std::mem::take(&mut out)
-                    },
+                    rows: vec![doomed],
                 };
                 self.store.commit_pack_to_native_disk(&pack)?;
             }
-            self.store.r#gen += 1;
+            let out = self.store.delete_rows_at(&pd.collection, &[idx]);
+            self.store.r#gen = self.store.r#gen.saturating_add(1);
             if let Some(p) = self.persist.as_mut() {
                 self.store.maybe_checkpoint(p)?;
             }
@@ -4050,7 +4230,7 @@ impl Db {
             if self.can_fast_docs_wing_update(pu) {
                 let (_, _, out_rows) =
                     self.exec_docs_wing_update_core(pu, idx, want_rows, false)?;
-                self.store.r#gen += 1;
+                self.store.r#gen = self.store.r#gen.saturating_add(1);
                 return Ok(Handle {
                     plan: Arc::clone(plan),
                     rows: out_rows,
@@ -4162,6 +4342,37 @@ impl Db {
             } else {
                 None
             };
+            if let Some(pack) = pack {
+                let commit_res = if let Some(p) = self.persist.as_mut() {
+                    self.store.durable_commit(p, pack)
+                } else if self.store.is_native_disk() {
+                    self.store.commit_pack_to_native_disk(&pack)
+                } else {
+                    Ok(())
+                };
+                if let Err(err) = commit_res {
+                    let Store {
+                        collections,
+                        indexes,
+                        hnsw,
+                        ..
+                    } = &mut self.store;
+                    let before_ref = &collections.get(&pu.collection).unwrap()[idx];
+                    for live_idx in indexes.values_mut() {
+                        if live_idx.def.collection == pu.collection {
+                            let _ = live_idx.update_row(idx, &updated, before_ref);
+                        }
+                    }
+                    if let Some(h) = hnsw.get_mut(&pu.collection) {
+                        if let Some(Cell::Vec(v)) = before_ref.get("embedding") {
+                            h.insert(idx, Arc::clone(v));
+                        } else {
+                            h.remove(idx);
+                        }
+                    }
+                    return Err(err);
+                }
+            }
             let has_fts = !self.store.fts.is_empty() && self.store.fts.contains_key(&pu.collection);
             let before = {
                 let b = std::mem::take(&mut self.store.collections.get_mut(&pu.collection).unwrap()[idx]);
@@ -4173,14 +4384,7 @@ impl Db {
             if has_fts {
                 self.store.fts_sync_at(&pu.collection, idx, &before);
             }
-            if let Some(pack) = pack {
-                if let Some(p) = self.persist.as_mut() {
-                    self.store.durable_commit(p, pack)?;
-                } else if self.store.is_native_disk() {
-                    self.store.commit_pack_to_native_disk(&pack)?;
-                }
-            }
-            self.store.r#gen += 1;
+            self.store.r#gen = self.store.r#gen.saturating_add(1);
             if let Some(p) = self.persist.as_mut() {
                 self.store.maybe_checkpoint(p)?;
             }
@@ -4241,13 +4445,13 @@ impl Db {
                     return Err(e);
                 }
             }
-            self.store.r#gen += 1;
+            self.store.r#gen = self.store.r#gen.saturating_add(1);
             if let Some(p) = self.persist.as_mut() {
                 self.store.maybe_checkpoint(p)?;
             }
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
             let n = pf.s.len();
-            self.append_rows += n as u64;
+            self.append_rows = self.append_rows.saturating_add(n as u64);
             self.append_ms += ms;
             return Ok(Handle {
                 plan: Arc::clone(plan),
@@ -4459,7 +4663,7 @@ impl Db {
                     }
                 }
             }
-            self.store.r#gen += 1;
+            self.store.r#gen = self.store.r#gen.saturating_add(1);
             if matches!(undo, Undo::Full(_)) {
                 self.store.commit_disk_overlay_savepoint();
             }
@@ -4467,7 +4671,7 @@ impl Db {
                 self.store.maybe_checkpoint(p)?;
             }
             if append_only {
-                self.append_rows += n as u64;
+                self.append_rows = self.append_rows.saturating_add(n as u64);
                 self.append_ms += ms;
             }
         } else if matches!(undo, Undo::Full(_)) {
@@ -5032,7 +5236,7 @@ impl Db {
                 return Err(e);
             }
         }
-        self.store.r#gen += 1;
+        self.store.r#gen = self.store.r#gen.saturating_add(1);
         self.reader_cache = None;
         if let Some(p) = self.persist.as_mut() {
             self.store.maybe_checkpoint(p)?;
@@ -5396,7 +5600,7 @@ impl Db {
                     self.store.commit_pack_to_native_disk(&pack)?;
                 }
             }
-            self.store.r#gen += 1;
+            self.store.r#gen = self.store.r#gen.saturating_add(1);
             self.reader_cache = None;
             if let Some(p) = self.persist.as_mut() {
                 self.store.maybe_checkpoint(p)?;
@@ -5572,7 +5776,7 @@ impl Db {
             }
             if self.store.is_native_disk() {
                 self.store.bulk_load_native_disk_batch(collection, batch)?;
-                self.store.r#gen += 1;
+                self.store.r#gen = self.store.r#gen.saturating_add(1);
             } else {
                 let p = self.persist.as_mut().expect("persist checked");
                 self.store

@@ -46,7 +46,7 @@ pub enum ErrorCode {
 }
 
 impl ErrorCode {
-    /// Alias matching roadmap resource-budget specifications (`LIN-1066`).
+    /// Alias matching `ResourceLimitExceeded` terminology in resource/OOM boundary specs (`LIN-0357`, `LIN-1066`).
     #[allow(non_upper_case_globals)]
     pub const ResourceLimitExceeded: ErrorCode = ErrorCode::ResourceLimit;
 

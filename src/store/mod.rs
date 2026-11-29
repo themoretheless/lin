@@ -782,6 +782,18 @@ impl Store {
         })
     }
 
+    /// Read-only access to the live [`crate::fts::FtsIndex`] for `collection`, if indexed (`LIN-0936`).
+    #[inline]
+    pub fn fts_index(&self, collection: &str) -> Option<&crate::fts::FtsIndex> {
+        self.fts.get(collection)
+    }
+
+    /// Current allocated capacity (in rows) of the in-memory `collection` vector (`LIN-0260`).
+    #[inline]
+    pub fn collection_capacity(&self, collection: &str) -> usize {
+        self.collections.get(collection).map_or(0, |c| c.capacity())
+    }
+
     #[inline]
     pub fn can_mutate_disk_overlay(&self, collection: &str) -> bool {
         self.is_disk_backed(collection)
@@ -2058,8 +2070,75 @@ impl Store {
 
     pub fn alloc_id(&mut self) -> String {
         let id = format!("id-{}", self.next_id);
-        self.next_id += 1;
+        self.next_id = self.next_id.saturating_add(1);
         id
+    }
+
+    /// Release excess backing capacities across collections, mirrors, and lookup maps,
+    /// returning approximate freed bytes (`D07`: `LIN-0260`).
+    pub fn shrink_buffers_to_fit(&mut self) -> usize {
+        if self.has_deferred_doc_ops() {
+            self.flush_fts_deferred_docs();
+        }
+        let mut freed = 0usize;
+        freed += (self.retired_rows.capacity().saturating_sub(0)) * std::mem::size_of::<Row>();
+        self.retired_rows.clear();
+        self.retired_rows.shrink_to_fit();
+        freed += (self.retired_cells.capacity().saturating_sub(0)) * std::mem::size_of::<Cell>();
+        self.retired_cells.clear();
+        self.retired_cells.shrink_to_fit();
+        freed +=
+            (self.retired_arcs.capacity().saturating_sub(0)) * std::mem::size_of::<Arc<str>>();
+        self.retired_arcs.clear();
+        self.retired_arcs.shrink_to_fit();
+        freed +=
+            (self.retired_doc_ids.capacity().saturating_sub(0)) * std::mem::size_of::<Arc<str>>();
+        self.retired_doc_ids.clear();
+        self.retired_doc_ids.shrink_to_fit();
+
+        for rows in self.collections.values_mut() {
+            let excess = rows.capacity().saturating_sub(rows.len());
+            freed = freed.saturating_add(excess * std::mem::size_of::<Row>());
+            rows.shrink_to_fit();
+        }
+
+        #[inline]
+        fn shrink_vec<T>(v: &mut Vec<T>) -> usize {
+            let excess = v.capacity().saturating_sub(v.len());
+            v.shrink_to_fit();
+            excess * std::mem::size_of::<T>()
+        }
+
+        freed = freed.saturating_add(shrink_vec(&mut self.edges));
+        freed = freed.saturating_add(shrink_vec(&mut self.docs_id));
+        freed = freed.saturating_add(shrink_vec(&mut self.docs_title));
+        freed = freed.saturating_add(shrink_vec(&mut self.orders_id));
+        freed = freed.saturating_add(shrink_vec(&mut self.orders_user_id));
+        freed = freed.saturating_add(shrink_vec(&mut self.orders_total));
+        freed = freed.saturating_add(shrink_vec(&mut self.orders_total_tag));
+        freed = freed.saturating_add(shrink_vec(&mut self.users_id));
+        freed = freed.saturating_add(shrink_vec(&mut self.users_email));
+        freed = freed.saturating_add(shrink_vec(&mut self.facts_s));
+        freed = freed.saturating_add(shrink_vec(&mut self.facts_p));
+        freed = freed.saturating_add(shrink_vec(&mut self.facts_o));
+
+        for m in self.by_id.values_mut() {
+            let excess = m.capacity().saturating_sub(m.len());
+            freed = freed.saturating_add(excess * std::mem::size_of::<(Arc<str>, usize)>());
+            m.shrink_to_fit();
+        }
+        let uri_ex = self.docs_by_uri.capacity().saturating_sub(self.docs_by_uri.len());
+        freed = freed.saturating_add(uri_ex * std::mem::size_of::<(Arc<str>, usize)>());
+        self.docs_by_uri.shrink_to_fit();
+
+        let spo_ex = self.facts_by_spo.capacity().saturating_sub(self.facts_by_spo.len());
+        freed = freed.saturating_add(spo_ex * std::mem::size_of::<(FactKey, usize)>());
+        self.facts_by_spo.shrink_to_fit();
+
+        self.edge_keys.shrink_to_fit();
+        self.edges_out.shrink_to_fit();
+        self.edges_in.shrink_to_fit();
+        freed
     }
 
     /// Facts row count (columnar or materialized).

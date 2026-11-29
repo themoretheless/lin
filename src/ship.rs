@@ -29,6 +29,10 @@ use rustls::{ClientConfig, RootCertStore, ServerConnection, StreamOwned};
 use crate::error::Error;
 use crate::exec::Db;
 
+#[path = "ship_faults.rs"]
+pub mod ship_faults;
+pub use ship_faults::*;
+
 /// Cap on a single pull payload (bytes).
 pub const MAX_PULL_BYTES: u64 = 256 * 1024 * 1024;
 const PROTO_MAGIC: [u8; 4] = *b"LIN\x06";
@@ -122,12 +126,21 @@ pub fn classify_handshake_failure(err: &Error) -> Option<HandshakeFailureCategor
         || msg.contains("private key")
         || msg.contains("rustls")
         || msg.contains("handshake")
+        || msg.contains("unknownca")
+        || msg.contains("unknownissuer")
+        || msg.contains("badcertificate")
+        || msg.contains("corruptmessage")
+        || msg.contains("received fatal alert")
+        || msg.contains("peer is incompatible")
     {
         return Some(HandshakeFailureCategory::TlsError);
     }
     if msg.contains("timed out")
         || msg.contains("timeout")
         || msg.contains("would block")
+        || msg.contains("resource temporarily unavailable")
+        || msg.contains("os error 35")
+        || msg.contains("os error 11")
         || err.details.as_ref().and_then(|d| d.code)
             == Some(crate::error::ErrorCode::DeadlineExceeded)
     {
@@ -228,6 +241,7 @@ pub struct ShipWalHub {
     reconnect_attempts: std::sync::atomic::AtomicU64,
     auth_failures: std::sync::atomic::AtomicU64,
     transport_failures: std::sync::atomic::AtomicU64,
+    active_conns: std::sync::atomic::AtomicUsize,
 }
 
 impl ShipWalHub {
@@ -269,6 +283,11 @@ impl ShipWalHub {
             .lock()
             .map(|m| m.values().cloned().collect())
             .unwrap_or_default()
+    }
+
+    /// Number of currently active client connections occupying serving slots on this hub (`LIN-1700`).
+    pub fn active_connections(&self) -> usize {
+        self.active_conns.load(Ordering::Acquire)
     }
 
     /// Record a connection/handshake error against hub telemetry counters.
@@ -535,12 +554,27 @@ impl NetStream {
     }
 }
 
+fn annotate_tls_io_err(e: std::io::Error) -> std::io::Error {
+    if matches!(
+        e.kind(),
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+    ) {
+        return e;
+    }
+    let msg = e.to_string();
+    if msg.to_ascii_lowercase().contains("tls") {
+        e
+    } else {
+        std::io::Error::new(e.kind(), format!("tls: {msg}"))
+    }
+}
+
 impl Read for NetStream {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         match &mut self.inner {
             NetStreamInner::Plain(s) => s.read(buf),
-            NetStreamInner::TlsClient(s) => s.read(buf),
-            NetStreamInner::TlsServer(s) => s.read(buf),
+            NetStreamInner::TlsClient(s) => s.read(buf).map_err(annotate_tls_io_err),
+            NetStreamInner::TlsServer(s) => s.read(buf).map_err(annotate_tls_io_err),
         }
     }
 }
@@ -549,24 +583,24 @@ impl Write for NetStream {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         match &mut self.inner {
             NetStreamInner::Plain(s) => s.write(buf),
-            NetStreamInner::TlsClient(s) => s.write(buf),
-            NetStreamInner::TlsServer(s) => s.write(buf),
+            NetStreamInner::TlsClient(s) => s.write(buf).map_err(annotate_tls_io_err),
+            NetStreamInner::TlsServer(s) => s.write(buf).map_err(annotate_tls_io_err),
         }
     }
 
     fn write_vectored(&mut self, bufs: &[std::io::IoSlice<'_>]) -> std::io::Result<usize> {
         match &mut self.inner {
             NetStreamInner::Plain(s) => s.write_vectored(bufs),
-            NetStreamInner::TlsClient(s) => s.write_vectored(bufs),
-            NetStreamInner::TlsServer(s) => s.write_vectored(bufs),
+            NetStreamInner::TlsClient(s) => s.write_vectored(bufs).map_err(annotate_tls_io_err),
+            NetStreamInner::TlsServer(s) => s.write_vectored(bufs).map_err(annotate_tls_io_err),
         }
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
         match &mut self.inner {
             NetStreamInner::Plain(s) => s.flush(),
-            NetStreamInner::TlsClient(s) => s.flush(),
-            NetStreamInner::TlsServer(s) => s.flush(),
+            NetStreamInner::TlsClient(s) => s.flush().map_err(annotate_tls_io_err),
+            NetStreamInner::TlsServer(s) => s.flush().map_err(annotate_tls_io_err),
         }
     }
 }
@@ -631,8 +665,10 @@ fn connect_net_stream_addrs(
         other => {
             let cfg = client_config(other)?;
             let host = opts.server_name.as_deref().unwrap_or("localhost");
-            let name = ServerName::try_from(host.to_owned()).map_err(io_err)?;
-            let conn = rustls::ClientConnection::new(cfg, name).map_err(io_err)?;
+            let name = ServerName::try_from(host.to_owned())
+                .map_err(|e| Error::runtime(format!("wal ship: tls invalid server name: {e}")))?;
+            let conn = rustls::ClientConnection::new(cfg, name)
+                .map_err(|e| Error::runtime(format!("wal ship: tls client init: {e}")))?;
             Ok(NetStream::new(
                 NetStreamInner::TlsClient(Box::new(StreamOwned::new(conn, stream))),
                 dur,
@@ -643,7 +679,17 @@ fn connect_net_stream_addrs(
 
 /// Pull WAL frames with token / TLS.
 pub fn pull_with(addr: impl ToSocketAddrs, since: u64, opts: &PullOpts) -> Result<Vec<u8>, Error> {
-    let stream = connect_net_stream_addrs(addr, opts, Duration::from_secs(30))?;
+    pull_with_timeout(addr, since, opts, Duration::from_secs(30))
+}
+
+/// Pull WAL frames with token / TLS and an explicit per-socket I/O timeout (`LIN-1700`).
+pub fn pull_with_timeout(
+    addr: impl ToSocketAddrs,
+    since: u64,
+    opts: &PullOpts,
+    timeout: Duration,
+) -> Result<Vec<u8>, Error> {
+    let stream = connect_net_stream_addrs(addr, opts, timeout)?;
     pull_io(stream, since, opts.token.as_deref())
 }
 
@@ -1224,6 +1270,17 @@ pub fn serve_dir_live_limit(
     opts: &LiveServeOpts,
     max_conns: Option<usize>,
 ) -> Result<(), Error> {
+    serve_dir_live_with_timeout(dir, listener, opts, Duration::from_secs(30), max_conns)
+}
+
+/// Bounded [`serve_dir_live`] variant with configurable per-connection I/O timeout (`LIN-1700`).
+pub fn serve_dir_live_with_timeout(
+    dir: impl AsRef<Path>,
+    listener: &TcpListener,
+    opts: &LiveServeOpts,
+    io_timeout: Duration,
+    max_conns: Option<usize>,
+) -> Result<(), Error> {
     let dir = dir.as_ref();
     crate::persist::validate_data_dir(dir)?;
     if !dir.exists()
@@ -1274,9 +1331,16 @@ pub fn serve_dir_live_limit(
                     let Ok(stream) = next else {
                         return;
                     };
-                    if let Err(e) =
-                        handle_dir_conn(dir, stream, token, tls.clone(), &hub, has_push_hub)
-                    {
+                    if let Err(e) = handle_dir_conn(
+                        dir,
+                        stream,
+                        token,
+                        tls.clone(),
+                        &hub,
+                        has_push_hub,
+                        io_timeout,
+                    ) {
+                        hub.record_failure(&e);
                         eprintln!("wal ship: client error: {e}");
                     }
                 }
@@ -1302,6 +1366,14 @@ pub fn serve_dir_live_limit(
     })
 }
 
+struct ActiveConnGuard<'a>(&'a ShipWalHub);
+
+impl Drop for ActiveConnGuard<'_> {
+    fn drop(&mut self) {
+        self.0.active_conns.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 fn handle_dir_conn(
     dir: &Path,
     stream: TcpStream,
@@ -1309,8 +1381,11 @@ fn handle_dir_conn(
     tls: Option<Arc<ServerConfig>>,
     hub: &ShipWalHub,
     has_push_hub: bool,
+    io_timeout: Duration,
 ) -> Result<(), Error> {
-    let mut net = accept_net_stream(stream, tls, Duration::from_secs(30))?;
+    hub.active_conns.fetch_add(1, Ordering::AcqRel);
+    let _slot_guard = ActiveConnGuard(hub);
+    let mut net = accept_net_stream(stream, tls, io_timeout)?;
     let hello = read_hello_any(&mut net)?;
     let want = expect_token.unwrap_or("");
     if !token_eq(&hello.token, want) {
@@ -1318,7 +1393,7 @@ fn handle_dir_conn(
     }
     if hello.wait_ms > 0 {
         net.set_timeout(Some(
-            Duration::from_secs(30) + Duration::from_millis(u64::from(hello.wait_ms)),
+            io_timeout + Duration::from_millis(u64::from(hello.wait_ms)),
         ))?;
     }
     let deadline = std::time::Instant::now() + Duration::from_millis(u64::from(hello.wait_ms));

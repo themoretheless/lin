@@ -492,7 +492,7 @@ impl Db {
                             persist.wal_dictionary,
                             || {
                                 crate::persist::encode_insert_rows_direct(
-                                    self.store.r#gen.wrapping_add(1),
+                                    self.store.r#gen.saturating_add(1),
                                     self.store.next_id,
                                     collection,
                                     inserted,
@@ -502,7 +502,7 @@ impl Db {
                         )
                     {
                         let n = inserted.len() as u32;
-                        let generation = self.store.r#gen.wrapping_add(1);
+                        let generation = self.store.r#gen.saturating_add(1);
                         let next_id = self.store.next_id;
                         ctx.prepared_encoding = Some(crate::persist::PreparedEncoding::Direct {
                             generation,
@@ -1481,7 +1481,7 @@ impl Db {
                 };
                 (minimum..=16 * 1024 * 1024).contains(&floats)
             } {
-            let generation = self.store.r#gen.wrapping_add(1);
+            let generation = self.store.r#gen.saturating_add(1);
             let next_id = self.store.next_id;
             let bytes = self
                 .persist
@@ -1531,7 +1531,7 @@ impl Db {
             maintenance?;
             Some(staged)
         } else if allow_preencode && n >= 512 && edges.is_empty() && self.persist.is_some() {
-            let generation = self.store.r#gen.wrapping_add(1);
+            let generation = self.store.r#gen.saturating_add(1);
             let next_id = self.store.next_id;
             let wal_dict = self.persist.as_ref().and_then(|p| p.wal_dictionary);
             let mut encode_buf = self

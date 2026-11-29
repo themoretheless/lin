@@ -1,4 +1,4 @@
-//! Core in-memory value types (`InlineStr`, `Cell`, `Row`), pooling, and scalar utilities.
+pub use crate::security::{try_alloc_bytes, try_alloc_rows};
 
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};

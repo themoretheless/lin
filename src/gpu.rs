@@ -4,6 +4,122 @@ use crate::Error;
 mod regex_compute;
 use wgpu::util::DeviceExt;
 
+/// Deterministic fault-injection modes for GPU buffer `map_async` readback qualification (`D29`: `LIN-1133`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum GpuReadbackFaultMode {
+    #[default]
+    None,
+    /// Inject a deterministic `BufferAsyncError` failure during `map_async` readback.
+    FailMapAsync,
+    /// Inject a missing readback callback condition after initiating `map_async`.
+    FailCallbackMissing,
+}
+
+impl GpuReadbackFaultMode {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::FailMapAsync,
+            2 => Self::FailCallbackMissing,
+            _ => Self::None,
+        }
+    }
+
+    fn as_u8(self) -> u8 {
+        match self {
+            Self::None => 0,
+            Self::FailMapAsync => 1,
+            Self::FailCallbackMissing => 2,
+        }
+    }
+}
+
+/// Cooperative cancellation token for in-flight or mapped GPU readbacks (`D29`: `LIN-1134`).
+#[derive(Clone, Debug, Default)]
+pub struct GpuCancelToken {
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    cancel_after_map: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl GpuCancelToken {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Signal immediate cooperative cancellation.
+    pub fn cancel(&self) {
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Arm deterministic cancellation right after `map_async` completes (while buffer is mapped)
+    /// to verify [`GpuReadbackGuard`] unmaps cleanly before returning `ErrorCode::Canceled` (`LIN-1134`).
+    pub fn arm_cancel_while_mapped(&self) {
+        self.cancel_after_map
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    #[inline]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[inline]
+    fn check_post_map_cancel(&self) -> bool {
+        if self
+            .cancel_after_map
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            self.cancel();
+            return true;
+        }
+        self.is_cancelled()
+    }
+}
+
+/// RAII guard guaranteeing `wgpu::Buffer::unmap()` runs deterministically if a readback fails
+/// to map (`LIN-1133`), panics, or is cancelled while pending/mapped (`LIN-1134`).
+pub struct GpuReadbackGuard<'a> {
+    buffer: &'a wgpu::Buffer,
+    needs_unmap: bool,
+}
+
+impl<'a> GpuReadbackGuard<'a> {
+    #[inline]
+    pub fn new(buffer: &'a wgpu::Buffer) -> Self {
+        Self {
+            buffer,
+            needs_unmap: false,
+        }
+    }
+
+    #[inline]
+    pub fn mark_map_started(&mut self) {
+        self.needs_unmap = true;
+    }
+
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.needs_unmap
+    }
+
+    #[inline]
+    pub fn unmap_now(&mut self) {
+        if self.needs_unmap {
+            self.buffer.unmap();
+            self.needs_unmap = false;
+        }
+    }
+}
+
+impl Drop for GpuReadbackGuard<'_> {
+    fn drop(&mut self) {
+        if self.needs_unmap {
+            self.buffer.unmap();
+            self.needs_unmap = false;
+        }
+    }
+}
+
 /// Reusable hardware compute backend, shared with `Arc` across readers.
 /// The opaque backend keeps GPU driver types out of async caller trait resolution.
 pub struct GpuCompute {
@@ -20,13 +136,20 @@ pub struct GpuCompute {
     sort_dispatches: std::sync::atomic::AtomicU64,
     bytes_uploaded: std::sync::atomic::AtomicU64,
     bytes_readback: std::sync::atomic::AtomicU64,
+    readback_fault_mode: std::sync::atomic::AtomicU8,
 }
 trait ComputeBackend: Send + Sync {
     fn device(&self) -> &wgpu::Device;
     fn queue(&self) -> &wgpu::Queue;
     fn validation_lock(&self) -> &std::sync::Mutex<()>;
     fn adapter_info(&self) -> &wgpu::AdapterInfo;
-    fn cosine_batch(&self, query: &[f32], vectors: &[&[f32]]) -> Result<Vec<f32>, Error>;
+    fn cosine_batch(
+        &self,
+        query: &[f32],
+        vectors: &[&[f32]],
+        fault_mode: GpuReadbackFaultMode,
+        cancel: Option<&GpuCancelToken>,
+    ) -> Result<Vec<f32>, Error>;
     fn pool(&self) -> &std::sync::Mutex<GpuBufferPool>;
     fn kernels(&self) -> &std::sync::Mutex<BuiltinKernels>;
 }
@@ -43,8 +166,14 @@ impl ComputeBackend for WgpuCompute {
     fn adapter_info(&self) -> &wgpu::AdapterInfo {
         &self.adapter
     }
-    fn cosine_batch(&self, query: &[f32], vectors: &[&[f32]]) -> Result<Vec<f32>, Error> {
-        WgpuCompute::cosine_batch(self, query, vectors)
+    fn cosine_batch(
+        &self,
+        query: &[f32],
+        vectors: &[&[f32]],
+        fault_mode: GpuReadbackFaultMode,
+        cancel: Option<&GpuCancelToken>,
+    ) -> Result<Vec<f32>, Error> {
+        WgpuCompute::cosine_batch(self, query, vectors, fault_mode, cancel)
     }
     fn pool(&self) -> &std::sync::Mutex<GpuBufferPool> {
         &self.pool
@@ -87,6 +216,7 @@ impl GpuCompute {
             sort_dispatches: Default::default(),
             bytes_uploaded: Default::default(),
             bytes_readback: Default::default(),
+            readback_fault_mode: std::sync::atomic::AtomicU8::new(0),
         })
     }
     /// Request optional shader features and device limits explicitly.
@@ -105,7 +235,20 @@ impl GpuCompute {
             sort_dispatches: Default::default(),
             bytes_uploaded: Default::default(),
             bytes_readback: Default::default(),
+            readback_fault_mode: std::sync::atomic::AtomicU8::new(0),
         })
+    }
+    /// Configure deterministic readback fault injection (`D29`: `LIN-1133`).
+    pub fn set_readback_fault_mode(&self, mode: GpuReadbackFaultMode) {
+        self.readback_fault_mode
+            .store(mode.as_u8(), std::sync::atomic::Ordering::Release);
+    }
+    /// Read current readback fault-injection mode (`LIN-1133`).
+    pub fn readback_fault_mode(&self) -> GpuReadbackFaultMode {
+        GpuReadbackFaultMode::from_u8(
+            self.readback_fault_mode
+                .load(std::sync::atomic::Ordering::Acquire),
+        )
     }
     pub fn adapter_info(&self) -> &wgpu::AdapterInfo {
         self.inner.adapter_info()
@@ -140,7 +283,18 @@ impl GpuCompute {
     }
     /// f32 cosine scores, in input order; variable lengths use the shared prefix.
     pub fn cosine_batch(&self, query: &[f32], vectors: &[&[f32]]) -> Result<Vec<f32>, Error> {
-        self.inner.cosine_batch(query, vectors)
+        self.inner
+            .cosine_batch(query, vectors, self.readback_fault_mode(), None)
+    }
+    /// Cooperative cancellable variant of [`Self::cosine_batch`] (`LIN-1134`).
+    pub fn cosine_batch_cancellable(
+        &self,
+        query: &[f32],
+        vectors: &[&[f32]],
+        cancel: Option<&GpuCancelToken>,
+    ) -> Result<Vec<f32>, Error> {
+        self.inner
+            .cosine_batch(query, vectors, self.readback_fault_mode(), cancel)
     }
 }
 
@@ -192,12 +346,23 @@ pub(crate) fn bind_entries<const N: usize>(
     })
 }
 
-fn map_read_sync(
+fn map_read_guarded<'a>(
     device: &wgpu::Device,
-    slice: wgpu::BufferSlice<'_>,
+    buffer: &'a wgpu::Buffer,
+    size: u64,
     submission: wgpu::SubmissionIndex,
     signal: &MapSignal,
-) -> Result<(), Error> {
+    fault_mode: GpuReadbackFaultMode,
+    cancel: Option<&GpuCancelToken>,
+) -> Result<(GpuReadbackGuard<'a>, wgpu::BufferSlice<'a>), Error> {
+    if let Some(tok) = cancel
+        && tok.is_cancelled()
+    {
+        device.poll(wgpu::Maintain::WaitForSubmissionIndex(submission));
+        return Err(Error::canceled("GPU readback canceled before map_async"));
+    }
+    let slice = buffer.slice(..size);
+    let mut guard = GpuReadbackGuard::new(buffer);
     let sig_owner = if std::sync::Arc::strong_count(signal) == 1 {
         if let Ok(mut slot) = signal.lock() {
             *slot = None;
@@ -212,13 +377,49 @@ fn map_read_sync(
             *slot = Some(result);
         }
     });
+    guard.mark_map_started();
+    if let Some(tok) = cancel
+        && tok.is_cancelled()
+    {
+        // Unmap cancels pending map cleanly before polling submission completion.
+        guard.unmap_now();
+        device.poll(wgpu::Maintain::WaitForSubmissionIndex(submission));
+        return Err(Error::canceled("GPU readback canceled while map_async in flight"));
+    }
     device.poll(wgpu::Maintain::WaitForSubmissionIndex(submission));
+
+    match fault_mode {
+        GpuReadbackFaultMode::FailMapAsync => {
+            let _ = sig_owner.lock().ok().and_then(|mut s| s.take());
+            return Err(Error::gpu(
+                "GPU mapping: injected FailMapAsync readback failure",
+            ));
+        }
+        GpuReadbackFaultMode::FailCallbackMissing => {
+            let _ = sig_owner.lock().ok().and_then(|mut s| s.take());
+            return Err(Error::gpu(
+                "GPU readback: callback missing (injected fault)",
+            ));
+        }
+        GpuReadbackFaultMode::None => {}
+    }
+
     let res = sig_owner
         .lock()
-        .map_err(|_| Error::runtime("GPU readback: lock poisoned"))?
+        .map_err(|_| Error::gpu("GPU readback: lock poisoned"))?
         .take()
-        .ok_or_else(|| Error::runtime("GPU readback: callback missing"))?;
-    res.map_err(|e| Error::runtime(format!("GPU mapping: {e}")))
+        .ok_or_else(|| Error::gpu("GPU readback: callback missing"))?;
+    res.map_err(|e| Error::gpu(format!("GPU mapping: {e}")))?;
+
+    if let Some(tok) = cancel
+        && tok.check_post_map_cancel()
+    {
+        // `guard` drops right here and calls `buffer.unmap()` deterministically!
+        return Err(Error::canceled(
+            "GPU readback canceled while buffer was mapped",
+        ));
+    }
+    Ok((guard, slice))
 }
 
 struct CosineScratch {
@@ -328,7 +529,13 @@ impl WgpuCompute {
 
     /// Score variable-length vectors using the shared prefix, as on CPU.
     /// Batches are bounded by device buffer and dispatch limits.
-    pub fn cosine_batch(&self, query: &[f32], vectors: &[&[f32]]) -> Result<Vec<f32>, Error> {
+    pub fn cosine_batch(
+        &self,
+        query: &[f32],
+        vectors: &[&[f32]],
+        fault_mode: GpuReadbackFaultMode,
+        cancel: Option<&GpuCancelToken>,
+    ) -> Result<Vec<f32>, Error> {
         if query.is_empty() || vectors.is_empty() {
             return Ok(vec![0.0; vectors.len()]);
         }
@@ -353,12 +560,18 @@ impl WgpuCompute {
             .min(limits.max_compute_workgroups_per_dimension as usize);
         let mut out = Vec::with_capacity(vectors.len());
         for chunk in vectors.chunks(chunk_rows) {
-            out.extend(self.score_chunk(query, chunk)?);
+            out.extend(self.score_chunk(query, chunk, fault_mode, cancel)?);
         }
         Ok(out)
     }
 
-    fn score_chunk(&self, query: &[f32], vectors: &[&[f32]]) -> Result<Vec<f32>, Error> {
+    fn score_chunk(
+        &self,
+        query: &[f32],
+        vectors: &[&[f32]],
+        fault_mode: GpuReadbackFaultMode,
+        cancel: Option<&GpuCancelToken>,
+    ) -> Result<Vec<f32>, Error> {
         let mut pool = self
             .pool
             .lock()
@@ -508,12 +721,20 @@ impl WgpuCompute {
         }
         encoder.copy_buffer_to_buffer(&scratch.scores, 0, &scratch.readback, 0, s_size);
         let submission = self.queue.submit([encoder.finish()]);
-        let slice = scratch.readback.slice(..s_size);
-        map_read_sync(&self.device, slice, submission, map_signal)?;
-        let mapped = slice.get_mapped_range();
-        let result = bytemuck::cast_slice::<u8, f32>(&mapped).to_vec();
-        drop(mapped);
-        scratch.readback.unmap();
+        let (mut guard, slice) = map_read_guarded(
+            &self.device,
+            &scratch.readback,
+            s_size,
+            submission,
+            map_signal,
+            fault_mode,
+            cancel,
+        )?;
+        let result = {
+            let mapped = slice.get_mapped_range();
+            bytemuck::cast_slice::<u8, f32>(&mapped).to_vec()
+        };
+        guard.unmap_now();
         Ok(result)
     }
 }
@@ -684,12 +905,22 @@ impl GpuCompute {
 
     /// Read a COPY_SRC buffer after queued computations, without changing its mapping state.
     pub fn read_buffer(&self, source: &wgpu::Buffer) -> Result<Vec<u8>, Error> {
+        self.read_buffer_cancellable(source, None)
+    }
+
+    /// Read a COPY_SRC buffer with cooperative cancellation and [`GpuReadbackGuard`] unmap cleanup (`LIN-1133`, `LIN-1134`).
+    pub fn read_buffer_cancellable(
+        &self,
+        source: &wgpu::Buffer,
+        cancel: Option<&GpuCancelToken>,
+    ) -> Result<Vec<u8>, Error> {
         let size = source.size();
         if size == 0 || size % 4 != 0 {
             return Err(Error::runtime(
                 "GPU readback size must be a nonzero multiple of 4",
             ));
         }
+        let fault_mode = self.readback_fault_mode();
         let mut pool = self
             .inner
             .pool()
@@ -710,12 +941,22 @@ impl GpuCompute {
             let submission = queue.submit([encoder.finish()]);
             (buffer, submission)
         })?;
-        let slice = buffer.slice(..size);
-        map_read_sync(self.device(), slice, submission, &pool.map_signal)?;
-        let bytes = slice.get_mapped_range().to_vec();
+        let bytes = {
+            let (mut guard, slice) = map_read_guarded(
+                self.device(),
+                &buffer,
+                size,
+                submission,
+                &pool.map_signal,
+                fault_mode,
+                cancel,
+            )?;
+            let copied = slice.get_mapped_range().to_vec();
+            guard.unmap_now();
+            copied
+        };
         self.bytes_readback
             .fetch_add(size, std::sync::atomic::Ordering::Relaxed);
-        buffer.unmap();
         pool.readback = Some(buffer);
         Ok(bytes)
     }
@@ -944,13 +1185,22 @@ impl GpuCompute {
             }
             encoder.copy_buffer_to_buffer(&chunk.scores, 0, &buffer, 0, size);
             let submission = queue.submit([encoder.finish()]);
-            let slice = buffer.slice(..size);
-            map_read_sync(device, slice, submission, &pool.map_signal)?;
+            let fault_mode = self.readback_fault_mode();
             {
+                let (mut guard, slice) = map_read_guarded(
+                    device,
+                    &buffer,
+                    size,
+                    submission,
+                    &pool.map_signal,
+                    fault_mode,
+                    None,
+                )?;
                 let mapped = slice.get_mapped_range();
                 result.extend_from_slice(bytemuck::cast_slice::<u8, f32>(&mapped));
+                drop(mapped);
+                guard.unmap_now();
             }
-            buffer.unmap();
             pool.readback = Some(buffer);
         }
         Ok(result)

@@ -97,17 +97,31 @@ pub(crate) fn open_writer_lock(dir: &Path, create: bool) -> Result<File, Error> 
 
 /// Exclusive advisory lock for a writer (writer↔writer only).
 pub fn acquire_writer_lock(dir: &Path) -> Result<File, Error> {
+    Ok(acquire_writer_lock_with_fault(dir, None)?.0)
+}
+
+pub(crate) fn acquire_writer_lock_with_fault(
+    dir: &Path,
+    fault_fs: Option<&std::sync::Arc<super::fault_fs::FaultFs>>,
+) -> Result<(File, Option<super::fault_fs::FdLease>), Error> {
     ensure_dir(dir)?;
+    let lp = lock_path(dir);
+    let lease = super::fault_fs::check_open_path(super::fault_fs::FaultOp::Open, &lp, fault_fs)
+        .map_err(io_err_from_os)?;
     let f = open_writer_lock(dir, true)?;
     // Ensure fence file exists for readers.
+    let fp = fence_path(dir);
+    let _fence_lease =
+        super::fault_fs::check_open_path(super::fault_fs::FaultOp::Open, &fp, fault_fs)
+            .map_err(io_err_from_os)?;
     let _ = OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
-        .open(fence_path(dir))
+        .open(&fp)
         .map_err(io_err)?;
-    Ok(f)
+    Ok((f, lease))
 }
 
 /// Shared fence lock for cold readers — **compatible with a live writer**.
@@ -116,6 +130,9 @@ pub fn acquire_writer_lock(dir: &Path) -> Result<File, Error> {
 pub fn acquire_reader_lock(dir: &Path) -> Result<File, Error> {
     validate_data_dir(dir)?;
     let path = fence_path(dir);
+    let _lease =
+        super::fault_fs::check_open_path(super::fault_fs::FaultOp::Reopen, &path, None)
+            .map_err(io_err_from_os)?;
     let f = match OpenOptions::new().read(true).open(&path) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -149,12 +166,15 @@ pub fn acquire_reader_lock(dir: &Path) -> Result<File, Error> {
 
 /// Exclusive fence for publishing a snapshot (waits out shared readers).
 pub fn acquire_fence_exclusive(dir: &Path) -> Result<File, Error> {
+    let fp = fence_path(dir);
+    let _lease = super::fault_fs::check_open_path(super::fault_fs::FaultOp::Open, &fp, None)
+        .map_err(io_err_from_os)?;
     let f = OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
-        .open(fence_path(dir))
+        .open(&fp)
         .map_err(io_err)?;
     // Blocking exclusive — checkpoint waits for open_read holders.
     #[cfg(unix)]
@@ -166,6 +186,10 @@ pub fn acquire_fence_exclusive(dir: &Path) -> Result<File, Error> {
         }
     }
     Ok(f)
+}
+
+pub(crate) fn io_err_from_os(e: io::Error) -> Error {
+    Error::io(format!("persist: {e}"))
 }
 
 #[cfg(unix)]
@@ -245,6 +269,11 @@ pub(super) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), Error> {
 /// exclusive fence, when no live writer can hold a temp open.
 pub fn write_through_tmp(path: &Path, tmp: &Path, bytes: &[u8]) -> Result<(), Error> {
     let result = (|| -> Result<(), Error> {
+        let _lease =
+            super::fault_fs::check_open_path(super::fault_fs::FaultOp::Open, tmp, None)
+                .map_err(io_err_from_os)?;
+        super::fault_fs::check_path_op(super::fault_fs::FaultOp::Write, tmp, bytes.len())
+            .map_err(io_err_from_os)?;
         let mut file = OpenOptions::new()
             .create(true)
             .write(true)
@@ -257,10 +286,12 @@ pub fn write_through_tmp(path: &Path, tmp: &Path, bytes: &[u8]) -> Result<(), Er
             let _ = fs::set_permissions(tmp, fs::Permissions::from_mode(0o600));
         }
         file.write_all(bytes).map_err(io_err)?;
-        durable_sync(&file)
-            .or_else(|_| file.sync_all())
-            .map_err(io_err)?;
+        super::fault_fs::check_path_op(super::fault_fs::FaultOp::SyncData, tmp, 0)
+            .map_err(io_err_from_os)?;
+        sync_file_durable(&file).map_err(io_err_from_os)?;
         drop(file);
+        super::fault_fs::check_path_op(super::fault_fs::FaultOp::Rename, path, 0)
+            .map_err(io_err_from_os)?;
         fs::rename(tmp, path).map_err(io_err)
     })();
     if result.is_err() {
@@ -296,12 +327,16 @@ pub(crate) fn prune_bins(dir: &Path, keep: &[String]) -> Result<(), Error> {
 
 #[cfg(unix)]
 pub(super) fn sync_dir(dir: &Path) -> io::Result<()> {
+    super::fault_fs::check_path_op(super::fault_fs::FaultOp::SyncDir, dir, 0)?;
+    let _lease = super::fault_fs::check_open_path(super::fault_fs::FaultOp::Open, dir, None)?;
     let f = File::open(dir)?;
     f.sync_all()
 }
 
 #[cfg(not(unix))]
-pub(super) fn sync_dir(_dir: &Path) -> io::Result<()> {
+pub(super) fn sync_dir(dir: &Path) -> io::Result<()> {
+    super::fault_fs::check_path_op(super::fault_fs::FaultOp::SyncDir, dir, 0)?;
+    let _lease = super::fault_fs::check_open_path(super::fault_fs::FaultOp::Open, dir, None)?;
     Ok(())
 }
 
@@ -511,20 +546,37 @@ fn reserve_wal_space_inner(log: &File, additional: usize, empty_only: bool) -> u
     }
 }
 
-fn open_log_file(dir: &Path) -> Result<File, Error> {
+fn open_log_file_with_fault(
+    dir: &Path,
+    fault_fs: Option<&std::sync::Arc<super::fault_fs::FaultFs>>,
+) -> Result<(File, Option<super::fault_fs::FdLease>), Error> {
+    let lp = log_path(dir);
+    let lease = super::fault_fs::check_open_path(super::fault_fs::FaultOp::Open, &lp, fault_fs)
+        .map_err(io_err_from_os)?;
     let file = OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(log_path(dir))
+        .open(&lp)
         .map_err(io_err)?;
     clear_wal_reserved(&file);
-    Ok(file)
+    Ok((file, lease))
+}
+
+fn open_log_file(dir: &Path) -> Result<File, Error> {
+    Ok(open_log_file_with_fault(dir, None)?.0)
 }
 
 pub(crate) fn open_log_unreserved(dir: &Path) -> Result<File, Error> {
     open_log_file(dir)
+}
+
+pub(crate) fn open_log_unreserved_with_fault(
+    dir: &Path,
+    fault_fs: Option<&std::sync::Arc<super::fault_fs::FaultFs>>,
+) -> Result<(File, Option<super::fault_fs::FdLease>), Error> {
+    open_log_file_with_fault(dir, fault_fs)
 }
 
 pub fn open_log(dir: &Path) -> Result<File, Error> {
@@ -539,7 +591,11 @@ pub fn open_log(dir: &Path) -> Result<File, Error> {
 /// Open log for read-only replay (no create / no truncate).
 /// Returns `None` if the log file does not exist yet.
 pub fn open_log_read(dir: &Path) -> Result<Option<File>, Error> {
-    match OpenOptions::new().read(true).open(log_path(dir)) {
+    let lp = log_path(dir);
+    let _lease =
+        super::fault_fs::check_open_path(super::fault_fs::FaultOp::Reopen, &lp, None)
+            .map_err(io_err_from_os)?;
+    match OpenOptions::new().read(true).open(&lp) {
         Ok(f) => Ok(Some(f)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(io_err(e)),
@@ -726,7 +782,9 @@ pub(super) fn write_frame_bytes(
         IoSlice::new(payload),
         IoSlice::new(&checksum),
     ];
-    write_all_vectored(log, &slices)
+    super::fault_fs::write_wal_vectored_checked(log, &slices, log_bytes, |f, sl| {
+        write_all_vectored(f, sl)
+    })
 }
 
 /// Complete an in-place `LIN\x06` WAL frame inside `buf` where `buf[0..9]` was reserved
@@ -763,9 +821,9 @@ pub(super) fn write_in_place_frame_buf(
     if framed.len() >= 64 * 1024 + 13 {
         reserve_wal_space_at(log, *log_bytes, framed.len());
     }
-    log.write_all(framed).map_err(io_err)?;
+    super::fault_fs::write_wal_slice(log, framed, *log_bytes).map_err(io_err_from_os)?;
     if sync == SyncMode::Full {
-        durable_sync(log).map_err(io_err)?;
+        durable_sync(log).map_err(io_err_from_os)?;
     }
     *log_bytes += framed.len() as u64;
     Ok(())
@@ -807,10 +865,11 @@ pub(crate) fn write_frame_precomputed(
         return Err(io_err("log record exceeds 16MiB"));
     };
     let codec = magic[3];
-    write_frame_bytes(log, codec, payload, checksum, len as u32, *log_bytes).map_err(io_err)?;
+    write_frame_bytes(log, codec, payload, checksum, len as u32, *log_bytes)
+        .map_err(io_err_from_os)?;
 
     if sync == SyncMode::Full {
-        durable_sync(log).map_err(io_err)?;
+        durable_sync(log).map_err(io_err_from_os)?;
     }
     *log_bytes += 8 + len as u64;
     Ok(())
@@ -827,12 +886,17 @@ pub(crate) fn write_frame(
     write_frame_precomputed(log, magic, payload, checksum, sync, log_bytes)
 }
 
-/// Durability flush after a WAL append.
-///
-/// On macOS/APFS, Rust's `File::sync_data` maps to `F_FULLFSYNC` (~ms). SQLite's
-/// `synchronous=FULL` uses `F_BARRIERFSYNC` on modern Darwin — same crash model
-/// for APFS, ~10× cheaper. Match that. Elsewhere: `sync_data` / `fdatasync`.
-pub(crate) fn durable_sync(file: &File) -> io::Result<()> {
+/// Sync a temporary or log file durably while propagating any [`super::fault_fs::FaultFs`] `SyncData` fault.
+pub(crate) fn sync_file_durable(file: &File) -> io::Result<()> {
+    let _ = super::fault_fs::check_sync_data(file)?;
+    let res = durable_sync_os(file).or_else(|_| file.sync_all());
+    if res.is_ok() {
+        super::fault_fs::maybe_crash_point("post_wal_sync");
+    }
+    res
+}
+
+fn durable_sync_os(file: &File) -> io::Result<()> {
     #[cfg(target_vendor = "apple")]
     {
         use std::os::unix::io::AsRawFd;
@@ -859,6 +923,20 @@ pub(crate) fn durable_sync(file: &File) -> io::Result<()> {
     {
         file.sync_data()
     }
+}
+
+/// Durability flush after a WAL append.
+///
+/// On macOS/APFS, Rust's `File::sync_data` maps to `F_FULLFSYNC` (~ms). SQLite's
+/// `synchronous=FULL` uses `F_BARRIERFSYNC` on modern Darwin — same crash model
+/// for APFS, ~10× cheaper. Match that. Elsewhere: `sync_data` / `fdatasync`.
+pub(crate) fn durable_sync(file: &File) -> io::Result<()> {
+    let _ = super::fault_fs::check_sync_data(file)?;
+    let res = durable_sync_os(file);
+    if res.is_ok() {
+        super::fault_fs::maybe_crash_point("post_wal_sync");
+    }
+    res
 }
 
 
@@ -1109,7 +1187,8 @@ pub(crate) fn truncate_log_with_sync(
             note_wal_reserved(log, end);
         }
         log.seek(SeekFrom::End(0)).map_err(io_err)?;
-        durable_sync(log).or_else(|_| log.sync_all()).map_err(io_err)?;
+        sync_file_durable(log).map_err(io_err_from_os)?;
+        super::fault_fs::note_wal_fd_synced(log, end);
     } else {
         if end == 0 {
             #[cfg(target_vendor = "apple")]
@@ -1122,7 +1201,7 @@ pub(crate) fn truncate_log_with_sync(
                         note_wal_reserved(log, res);
                     }
                     if sync == SyncMode::Full {
-                        durable_sync(log).or_else(|_| log.sync_all()).map_err(io_err)?;
+                        sync_file_durable(log).map_err(io_err_from_os)?;
                     }
                 } else {
                     note_wal_reserved(log, allocated);
@@ -1152,6 +1231,7 @@ pub(crate) fn truncate_log_with_sync(
             }
         }
         log.seek(SeekFrom::End(0)).map_err(io_err)?;
+        super::fault_fs::note_wal_fd_synced(log, end);
     }
     Ok(())
 }
@@ -1540,9 +1620,9 @@ pub(crate) fn append_validated_frames(
     if frames.len() >= 64 * 1024 {
         reserve_wal_space_at(log, *log_bytes, frames.len());
     }
-    log.write_all(frames).map_err(io_err)?;
+    super::fault_fs::write_wal_slice(log, frames, *log_bytes).map_err(io_err_from_os)?;
     if sync == SyncMode::Full {
-        durable_sync(log).map_err(io_err)?;
+        durable_sync(log).map_err(io_err_from_os)?;
     }
     *log_bytes += frames.len() as u64;
     Ok(())
@@ -1562,9 +1642,12 @@ pub(crate) fn append_validated_frame_slices(
     if total_len >= 64 * 1024 {
         reserve_wal_space_at(log, *log_bytes, total_len);
     }
-    write_all_vectored(log, slices).map_err(io_err)?;
+    super::fault_fs::write_wal_vectored_checked(log, slices, *log_bytes, |f, sl| {
+        write_all_vectored(f, sl)
+    })
+    .map_err(io_err_from_os)?;
     if sync == SyncMode::Full {
-        durable_sync(log).map_err(io_err)?;
+        durable_sync(log).map_err(io_err_from_os)?;
     }
     *log_bytes += total_len as u64;
     Ok(())

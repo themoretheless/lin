@@ -24,9 +24,13 @@
 
 
 mod codec;
+pub mod fault_fs;
 pub mod inspect;
 mod snapshot;
 pub mod spill;
+pub use fault_fs::{
+    DirFaultGuard, FaultErrorKind, FaultFs, FaultLogEntry, FaultOp, FaultRule, FdLease,
+};
 pub use inspect::*;
 pub use spill::Spillable;
 mod types;
@@ -36,8 +40,9 @@ mod wal;
 mod tests;
 
 pub use codec::{
-    cols_to_rows, rows_to_insert_cols, rows_to_insert_pack, set_wal_dictionary_writer,
-    wal_dictionary_writer,
+    cols_to_rows, decode_le_f32_arc, decode_vec_cell_single_alloc, encode_row_wal_presized,
+    encode_vec_cell_zero_copy, exact_dense_v2_wal_frame_size, exact_row_wal_encoded_size,
+    rows_to_insert_cols, rows_to_insert_pack, set_wal_dictionary_writer, wal_dictionary_writer,
 };
 pub(crate) use codec::insert_cols_lossless;
 pub(crate) use codec::{
@@ -82,10 +87,11 @@ pub use wal::{
 #[cfg(all(test, feature = "parallel"))]
 pub use wal::append_batch_records;
 pub(crate) use wal::{
-    append_record_v1_ref, append_validated_frame_slices, append_validated_frames,
-    compute_frame_checksum, durable_sync, open_log_unreserved, prune_bins, replay_log_indexed,
-    replay_log_indexed_with_offset, reserve_wal_space, sync_dir_checked, truncate_log_with_sync,
-    write_frame, write_frame_precomputed, write_head_no_dir_sync,
+    acquire_writer_lock_with_fault, append_record_v1_ref, append_validated_frame_slices,
+    append_validated_frames, compute_frame_checksum, durable_sync, io_err_from_os,
+    open_log_unreserved, open_log_unreserved_with_fault, prune_bins, replay_log_indexed,
+    replay_log_indexed_with_offset, reserve_wal_space, sync_dir_checked, sync_file_durable,
+    truncate_log_with_sync, write_frame, write_frame_precomputed, write_head_no_dir_sync,
 };
 #[allow(unused_imports)]
 pub(crate) use wal::{

@@ -55,6 +55,26 @@ pub trait Embedder: Send + Sync {
     fn hashing_dim(&self) -> Option<usize> {
         None
     }
+
+    /// Fallible strict single-text embedding used when strict remote failure handling is enabled (`LIN-1111`).
+    fn try_embed_strict(&self, text: &str) -> Result<Arc<[f32]>, crate::error::Error> {
+        Ok(self.embed(text))
+    }
+
+    /// Fallible strict batch embedding used when strict remote failure handling is enabled (`LIN-1111`).
+    fn try_embed_batch_strict(&self, texts: &[&str]) -> Result<Vec<Arc<[f32]>>, crate::error::Error> {
+        let mut out = Vec::with_capacity(texts.len());
+        for t in texts {
+            out.push(self.try_embed_strict(t)?);
+        }
+        Ok(out)
+    }
+
+    /// True when DML / transaction auto-embedding must propagate [`Self::try_embed_batch_strict`] errors
+    /// and roll back instead of substituting zero vectors (`LIN-1111`).
+    fn is_strict_remote(&self) -> bool {
+        false
+    }
 }
 
 /// Local hashing embedder (unigram + char trigrams → L2-normalized bag).
@@ -2784,13 +2804,110 @@ fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
     }
 }
 
+/// Bounded permit limiter for neural/remote [`Embedder`] calls (`D28`: `LIN-1115`, `LIN-1116`).
+#[derive(Debug)]
+pub struct EmbedConcurrencyLimiter {
+    limit: usize,
+    in_flight: std::sync::Mutex<usize>,
+    cv: std::sync::Condvar,
+    active_atomic: std::sync::atomic::AtomicUsize,
+    peak_atomic: std::sync::atomic::AtomicUsize,
+}
+
+impl EmbedConcurrencyLimiter {
+    pub fn new(limit: usize) -> Arc<Self> {
+        let clamped = limit.max(1);
+        Arc::new(Self {
+            limit: clamped,
+            in_flight: std::sync::Mutex::new(0),
+            cv: std::sync::Condvar::new(),
+            active_atomic: std::sync::atomic::AtomicUsize::new(0),
+            peak_atomic: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
+    pub fn active_in_flight(&self) -> usize {
+        self.active_atomic.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn peak_in_flight(&self) -> usize {
+        self.peak_atomic.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn acquire<'a>(
+        &'a self,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<EmbedPermitGuard<'a>, crate::error::Error> {
+        let mut g = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if *g >= self.limit {
+            if let Some(dur) = timeout {
+                let deadline = std::time::Instant::now() + dur;
+                while *g >= self.limit {
+                    let now = std::time::Instant::now();
+                    if now >= deadline {
+                        return Err(crate::error::Error::deadline_exceeded(format!(
+                            "embedder concurrency queue timed out after {dur:?} (limit={})",
+                            self.limit
+                        )));
+                    }
+                    let (next_g, _) = self
+                        .cv
+                        .wait_timeout(g, deadline - now)
+                        .unwrap_or_else(|e| e.into_inner());
+                    g = next_g;
+                }
+            } else {
+                while *g >= self.limit {
+                    g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+        }
+        *g += 1;
+        let cur = *g;
+        self.active_atomic
+            .store(cur, std::sync::atomic::Ordering::Release);
+        self.peak_atomic
+            .fetch_max(cur, std::sync::atomic::Ordering::AcqRel);
+        Ok(EmbedPermitGuard { limiter: self })
+    }
+}
+
+pub struct EmbedPermitGuard<'a> {
+    limiter: &'a EmbedConcurrencyLimiter,
+}
+
+impl Drop for EmbedPermitGuard<'_> {
+    fn drop(&mut self) {
+        let mut g = self
+            .limiter
+            .in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *g = g.saturating_sub(1);
+        self.limiter
+            .active_atomic
+            .store(*g, std::sync::atomic::Ordering::Release);
+        self.limiter.cv.notify_one();
+    }
+}
+
 /// Panic-isolating, resource-bounded, dimension-validating wrapper around an [`Embedder`]
-/// (`LIN-1029`..`LIN-1032`, `LIN-1037`, `LIN-1038`, `LIN-1113`).
+/// (`LIN-1029`..`LIN-1032`, `LIN-1037`, `LIN-1038`, `LIN-1111`, `LIN-1113`, `LIN-1115`, `LIN-1116`).
 #[derive(Debug, Clone)]
 pub struct SafeEmbedderWrapper<E> {
     pub inner: E,
     pub max_text_bytes: usize,
     pub max_batch_output_bytes: usize,
+    limiter: Option<Arc<EmbedConcurrencyLimiter>>,
+    timeout: Option<std::time::Duration>,
+    strict_mode: bool,
 }
 
 impl<E> SafeEmbedderWrapper<E> {
@@ -2799,11 +2916,42 @@ impl<E> SafeEmbedderWrapper<E> {
             inner,
             max_text_bytes,
             max_batch_output_bytes,
+            limiter: None,
+            timeout: None,
+            strict_mode: false,
         }
     }
 
     pub fn with_defaults(inner: E) -> Self {
         Self::new(inner, 1024 * 1024, 64 * 1024 * 1024)
+    }
+
+    /// Bound concurrent in-flight embedding calls across threads (`D28`: `LIN-1115`).
+    pub fn with_max_concurrency(mut self, max_in_flight: usize) -> Self {
+        self.limiter = Some(EmbedConcurrencyLimiter::new(max_in_flight));
+        self
+    }
+
+    /// Enforce an execution/queue wall-clock timeout on embedding calls (`D28`: `LIN-1116`).
+    pub fn with_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
+    }
+
+    /// Enable strict remote failure propagation during DML/transactions (`D28`: `LIN-1111`).
+    pub fn with_strict_mode(mut self, strict: bool) -> Self {
+        self.strict_mode = strict;
+        self
+    }
+
+    /// Current number of active in-flight calls holding a concurrency permit (`LIN-1115`).
+    pub fn active_in_flight(&self) -> usize {
+        self.limiter.as_ref().map_or(0, |l| l.active_in_flight())
+    }
+
+    /// Peak concurrent in-flight calls observed on this wrapper (`LIN-1115`).
+    pub fn peak_in_flight(&self) -> usize {
+        self.limiter.as_ref().map_or(0, |l| l.peak_in_flight())
     }
 
     pub fn inner(&self) -> &E {
@@ -2831,8 +2979,7 @@ impl<E: Embedder> SafeEmbedderWrapper<E> {
         Ok(vec.len().saturating_mul(std::mem::size_of::<f32>()))
     }
 
-    /// Embed a single text with byte-limit enforcement, panic isolation, and output validation.
-    pub fn try_embed(&self, text: &str) -> Result<Arc<[f32]>, crate::error::Error> {
+    fn check_single_budget(&self, text: &str) -> Result<(), crate::error::Error> {
         if text.len() > self.max_text_bytes {
             return Err(crate::error::Error::resource_limit(format!(
                 "embed input length {} exceeds max_text_bytes {}",
@@ -2847,30 +2994,10 @@ impl<E: Embedder> SafeEmbedderWrapper<E> {
                 self.max_batch_output_bytes
             )));
         }
-        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.inner.embed(text)));
-        let vec = match res {
-            Ok(v) => v,
-            Err(payload) => {
-                let msg = panic_payload_message(payload);
-                return Err(crate::error::Error::runtime(format!(
-                    "embedder '{}' panicked: {msg}",
-                    self.inner.id()
-                )));
-            }
-        };
-        let actual_bytes = self.validate_vec(&vec)?;
-        if actual_bytes > self.max_batch_output_bytes {
-            return Err(crate::error::Error::resource_limit(format!(
-                "embed output bytes {actual_bytes} exceeds max_batch_output_bytes {}",
-                self.max_batch_output_bytes
-            )));
-        }
-        Ok(vec)
+        Ok(())
     }
 
-    /// Embed a batch of texts, enforcing input/output budgets, catching panics, and verifying
-    /// `output.len() == texts.len()` and exact per-vector dimensions.
-    pub fn try_embed_batch(&self, texts: &[&str]) -> Result<Vec<Arc<[f32]>>, crate::error::Error> {
+    fn check_batch_budget(&self, texts: &[&str]) -> Result<(), crate::error::Error> {
         for (i, text) in texts.iter().enumerate() {
             if text.len() > self.max_text_bytes {
                 return Err(crate::error::Error::resource_limit(format!(
@@ -2890,6 +3017,152 @@ impl<E: Embedder> SafeEmbedderWrapper<E> {
                 self.max_batch_output_bytes
             )));
         }
+        Ok(())
+    }
+
+    /// Embed a single text with byte-limit enforcement, concurrency bound, timeout, panic isolation, and output validation.
+    pub fn try_embed(&self, text: &str) -> Result<Arc<[f32]>, crate::error::Error> {
+        self.check_single_budget(text)?;
+        let start = std::time::Instant::now();
+        let _permit = match &self.limiter {
+            Some(lim) => Some(lim.acquire(self.timeout)?),
+            None => None,
+        };
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.inner.embed(text)));
+        let vec = match res {
+            Ok(v) => v,
+            Err(payload) => {
+                let msg = panic_payload_message(payload);
+                return Err(crate::error::Error::runtime(format!(
+                    "embedder '{}' panicked: {msg}",
+                    self.inner.id()
+                )));
+            }
+        };
+        if let Some(dur) = self.timeout
+            && start.elapsed() > dur
+        {
+            return Err(crate::error::Error::deadline_exceeded(format!(
+                "embedder '{}' exceeded timeout {dur:?}",
+                self.inner.id()
+            )));
+        }
+        let actual_bytes = self.validate_vec(&vec)?;
+        if actual_bytes > self.max_batch_output_bytes {
+            return Err(crate::error::Error::resource_limit(format!(
+                "embed output bytes {actual_bytes} exceeds max_batch_output_bytes {}",
+                self.max_batch_output_bytes
+            )));
+        }
+        Ok(vec)
+    }
+
+    /// Strictly embed a single text, propagating transport/HTTP errors (`D28`: `LIN-1111`, `LIN-1116`).
+    pub fn try_embed_strict(&self, text: &str) -> Result<Arc<[f32]>, crate::error::Error> {
+        self.check_single_budget(text)?;
+        let start = std::time::Instant::now();
+        let _permit = match &self.limiter {
+            Some(lim) => Some(lim.acquire(self.timeout)?),
+            None => None,
+        };
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.inner.try_embed_strict(text)
+        }));
+        let vec = match res {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => return Err(e),
+            Err(payload) => {
+                let msg = panic_payload_message(payload);
+                return Err(crate::error::Error::runtime(format!(
+                    "embedder '{}' panicked: {msg}",
+                    self.inner.id()
+                )));
+            }
+        };
+        if let Some(dur) = self.timeout
+            && start.elapsed() > dur
+        {
+            return Err(crate::error::Error::deadline_exceeded(format!(
+                "embedder '{}' exceeded timeout {dur:?}",
+                self.inner.id()
+            )));
+        }
+        let actual_bytes = self.validate_vec(&vec)?;
+        if actual_bytes > self.max_batch_output_bytes {
+            return Err(crate::error::Error::resource_limit(format!(
+                "embed output bytes {actual_bytes} exceeds max_batch_output_bytes {}",
+                self.max_batch_output_bytes
+            )));
+        }
+        Ok(vec)
+    }
+
+    /// Strictly embed a batch of texts, aborting immediately on transport/HTTP error, timeout,
+    /// panic, or dimension mismatch without retaining partial outputs (`D28`: `LIN-1111`, `LIN-1115`, `LIN-1116`).
+    pub fn try_embed_batch_strict(
+        &self,
+        texts: &[&str],
+    ) -> Result<Vec<Arc<[f32]>>, crate::error::Error> {
+        self.check_batch_budget(texts)?;
+        let start = std::time::Instant::now();
+        let _permit = match &self.limiter {
+            Some(lim) => Some(lim.acquire(self.timeout)?),
+            None => None,
+        };
+        let mut out = Vec::with_capacity(texts.len());
+        let mut total_bytes = 0usize;
+        for &text in texts {
+            if let Some(dur) = self.timeout
+                && start.elapsed() > dur
+            {
+                return Err(crate::error::Error::deadline_exceeded(format!(
+                    "embedder '{}' batch exceeded timeout {dur:?}",
+                    self.inner.id()
+                )));
+            }
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.inner.try_embed_strict(text)
+            }));
+            let vec = match res {
+                Ok(Ok(v)) => v,
+                Ok(Err(e)) => return Err(e),
+                Err(payload) => {
+                    let msg = panic_payload_message(payload);
+                    return Err(crate::error::Error::runtime(format!(
+                        "embedder '{}' panicked in strict batch: {msg}",
+                        self.inner.id()
+                    )));
+                }
+            };
+            if let Some(dur) = self.timeout
+                && start.elapsed() > dur
+            {
+                return Err(crate::error::Error::deadline_exceeded(format!(
+                    "embedder '{}' batch exceeded timeout {dur:?}",
+                    self.inner.id()
+                )));
+            }
+            total_bytes = total_bytes.saturating_add(self.validate_vec(&vec)?);
+            if total_bytes > self.max_batch_output_bytes {
+                return Err(crate::error::Error::resource_limit(format!(
+                    "embed batch output {total_bytes} bytes exceeds max_batch_output_bytes {}",
+                    self.max_batch_output_bytes
+                )));
+            }
+            out.push(vec);
+        }
+        Ok(out)
+    }
+
+    /// Embed a batch of texts, enforcing input/output budgets, concurrency bound, timeout, catching panics,
+    /// and verifying `output.len() == texts.len()` and exact per-vector dimensions.
+    pub fn try_embed_batch(&self, texts: &[&str]) -> Result<Vec<Arc<[f32]>>, crate::error::Error> {
+        self.check_batch_budget(texts)?;
+        let start = std::time::Instant::now();
+        let _permit = match &self.limiter {
+            Some(lim) => Some(lim.acquire(self.timeout)?),
+            None => None,
+        };
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.inner.embed_batch(texts)
         }));
@@ -2903,6 +3176,14 @@ impl<E: Embedder> SafeEmbedderWrapper<E> {
                 )));
             }
         };
+        if let Some(dur) = self.timeout
+            && start.elapsed() > dur
+        {
+            return Err(crate::error::Error::deadline_exceeded(format!(
+                "embedder '{}' batch exceeded timeout {dur:?}",
+                self.inner.id()
+            )));
+        }
         if out.len() != texts.len() {
             return Err(crate::error::Error::runtime(format!(
                 "embedder '{}' batch length mismatch: expected {}, got {}",
@@ -2960,6 +3241,18 @@ impl<E: Embedder> Embedder for SafeEmbedderWrapper<E> {
                     .collect()
             }
         }
+    }
+
+    fn try_embed_strict(&self, text: &str) -> Result<Arc<[f32]>, crate::error::Error> {
+        SafeEmbedderWrapper::try_embed_strict(self, text)
+    }
+
+    fn try_embed_batch_strict(&self, texts: &[&str]) -> Result<Vec<Arc<[f32]>>, crate::error::Error> {
+        SafeEmbedderWrapper::try_embed_batch_strict(self, texts)
+    }
+
+    fn is_strict_remote(&self) -> bool {
+        self.strict_mode || self.inner.is_strict_remote()
     }
 
     fn hashing_dim(&self) -> Option<usize> {

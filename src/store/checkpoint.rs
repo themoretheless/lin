@@ -495,8 +495,14 @@ impl Store {
         // Recovery succeeded and was not cancelled: finalize lock, WAL truncation, and `head`.
         drop(existing_lock);
         persist::ensure_dir(dir)?;
-        let lock = persist::acquire_writer_lock(dir)?;
-        let mut log = persist::open_log_unreserved(dir)?;
+        let active_fault = cfg
+            .fault_fs
+            .clone()
+            .or_else(|| persist::fault_fs::lookup_fault_fs_for_path(dir));
+        let (lock, lock_lease) =
+            persist::acquire_writer_lock_with_fault(dir, active_fault.as_ref())?;
+        let (mut log, log_lease) =
+            persist::open_log_unreserved_with_fault(dir, active_fault.as_ref())?;
         persist::truncate_log_with_sync(&mut log, end, mem_opts.sync)?;
 
         let head_needs_write = match &head_disk {
@@ -519,6 +525,23 @@ impl Store {
         }
         store.ensure_fts(&live);
 
+        let mut fault_fd_leases = Vec::new();
+        if let Some(l) = lock_lease {
+            fault_fd_leases.push(l);
+        }
+        if let Some(l) = log_lease {
+            fault_fd_leases.push(l);
+        }
+        if let Some(ref fs) = active_fault {
+            persist::fault_fs::inc_active_shim();
+            persist::fault_fs::register_wal_fd(
+                &log,
+                dir.join(persist::LOG_NAME),
+                Arc::clone(fs),
+                end,
+            );
+        }
+
         let persist = Persist {
             dir: dir.to_path_buf(),
             log,
@@ -534,6 +557,8 @@ impl Store {
             log_bytes: end,
             wal_index,
             has_segment_packs,
+            fault_fs: active_fault,
+            fault_fd_leases,
         };
         Ok((store, persist))
     }
@@ -547,8 +572,23 @@ impl Store {
         let mut phases = StoreOpenPhases::default();
         let phase = Instant::now();
         let dir = path.as_ref();
+        let had_existing_files = dir.exists()
+            && (persist::head_path(dir).exists()
+                || persist::snapshot_path(dir).exists()
+                || persist::log_path(dir).exists());
         persist::ensure_dir(dir)?;
-        let lock = persist::acquire_writer_lock(dir)?;
+        let active_fault = cfg
+            .fault_fs
+            .clone()
+            .or_else(|| persist::fault_fs::lookup_fault_fs_for_path(dir));
+        if had_existing_files
+            && let Some(ref fs) = active_fault
+        {
+            fs.check_op(persist::FaultOp::Reopen, dir, 0)
+                .map_err(|k| persist::io_err_from_os(k.into_io_error(persist::FaultOp::Reopen, dir)))?;
+        }
+        let (lock, lock_lease) =
+            persist::acquire_writer_lock_with_fault(dir, active_fault.as_ref())?;
         let fixture_hash = catalog_hash(cat);
         phases.setup_ms = phase.elapsed().as_secs_f64() * 1000.0;
 
@@ -594,7 +634,8 @@ impl Store {
         let mut fts_ms = fts_t0.elapsed().as_secs_f64() * 1000.0;
 
         let phase = Instant::now();
-        let mut log = persist::open_log_unreserved(dir)?;
+        let (mut log, log_lease) =
+            persist::open_log_unreserved_with_fault(dir, active_fault.as_ref())?;
         let min_gen = store.r#gen;
         let mut wal_index = Vec::new();
         // Every catalog hash the store goes through while the log is replayed. `head` is
@@ -694,6 +735,23 @@ impl Store {
         fts_ms += fts_t1.elapsed().as_secs_f64() * 1000.0;
         phases.fts_ms = fts_ms;
 
+        let mut fault_fd_leases = Vec::new();
+        if let Some(l) = lock_lease {
+            fault_fd_leases.push(l);
+        }
+        if let Some(l) = log_lease {
+            fault_fd_leases.push(l);
+        }
+        if let Some(ref fs) = active_fault {
+            persist::fault_fs::inc_active_shim();
+            persist::fault_fs::register_wal_fd(
+                &log,
+                dir.join(persist::LOG_NAME),
+                Arc::clone(fs),
+                end,
+            );
+        }
+
         let persist = Persist {
             dir: dir.to_path_buf(),
             log,
@@ -709,6 +767,8 @@ impl Store {
             log_bytes: end,
             wal_index,
             has_segment_packs,
+            fault_fs: active_fault,
+            fault_fd_leases,
         };
         Ok((store, persist, phases))
     }
@@ -1023,7 +1083,7 @@ impl Store {
         n: u32,
         encoded_spo: &[u8],
     ) -> Result<(), Error> {
-        let rec_gen = self.r#gen + 1;
+        let rec_gen = self.r#gen.saturating_add(1);
         let prev_log_bytes = persist.log_bytes;
         {
             let Persist {
@@ -1049,7 +1109,7 @@ impl Store {
             persist.encode_buf.shrink_to(256 * 1024);
         }
         persist.wal_index.push((rec_gen, prev_log_bytes));
-        persist.writes_since_snapshot += 1;
+        persist.writes_since_snapshot = persist.writes_since_snapshot.saturating_add(1);
         Ok(())
     }
 
@@ -1061,7 +1121,7 @@ impl Store {
 
     pub(crate) fn durable_commit_ref(&self, persist: &mut Persist, pack: &Pack) -> Result<(), Error> {
         let prev_log_bytes = persist.log_bytes;
-        let rec_gen = self.r#gen + 1;
+        let rec_gen = self.r#gen.saturating_add(1);
         {
             let Persist {
                 log,
@@ -1085,7 +1145,7 @@ impl Store {
             persist.encode_buf.shrink_to(256 * 1024);
         }
         persist.wal_index.push((rec_gen, prev_log_bytes));
-        persist.writes_since_snapshot += 1;
+        persist.writes_since_snapshot = persist.writes_since_snapshot.saturating_add(1);
         Ok(())
     }
 
@@ -1098,7 +1158,7 @@ impl Store {
         let mut pack = pack;
         slim_delete_rows(&mut pack);
         let rec = LogRecord {
-            r#gen: self.r#gen + 1,
+            r#gen: self.r#gen.saturating_add(1),
             next_id: self.next_id,
             pack,
         };
@@ -1157,7 +1217,7 @@ impl Store {
             persist.encode_buf.shrink_to(256 * 1024);
         }
         persist.wal_index.push((rec_gen, prev_log_bytes));
-        persist.writes_since_snapshot += 1;
+        persist.writes_since_snapshot = persist.writes_since_snapshot.saturating_add(1);
         Ok(())
     }
 
@@ -1282,9 +1342,8 @@ impl Store {
         // Exclude open_read processes while publishing snapshot + compacting log.
         let _fence = persist::acquire_fence_exclusive(&persist.dir)
             .map_err(stage_err("fence_acquire"))?;
-        persist::durable_sync(&persist.log)
-            .or_else(|_| persist.log.sync_all())
-            .map_err(persist::io_err)
+        persist::sync_file_durable(&persist.log)
+            .map_err(persist::io_err_from_os)
             .map_err(stage_err("wal_sync"))?;
         self.ensure_facts_rows();
 
@@ -1579,7 +1638,7 @@ impl Store {
         persist::write_head_no_dir_sync(&persist.dir, &head)
             .map_err(stage_err("head_write"))?;
         persist::sync_dir_checked(&persist.dir)
-            .map_err(stage_err("head_write"))?;
+            .map_err(stage_err("dir_sync"))?;
         persist::compact_log(&mut persist.log)
             .map_err(stage_err("log_compact"))?;
         persist.writes_since_snapshot = 0;
@@ -1804,7 +1863,7 @@ impl Store {
                 });
         }
         self.col_counts.insert(table.to_string(), nrows);
-        self.r#gen += 1;
+        self.r#gen = self.r#gen.saturating_add(1);
         self.maybe_checkpoint(persist)?;
         Ok(())
     }
@@ -1854,6 +1913,11 @@ fn write_snapshot_stubbing_cold(
     let cold_set: FxHashSet<&str> = cold_names.iter().map(String::as_str).collect();
     let tmp = path.with_extension("bin.tmp");
     let result = (|| -> Result<(), Error> {
+        let _lease =
+            persist::fault_fs::check_open_path(persist::FaultOp::Open, &tmp, None)
+                .map_err(persist::io_err_from_os)?;
+        persist::fault_fs::check_path_op(persist::FaultOp::Write, &tmp, 64)
+            .map_err(persist::io_err_from_os)?;
         let file = std::fs::OpenOptions::new()
             .create(true)
             .write(true)
@@ -1989,11 +2053,13 @@ fn write_snapshot_stubbing_cold(
         }
         writer.flush().map_err(persist::io_err)?;
         let file = writer.into_inner().map_err(persist::io_err)?;
-        persist::durable_sync(&file)
-            .or_else(|_| file.sync_all())
-            .map_err(persist::io_err)?;
+        persist::sync_file_durable(&file).map_err(persist::io_err_from_os)?;
         drop(file);
+        persist::fault_fs::maybe_crash_point("pre_snapshot_rename");
+        persist::fault_fs::check_path_op(persist::FaultOp::Rename, path, 0)
+            .map_err(persist::io_err_from_os)?;
         std::fs::rename(&tmp, path).map_err(persist::io_err)?;
+        persist::fault_fs::maybe_crash_point("post_snapshot_rename_pre_dir_sync");
         Ok(())
     })();
     if result.is_err() {
@@ -2253,10 +2319,10 @@ impl ReplayOrder {
         if generation <= self.applied {
             return Ok(false);
         }
-        if generation != self.applied + 1 {
+        let expected = self.applied.saturating_add(1);
+        if generation != expected {
             return Err(Error::runtime(format!(
-                "corrupt log: generation gap, expected {} after {}, found {}",
-                self.applied + 1,
+                "corrupt log: generation gap, expected {expected} after {}, found {}",
                 self.applied,
                 generation
             )));

@@ -2245,7 +2245,8 @@ pub fn import_columnar_ipc_batches<R: BufRead>(
                 limits.max_total_bytes
             )));
         }
-        let mut payload = vec![0u8; frame_len];
+        let mut payload = crate::security::try_alloc_bytes(frame_len, limits.max_total_bytes)?;
+        payload.resize(frame_len, 0);
         reader
             .read_exact(&mut payload)
             .map_err(|e| Error::corrupt(format!("IPC truncated frame payload: {e}")))?;

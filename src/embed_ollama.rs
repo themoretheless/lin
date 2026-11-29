@@ -4,11 +4,12 @@
 //! Blocking (`Embedder::embed` is sync). Default hashing embedder stays the Db default.
 
 use std::sync::Arc;
+use std::time::Duration;
 
-use crate::embed::Embedder;
+use crate::embed::{EmbedConcurrencyLimiter, Embedder};
 use crate::error::Error;
 
-/// Neural embeddings via a local [Ollama](https://ollama.com) server.
+/// Neural embeddings via a local [Ollama](https://ollama.com) server (`LIN-1111`, `LIN-1115`, `LIN-1116`).
 #[derive(Debug, Clone)]
 pub struct OllamaEmbedder {
     id: String,
@@ -18,13 +19,32 @@ pub struct OllamaEmbedder {
     model: String,
     agent: ureq::Agent,
     zero_vec: Arc<[f32]>,
+    limiter: Option<Arc<EmbedConcurrencyLimiter>>,
+    timeout: Option<Duration>,
+    strict_mode: bool,
 }
 
 impl OllamaEmbedder {
     /// `embed_id` like `nomic-embed-text/768` (model name + `/dim`).
     /// `base_url` e.g. `http://127.0.0.1:11434`.
     pub fn new(base_url: impl Into<String>, embed_id: impl Into<String>) -> Result<Self, Error> {
-        let id = embed_id.into();
+        Self::build_internal(base_url.into(), embed_id.into(), None)
+    }
+
+    /// Construct an [`OllamaEmbedder`] with an explicit global HTTP RPC timeout (`D28`: `LIN-1116`).
+    pub fn with_timeout(
+        base_url: impl Into<String>,
+        embed_id: impl Into<String>,
+        timeout: Duration,
+    ) -> Result<Self, Error> {
+        Self::build_internal(base_url.into(), embed_id.into(), Some(timeout))
+    }
+
+    fn build_internal(
+        base_url: String,
+        id: String,
+        timeout: Option<Duration>,
+    ) -> Result<Self, Error> {
         let dim = id
             .rsplit('/')
             .next()
@@ -35,7 +55,7 @@ impl OllamaEmbedder {
             .rsplit_once('/')
             .map(|(m, _)| m.to_string())
             .unwrap_or_else(|| id.clone());
-        let base = base_url.into().trim_end_matches('/').to_string();
+        let base = base_url.trim_end_matches('/').to_string();
         if base.is_empty() {
             return Err(Error::runtime("ollama base_url is empty"));
         }
@@ -55,7 +75,17 @@ impl OllamaEmbedder {
             }
         }
         let endpoint_url = format!("{base}/api/embeddings");
-        let agent = ureq::Agent::new_with_defaults();
+        let agent: ureq::Agent = match timeout {
+            Some(dur) => ureq::Agent::config_builder()
+                .timeout_global(Some(dur))
+                .http_status_as_error(false)
+                .build()
+                .into(),
+            None => ureq::Agent::config_builder()
+                .http_status_as_error(false)
+                .build()
+                .into(),
+        };
         let zero_vec: Arc<[f32]> = Arc::from(vec![0f32; dim]);
         Ok(Self {
             id,
@@ -65,7 +95,36 @@ impl OllamaEmbedder {
             model,
             agent,
             zero_vec,
+            limiter: None,
+            timeout,
+            strict_mode: false,
         })
+    }
+
+    /// Configure a bounded concurrency permit semaphore (`D28`: `LIN-1115`).
+    pub fn with_max_concurrency(mut self, max_in_flight: usize) -> Self {
+        self.limiter = Some(EmbedConcurrencyLimiter::new(max_in_flight));
+        self
+    }
+
+    /// Enable strict remote failure mode so DML / transactions roll back on HTTP/transport error (`LIN-1111`).
+    pub fn with_strict_mode(mut self, strict: bool) -> Self {
+        self.strict_mode = strict;
+        self
+    }
+
+    /// Current active in-flight HTTP embedding requests (`LIN-1115`).
+    pub fn active_in_flight(&self) -> usize {
+        self.limiter.as_ref().map_or(0, |l| l.active_in_flight())
+    }
+
+    /// Peak concurrent in-flight HTTP embedding requests observed (`LIN-1115`).
+    pub fn peak_in_flight(&self) -> usize {
+        self.limiter.as_ref().map_or(0, |l| l.peak_in_flight())
+    }
+
+    pub fn timeout(&self) -> Option<Duration> {
+        self.timeout
     }
 
     pub fn model(&self) -> &str {
@@ -74,6 +133,34 @@ impl OllamaEmbedder {
 
     pub fn base_url(&self) -> &str {
         &self.base_url
+    }
+
+    /// Strictly embed `text`, returning `Err` on HTTP non-2xx, timeout, connection reset, or bad JSON (`LIN-1111`, `LIN-1116`).
+    pub fn try_embed_strict(&self, text: &str) -> Result<Arc<[f32]>, Error> {
+        let _permit = match &self.limiter {
+            Some(lim) => Some(lim.acquire(self.timeout)?),
+            None => None,
+        };
+        let v = embed_ollama_endpoint(&self.agent, &self.endpoint_url, &self.model, text)?;
+        if v.len() == self.dim {
+            Ok(Arc::from(v))
+        } else if v.is_empty() {
+            Err(Error::corrupt("ollama embed: empty embedding vector returned"))
+        } else {
+            let mut out = vec![0f32; self.dim];
+            let n = v.len().min(self.dim);
+            out[..n].copy_from_slice(&v[..n]);
+            Ok(Arc::from(out))
+        }
+    }
+
+    /// Strictly embed a batch of texts, aborting immediately on the first HTTP or transport error (`LIN-1111`).
+    pub fn try_embed_batch_strict(&self, texts: &[&str]) -> Result<Vec<Arc<[f32]>>, Error> {
+        let mut out = Vec::with_capacity(texts.len());
+        for &t in texts {
+            out.push(self.try_embed_strict(t)?);
+        }
+        Ok(out)
     }
 }
 
@@ -87,22 +174,22 @@ impl Embedder for OllamaEmbedder {
     }
 
     fn embed(&self, text: &str) -> Arc<[f32]> {
-        match embed_ollama_endpoint(&self.agent, &self.endpoint_url, &self.model, text) {
-            Ok(v) => {
-                if v.len() == self.dim {
-                    Arc::from(v)
-                } else if v.is_empty() {
-                    Arc::clone(&self.zero_vec)
-                } else {
-                    // Truncate / pad to catalog dim so cosine stays defined.
-                    let mut out = vec![0f32; self.dim];
-                    let n = v.len().min(self.dim);
-                    out[..n].copy_from_slice(&v[..n]);
-                    Arc::from(out)
-                }
-            }
+        match self.try_embed_strict(text) {
+            Ok(v) => v,
             Err(_) => Arc::clone(&self.zero_vec),
         }
+    }
+
+    fn try_embed_strict(&self, text: &str) -> Result<Arc<[f32]>, Error> {
+        OllamaEmbedder::try_embed_strict(self, text)
+    }
+
+    fn try_embed_batch_strict(&self, texts: &[&str]) -> Result<Vec<Arc<[f32]>>, Error> {
+        OllamaEmbedder::try_embed_batch_strict(self, texts)
+    }
+
+    fn is_strict_remote(&self) -> bool {
+        self.strict_mode
     }
 }
 

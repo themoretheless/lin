@@ -12,7 +12,7 @@ use super::codec::{decode_lcol_to_rows, encode_insert_rows_lcol};
 use super::types::{
     LOG_MAGIC_SPARSE, SNAPSHOT_MAGIC, Snapshot, SnapshotHeader, SnapshotHeaderRef, SnapshotRef,
 };
-use super::wal::{durable_sync, io_err, snapshot_path, sync_dir};
+use super::wal::{io_err, snapshot_path, sync_dir};
 
 type ShapeCacheSlot = Option<(Vec<String>, std::sync::Arc<crate::store::RowShape>)>;
 
@@ -66,6 +66,9 @@ pub const MAX_SNAPSHOT_SECTION_BYTES: usize = 256 * 1024 * 1024;
 
 pub fn read_snapshot(dir: &Path) -> Result<Option<Snapshot>, Error> {
     let path = snapshot_path(dir);
+    let _lease =
+        super::fault_fs::check_open_path(super::fault_fs::FaultOp::Reopen, &path, None)
+            .map_err(super::wal::io_err_from_os)?;
     let file = match fs::File::open(&path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -297,6 +300,11 @@ pub(crate) fn write_snapshot_ref_to_file_ext(
 ) -> Result<(), Error> {
     let tmp = path.with_extension("bin.tmp");
     let result = (|| -> Result<(), Error> {
+        let _lease =
+            super::fault_fs::check_open_path(super::fault_fs::FaultOp::Open, &tmp, None)
+                .map_err(super::wal::io_err_from_os)?;
+        super::fault_fs::check_path_op(super::fault_fs::FaultOp::Write, &tmp, 64)
+            .map_err(super::wal::io_err_from_os)?;
         let file = OpenOptions::new()
             .create(true)
             .write(true)
@@ -312,16 +320,18 @@ pub(crate) fn write_snapshot_ref_to_file_ext(
         encode_snapshot_ref_to_writer(&mut writer, snap)?;
         writer.flush().map_err(io_err)?;
         let file = writer.into_inner().map_err(io_err)?;
-        durable_sync(&file)
-            .or_else(|_| file.sync_all())
-            .map_err(io_err)?;
+        super::wal::sync_file_durable(&file).map_err(super::wal::io_err_from_os)?;
         drop(file);
+        super::fault_fs::maybe_crash_point("pre_snapshot_rename");
+        super::fault_fs::check_path_op(super::fault_fs::FaultOp::Rename, path, 0)
+            .map_err(super::wal::io_err_from_os)?;
         fs::rename(&tmp, path).map_err(io_err)?;
+        super::fault_fs::maybe_crash_point("post_snapshot_rename_pre_dir_sync");
         if sync_parent
             && let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
-            sync_dir(parent).map_err(io_err)?;
+            sync_dir(parent).map_err(super::wal::io_err_from_os)?;
         }
         Ok(())
     })();
@@ -1289,7 +1299,8 @@ fn decode_chunked_snapshot_checked(
             let single = std::mem::take(&mut ok_chunks[idx].1);
             collections.insert(name.to_string(), single);
         } else {
-            let mut vec = Vec::with_capacity(run_rows);
+            let mut vec = crate::security::try_alloc_rows(run_rows, MAX_SNAPSHOT_SECTION_BYTES)
+                .map_err(SnapshotDecodeFail::Limit)?;
             for (_, part) in &mut ok_chunks[idx..end] {
                 vec.append(part);
             }

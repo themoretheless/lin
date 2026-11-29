@@ -87,6 +87,33 @@ pub struct FtsRebuildDiff {
     pub only_in_rebuilt: Vec<(String, Vec<usize>)>,
 }
 
+/// Configuration for opt-in bounded Levenshtein fuzzy term search (`D24`: `LIN-0936`).
+///
+/// Strictly opt-in via [`FtsIndex::search_fuzzy`] so the default `search lex` exact/prefix
+/// contract never changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FuzzySearchConfig {
+    /// Maximum Levenshtein edit distance (`0..=2`; values `> 2` are clamped to `2`).
+    pub max_edits: u8,
+    /// Minimum Unicode character length of a query term eligible for fuzzy expansion.
+    pub min_term_len: usize,
+    /// Number of leading Unicode characters that must match exactly before edit expansion.
+    pub prefix_lock: usize,
+    /// Maximum expanded vocabulary terms considered per query token.
+    pub max_expanded_terms: usize,
+}
+
+impl Default for FuzzySearchConfig {
+    fn default() -> Self {
+        Self {
+            max_edits: 1,
+            min_term_len: 4,
+            prefix_lock: 1,
+            max_expanded_terms: 32,
+        }
+    }
+}
+
 /// Pending entries folded back into a term's base list. A removal from a sorted
 /// list costs a memmove over the whole list, which for a corpus-wide token is
 /// the collection's posting length; deferring it makes a single-row write cost
@@ -819,6 +846,93 @@ impl FtsIndex {
         }
 
         buf_a
+    }
+
+    /// Opt-in bounded Levenshtein (`1..=2`) fuzzy search returning `(doc_id, score)` pairs
+    /// ordered by descending score then ascending `doc_id` (`D24`: `LIN-0936`).
+    ///
+    /// Exact term matches receive a `2.0` boost per query token, distance-1 matches receive
+    /// `1.0`, and distance-2 matches receive `0.5`, with candidate expansion deterministically
+    /// bounded to `cfg.max_expanded_terms` per query token.
+    pub fn search_fuzzy(&self, query: &str, cfg: &FuzzySearchConfig, k: usize) -> Vec<(u32, f32)> {
+        if k == 0 {
+            return Vec::new();
+        }
+        let max_edits = cfg.max_edits.min(2);
+        let mut scratch = String::new();
+        let lowered = lowercased(query, &mut scratch);
+        let mut q_tokens: SmallVec<[&str; 8]> = SmallVec::new();
+        for_each_word(lowered, |tok| {
+            let clean = tok.trim_end_matches('*');
+            if !clean.is_empty() && !q_tokens.contains(&clean) {
+                q_tokens.push(clean);
+            }
+        });
+        if q_tokens.is_empty() {
+            return Vec::new();
+        }
+
+        let mut doc_scores: FxHashMap<u32, f32> = FxHashMap::default();
+        for q_tok in q_tokens {
+            if let Some(exact_list) = self.matches_cow(q_tok)
+                && !exact_list.is_empty()
+            {
+                for &doc_idx in exact_list.iter() {
+                    if let Ok(doc_u32) = u32::try_from(doc_idx) {
+                        *doc_scores.entry(doc_u32).or_insert(0.0) += 2.0;
+                    }
+                }
+            }
+
+            let q_char_len = q_tok.chars().count();
+            if max_edits == 0 || q_char_len < cfg.min_term_len || cfg.max_expanded_terms == 0 {
+                continue;
+            }
+
+            let mut expanded: Vec<(u8, &str)> = Vec::new();
+            let mut seen_terms: FxHashSet<&str> = FxHashSet::default();
+            seen_terms.insert(q_tok);
+
+            for term_arc in self.inner.postings.keys().chain(self.inner.adds.keys()) {
+                let term = term_arc.as_ref();
+                if !seen_terms.insert(term) {
+                    continue;
+                }
+                if let Some(dist) =
+                    bounded_levenshtein(q_tok, term, max_edits, cfg.prefix_lock)
+                    && dist > 0
+                {
+                    expanded.push((dist, term));
+                }
+            }
+
+            expanded.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+
+            let mut taken = 0usize;
+            for (dist, term) in expanded {
+                if taken >= cfg.max_expanded_terms {
+                    break;
+                }
+                let Some(list) = self.matches_cow(term) else {
+                    continue;
+                };
+                if list.is_empty() {
+                    continue;
+                }
+                taken += 1;
+                let weight = if dist == 1 { 1.0_f32 } else { 0.5_f32 };
+                for &doc_idx in list.iter() {
+                    if let Ok(doc_u32) = u32::try_from(doc_idx) {
+                        *doc_scores.entry(doc_u32).or_insert(0.0) += weight;
+                    }
+                }
+            }
+        }
+
+        let mut ranked: Vec<(u32, f32)> = doc_scores.into_iter().collect();
+        ranked.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        ranked.truncate(k);
+        ranked
     }
 
     pub fn encode(&self, generation: u64, nrows: u64) -> Vec<u8> {
@@ -2441,4 +2555,94 @@ fn merge_edits(base: &[usize], dels: &[usize], adds: &[usize]) -> Vec<usize> {
         }
     }
     out
+}
+
+/// Bounded Levenshtein edit distance returning `Some(distance)` iff `distance <= max_edits`
+/// and the first `prefix_lock` Unicode characters match (`LIN-0936`).
+pub fn bounded_levenshtein(
+    a: &str,
+    b: &str,
+    max_edits: u8,
+    prefix_lock: usize,
+) -> Option<u8> {
+    if a == b {
+        return Some(0);
+    }
+    let max_d = max_edits as usize;
+    if max_d == 0 {
+        return None;
+    }
+    if a.is_ascii() && b.is_ascii() {
+        let ab = a.as_bytes();
+        let bb = b.as_bytes();
+        if ab.len().abs_diff(bb.len()) > max_d {
+            return None;
+        }
+        if prefix_lock > 0 {
+            if ab.len() < prefix_lock || bb.len() < prefix_lock {
+                return None;
+            }
+            if ab[..prefix_lock] != bb[..prefix_lock] {
+                return None;
+            }
+        }
+        return bounded_edit_slice(&ab[prefix_lock..], &bb[prefix_lock..], max_d);
+    }
+    let ac: SmallVec<[char; 32]> = a.chars().collect();
+    let bc: SmallVec<[char; 32]> = b.chars().collect();
+    if ac.len().abs_diff(bc.len()) > max_d {
+        return None;
+    }
+    if prefix_lock > 0 {
+        if ac.len() < prefix_lock || bc.len() < prefix_lock {
+            return None;
+        }
+        if ac[..prefix_lock] != bc[..prefix_lock] {
+            return None;
+        }
+    }
+    bounded_edit_slice(&ac[prefix_lock..], &bc[prefix_lock..], max_d)
+}
+
+fn bounded_edit_slice<T: PartialEq>(a: &[T], b: &[T], max_d: usize) -> Option<u8> {
+    let m = a.len();
+    let n = b.len();
+    if m.abs_diff(n) > max_d {
+        return None;
+    }
+    if m == 0 {
+        return (n <= max_d).then_some(n as u8);
+    }
+    if n == 0 {
+        return (m <= max_d).then_some(m as u8);
+    }
+    let mut prev: SmallVec<[usize; 64]> = (0..=n).collect();
+    let mut curr: SmallVec<[usize; 64]> = smallvec![0; n + 1];
+    for i in 1..=m {
+        curr[0] = i;
+        let lo = i.saturating_sub(max_d).max(1);
+        let hi = (i + max_d).min(n);
+        if lo > 1 {
+            curr[lo - 1] = max_d + 1;
+        }
+        let mut row_min = curr[0];
+        for j in lo..=hi {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            let v = (prev[j] + 1)
+                .min(curr[j - 1] + 1)
+                .min(prev[j - 1] + cost);
+            curr[j] = v;
+            if v < row_min {
+                row_min = v;
+            }
+        }
+        if hi < n {
+            curr[hi + 1] = max_d + 1;
+        }
+        if row_min > max_d {
+            return None;
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    (prev[n] <= max_d).then_some(prev[n] as u8)
 }

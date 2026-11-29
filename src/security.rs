@@ -793,3 +793,53 @@ pub const RESPONSIBLE_DISCLOSURE_GUIDANCE: &str = "\
 Report security vulnerabilities privately via GitHub Security Advisories (GHSA) on the repository \
 rather than public issues. Include minimal reproduction steps, affected version (`lin::VERSION`), \
 and capability configuration. Acknowledged within 72 hours; coordinated patch target within 14 days.";
+
+// ---------------------------------------------------------------------------
+// Fallible Allocation Boundary Helpers (`LIN-0357`)
+// ---------------------------------------------------------------------------
+
+/// Fallibly allocate a `Vec<Row>` with exact capacity `n`, enforcing `n * size_of::<Row>() <= max_bytes`
+/// (`ErrorCode::ResourceLimit`) and using `Vec::try_reserve_exact` (`ErrorCode::AllocationFailure`)
+/// so untrusted/huge capacities never abort the process (`LIN-0357`).
+pub fn try_alloc_rows(n: usize, max_bytes: usize) -> Result<Vec<crate::store::Row>, Error> {
+    let Some(req_bytes) = n.checked_mul(std::mem::size_of::<crate::store::Row>()) else {
+        return Err(Error::resource_limit(format!(
+            "row allocation count {n} overflows byte size calculation"
+        ))
+        .with_code(ErrorCode::ResourceLimit));
+    };
+    if req_bytes > max_bytes {
+        return Err(Error::resource_limit(format!(
+            "requested row allocation ({n} rows, {req_bytes} bytes) exceeds max_bytes limit ({max_bytes} bytes)"
+        ))
+        .with_code(ErrorCode::ResourceLimit));
+    }
+    let mut out = Vec::new();
+    out.try_reserve_exact(n).map_err(|e| {
+        Error::allocation_failure(format!(
+            "failed to reserve capacity for {n} rows ({req_bytes} bytes): {e}"
+        ))
+        .with_code(ErrorCode::AllocationFailure)
+    })?;
+    Ok(out)
+}
+
+/// Fallibly allocate a `Vec<u8>` with exact capacity `n`, enforcing `n <= max_bytes`
+/// (`ErrorCode::ResourceLimit`) and using `Vec::try_reserve_exact` (`ErrorCode::AllocationFailure`)
+/// so untrusted/huge byte capacities never abort the process (`LIN-0357`).
+pub fn try_alloc_bytes(n: usize, max_bytes: usize) -> Result<Vec<u8>, Error> {
+    if n > max_bytes {
+        return Err(Error::resource_limit(format!(
+            "requested byte buffer ({n} bytes) exceeds max_bytes limit ({max_bytes} bytes)"
+        ))
+        .with_code(ErrorCode::ResourceLimit));
+    }
+    let mut out = Vec::new();
+    out.try_reserve_exact(n).map_err(|e| {
+        Error::allocation_failure(format!(
+            "failed to reserve byte buffer of {n} bytes: {e}"
+        ))
+        .with_code(ErrorCode::AllocationFailure)
+    })?;
+    Ok(out)
+}

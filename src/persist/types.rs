@@ -365,28 +365,60 @@ impl OpenMemOpts {
         OpenConfig {
             opts: self,
             wal_dictionary: Some(enabled),
+            fault_fs: None,
+        }
+    }
+
+    /// Attach a deterministic [`super::fault_fs::FaultFs`] I/O fault shim to this open config.
+    pub fn with_fault_fs(self, fault_fs: std::sync::Arc<super::fault_fs::FaultFs>) -> OpenConfig {
+        OpenConfig {
+            opts: self,
+            wal_dictionary: None,
+            fault_fs: Some(fault_fs),
         }
     }
 }
 
 /// Extended durable open configuration preserving struct-literal compatibility for [`OpenMemOpts`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct OpenConfig {
     pub opts: OpenMemOpts,
     /// Per-instance override for writing WAL dictionary codec 5 (`None` inherits process setting).
     pub wal_dictionary: Option<bool>,
+    /// Optional pluggable filesystem & I/O fault-injection shim (`LIN-1705`).
+    pub fault_fs: Option<std::sync::Arc<super::fault_fs::FaultFs>>,
 }
+
+impl PartialEq for OpenConfig {
+    fn eq(&self, other: &Self) -> bool {
+        self.opts == other.opts
+            && self.wal_dictionary == other.wal_dictionary
+            && match (&self.fault_fs, &other.fault_fs) {
+                (None, None) => true,
+                (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+                _ => false,
+            }
+    }
+}
+
+impl Eq for OpenConfig {}
 
 impl OpenConfig {
     pub const fn new(opts: OpenMemOpts) -> Self {
         Self {
             opts,
             wal_dictionary: None,
+            fault_fs: None,
         }
     }
 
     pub const fn with_wal_dictionary(mut self, enabled: bool) -> Self {
         self.wal_dictionary = Some(enabled);
+        self
+    }
+
+    pub fn with_fault_fs(mut self, fault_fs: std::sync::Arc<super::fault_fs::FaultFs>) -> Self {
+        self.fault_fs = Some(fault_fs);
         self
     }
 }
@@ -396,6 +428,7 @@ impl From<OpenMemOpts> for OpenConfig {
         Self {
             opts,
             wal_dictionary: None,
+            fault_fs: None,
         }
     }
 }
@@ -425,9 +458,33 @@ pub struct Persist {
     /// True when `log` contains one or more `Pack::RegisterSegment` frames since the last
     /// checkpoint (so remote WAL export re-materializes them into `Pack::InsertCols`).
     pub(crate) has_segment_packs: bool,
+    /// Optional pluggable filesystem fault shim (`None` on normal fast path).
+    pub fault_fs: Option<std::sync::Arc<super::fault_fs::FaultFs>>,
+    /// RAII open-FD leases held by `lock` + `log` when `fault_fs` is active.
+    pub(crate) fault_fd_leases: Vec<super::fault_fs::FdLease>,
 }
 
 impl Persist {
+    /// Attach or clear a [`super::fault_fs::FaultFs`] shim on an open `Persist` handle.
+    pub fn set_fault_fs(&mut self, fs: Option<std::sync::Arc<super::fault_fs::FaultFs>>) {
+        if self.fault_fs.is_some() {
+            super::fault_fs::unregister_wal_fd(&self.log);
+            self.fault_fd_leases.clear();
+            super::fault_fs::dec_active_shim();
+            self.fault_fs = None;
+        }
+        if let Some(new_fs) = fs {
+            super::fault_fs::inc_active_shim();
+            super::fault_fs::register_wal_fd(
+                &self.log,
+                self.dir.join(LOG_NAME),
+                std::sync::Arc::clone(&new_fs),
+                self.log_bytes,
+            );
+            self.fault_fs = Some(new_fs);
+        }
+    }
+
     /// Cached physical preallocation ceiling for `self.log` (skips `fstat`/`F_PREALLOCATE`
     /// while `log_bytes + additional <= reserved_bytes`).
     #[allow(dead_code)]
@@ -453,6 +510,11 @@ impl Persist {
 
 impl Drop for Persist {
     fn drop(&mut self) {
+        if self.fault_fs.is_some() {
+            super::fault_fs::unregister_wal_fd(&self.log);
+            self.fault_fd_leases.clear();
+            super::fault_fs::dec_active_shim();
+        }
         super::wal::clear_wal_reserved(&self.log);
         self.release_writer_lock();
     }
