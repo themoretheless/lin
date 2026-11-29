@@ -1288,6 +1288,8 @@ fn absolute_timestamps_survive_bulk_wal_checkpoint_and_reopen() {
             .n,
         32
     );
+    // Windows refuses to delete files that are still open.
+    drop(reopened);
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -1490,6 +1492,7 @@ fn last_acknowledged_prefix_recovers_after_torn_trailing_frame_and_continues_wri
             .unwrap(),
         4
     );
+    drop(final_db);
     fs::remove_dir_all(dir).unwrap();
 }
 

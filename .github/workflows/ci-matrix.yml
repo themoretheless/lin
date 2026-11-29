@@ -99,6 +99,9 @@ jobs:
         with:
           cache-all-crates: true
       - name: Run unit, qualification, and fuzz smoke suites
+        # bash runs with -e: on Windows the default PowerShell only reports the last
+        # command's status, which let failing suites pass this step.
+        shell: bash
         run: |
           cargo test --locked --lib
           cargo test --locked --test lang --test exec --test query --test persist
