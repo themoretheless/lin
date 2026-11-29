@@ -3755,6 +3755,25 @@ fn partition_into(
             }
         }
 
+        if !need_filter
+            && let JoinLeftSource::Idxs(indices) = &source
+            && let [first, second] = names.as_slice()
+        {
+            let mut first_slot = crate::store::row::FieldSlot::new(first);
+            let mut second_slot = crate::store::row::FieldSlot::new(second);
+            let selected = &indices[skip_n.min(left_len)..left_len];
+            let mut first_col = Column::with_capacity(selected.len());
+            let mut second_col = Column::with_capacity(selected.len());
+            for &index in selected {
+                let Some(row) = col_rows.get(index) else { return None };
+                first_col.push(first_slot.get(row).map(Cell::clone_for_borrow).unwrap_or(Cell::Null));
+                second_col.push(second_slot.get(row).map(Cell::clone_for_borrow).unwrap_or(Cell::Null));
+            }
+            let mut batch = RecordBatch { names: names_arc, cols: vec![first_col, second_col] };
+            finish_batch(&mut batch, 0, explicit_take);
+            return Some(batch);
+        }
+
         let init_cap = max_needed.map_or(left_len, |lim| lim.min(left_len));
         let mut batch = RecordBatch::with_capacity(names_arc, init_cap);
         let mut slots = filter.map(super::eval::PredSlots::new);
