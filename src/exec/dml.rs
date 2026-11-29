@@ -1348,7 +1348,8 @@ impl Db {
             } else {
                 None
             };
-            check_batch_unique_rows(
+            let before = std::time::Instant::now();
+            let checked = check_batch_unique_rows(
                 &built,
                 id_slot,
                 uri_slot_opt,
@@ -1356,7 +1357,9 @@ impl Db {
                 existing_ids,
                 &self.store.docs_by_uri,
                 col_len,
-            )?
+            )?;
+            eprintln!("unique {} {}", before.elapsed().as_nanos(), checked);
+            checked
         } else {
             false
         };
