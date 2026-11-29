@@ -2,7 +2,7 @@
 
 Срез: **2026-11-29**, ветка `main`. Единственный файл с планом в репозитории: в нём хранится только несделанное. Всё реализованное перенесено в [CHANGELOG](../CHANGELOG.md), профильные документы `docs/` ([api-and-feature-matrix.md](api-and-feature-matrix.md), [storage-and-compatibility.md](storage-and-compatibility.md), [query-semantics.md](query-semantics.md), [migration-and-operations-runbooks.md](migration-and-operations-runbooks.md), [benchmark-and-evidence-guide.md](benchmark-and-evidence-guide.md)) и отчёты `benches/results/` ([2026-11-20-roadmap-acceptance](../benches/results/2026-11-20-roadmap-acceptance/report.md), [2026-11-29-g-perf-qualification](../benches/results/2026-11-29-g-perf-qualification/report.md)).
 
-Открыто **10** пунктов общего backlog (часть II: исключительно проверки, требующие внешнего endpoint Kusto, нативных ОС Linux/Windows, физических GPU Vulkan/DX12, сетевой ФС или живых весов ONNX/Ollama; закрыто **1990 из 2000** пунктов) и **1** платформенно-зависимый замер части I (`P4.2` на физическом Linux `ext4` / `xfs`).
+Открыто **9** пунктов общего backlog (часть II: исключительно проверки, требующие внешнего endpoint Kusto, нативных ОС Linux/Windows, физических GPU Vulkan/DX12, сетевой ФС или живых весов ONNX; закрыто **1991 из 2000** пунктов) и **1** платформенно-зависимый замер части I (`P4.2` на физическом Linux `ext4` / `xfs`).
 
 ID `LIN-xxxx` и `Rank` стабильны и не перенумеровываются (закрытые пункты удалены). Перед взятием пункта со статусом `candidate` или `qualification` сначала сверять с текущим кодом.
 
@@ -91,9 +91,9 @@ ID `LIN-xxxx` и `Rank` стабильны и не перенумеровыва�
 
 Для каждой строки итоговый критерий — её конкретный результат плюс указанный gate. Если критерий требует недоступной платформы/endpoint, статус остаётся непроверенным; mock/compile не заменяет live qualification.
 
-### Приоритетный список — 10 пунктов
+### Приоритетный список — 9 пунктов
 
-Количества: P1: 1, P2: 1, P3: 8; статусы: blocked_external: 1, candidate: 0, qualification: 9.
+Количества: P1: 1, P2: 1, P3: 7; статусы: blocked_external: 1, candidate: 0, qualification: 8.
 
 #### P1: 1 пунктов
 
@@ -107,12 +107,11 @@ ID `LIN-xxxx` и `Rank` стабильны и не перенумеровыва�
 |---:|---|---|---|---|---|---|---|
 | 178 | LIN-0086 | [D03](#d03) | Проверить fdatasync semantics Linux | CORRECTNESS | qualification | S | G-CORRECT |
 
-#### P3: 8 пунктов
+#### P3: 7 пунктов
 
 | Rank | ID | Область | Задача | Тип | Статус | Объём | Gate |
 |---:|---|---|---|---|---|---|---|
 | 1613 | LIN-1109 | [D28](#d28) | Проверить ONNX model output dimensions | CORRECTNESS | qualification | S | G-CORRECT |
-| 1614 | LIN-1110 | [D28](#d28) | Проверить Ollama model output ordering | CORRECTNESS | qualification | S | G-CORRECT |
 | 1634 | LIN-1154 | [D29](#d29) | Проверить Vulkan backend conformance | CORRECTNESS | qualification | S | G-CORRECT |
 | 1635 | LIN-1155 | [D29](#d29) | Проверить DX12 backend conformance | CORRECTNESS | qualification | S | G-CORRECT |
 | 1685 | LIN-1277 | [D32](#d32) | Проверить Linux mmap behavior | CORRECTNESS | qualification | S | G-CORRECT |
@@ -234,7 +233,7 @@ ID `LIN-xxxx` и `Rank` стабильны и не перенумеровыва�
 
 <a id="d28"></a>
 
-**D28. Vector search semantics** — открыто 2 из 40. Модули: [src/embed.rs](../src/embed.rs), [src/exec/mod.rs](../src/exec/mod.rs), [src/cursor.rs](../src/cursor.rs). Контекст: [D26](#d26).
+**D28. Vector search semantics** — открыто 1 из 40. Модули: [src/embed.rs](../src/embed.rs), [src/exec/mod.rs](../src/exec/mod.rs), [src/cursor.rs](../src/cursor.rs). Контекст: [D26](#d26).
 
 <a id="d29"></a>
 
