@@ -643,7 +643,7 @@ impl<'a> Parser<'a> {
         self.skip();
         if self.rest().starts_with(op) {
             let after = self.pos + op.len();
-            if op.chars().all(|c| c.is_ascii_punctuation()) {
+            if op.bytes().all(|b| b.is_ascii_punctuation()) {
                 self.pos = after;
                 return true;
             }
@@ -651,7 +651,8 @@ impl<'a> Parser<'a> {
         false
     }
 
-    fn expect_string(&mut self) -> Result<String, Error> {
+    #[inline]
+    fn expect_string_cow(&mut self) -> Result<std::borrow::Cow<'a, str>, Error> {
         self.skip();
         let bytes = self.src.as_bytes();
         if bytes.get(self.pos) != Some(&b'"') {
@@ -673,9 +674,11 @@ impl<'a> Parser<'a> {
                     ));
                 }
                 self.pos = end + 1;
-                Ok(self.src[start..end].to_owned())
+                Ok(std::borrow::Cow::Borrowed(&self.src[start..end]))
             }
-            Some(rel) => self.expect_string_escaped_tail(open_pos, start, start + rel),
+            Some(rel) => Ok(std::borrow::Cow::Owned(
+                self.expect_string_escaped_tail(open_pos, start, start + rel)?,
+            )),
             None => {
                 let (open_line, open_col) = offset_to_line_col(self.src, open_pos);
                 self.pos = bytes.len();
@@ -684,6 +687,10 @@ impl<'a> Parser<'a> {
                 )))
             }
         }
+    }
+
+    fn expect_string(&mut self) -> Result<String, Error> {
+        self.expect_string_cow().map(std::borrow::Cow::into_owned)
     }
 
     /// One escape after a backslash. Accepts the escapes string values are printed with
@@ -756,40 +763,11 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
+    #[inline]
     fn expect_string_arc(&mut self) -> Result<std::sync::Arc<str>, Error> {
-        self.skip();
-        let bytes = self.src.as_bytes();
-        if bytes.get(self.pos) != Some(&b'"') {
-            return Err(self.err("expected string"));
-        }
-        let open_pos = self.pos;
-        self.pos += 1;
-        let start = self.pos;
-        match memchr::memchr2(b'"', b'\\', &bytes[start..]) {
-            Some(rel) if bytes[start + rel] == b'"' => {
-                let end = start + rel;
-                let len = end - start;
-                if len > MAX_DECODED_STRING_BYTES {
-                    return Err(self.err_at(
-                        open_pos,
-                        format!(
-                            "decoded string literal length {len} exceeds maximum allowed {MAX_DECODED_STRING_BYTES} bytes"
-                        ),
-                    ));
-                }
-                self.pos = end + 1;
-                Ok(std::sync::Arc::from(&self.src[start..end]))
-            }
-            Some(rel) => Ok(std::sync::Arc::from(
-                self.expect_string_escaped_tail(open_pos, start, start + rel)?,
-            )),
-            None => {
-                let (open_line, open_col) = offset_to_line_col(self.src, open_pos);
-                self.pos = bytes.len();
-                Err(self.err(format!(
-                    "unterminated string (opened at {open_line}:{open_col})"
-                )))
-            }
+        match self.expect_string_cow()? {
+            std::borrow::Cow::Borrowed(s) => Ok(std::sync::Arc::from(s)),
+            std::borrow::Cow::Owned(s) => Ok(std::sync::Arc::from(s)),
         }
     }
 
@@ -846,13 +824,33 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_hyphen_ident(&mut self) -> Result<String, Error> {
-        let mut s = self.expect_ident()?;
+        let first = self.expect_ident_str()?;
+        let start = self.pos - first.len();
+        let mut contiguous = true;
+        let mut segments: smallvec::SmallVec<[&'a str; 4]> = smallvec::smallvec![first];
         while self.peek() == Some('-') {
-            self.bump();
-            s.push('-');
-            s.push_str(&self.expect_ident()?);
+            let dash_pos = self.pos;
+            self.pos += 1;
+            let prev_after_dash = self.pos;
+            let seg = self.expect_ident_str()?;
+            if self.pos - seg.len() != prev_after_dash || dash_pos != start + segments.iter().map(|s| s.len()).sum::<usize>() + (segments.len() - 1) {
+                contiguous = false;
+            }
+            segments.push(seg);
         }
-        Ok(s)
+        if contiguous {
+            Ok(self.src[start..self.pos].to_owned())
+        } else {
+            let cap = segments.iter().map(|s| s.len()).sum::<usize>() + segments.len().saturating_sub(1);
+            let mut out = String::with_capacity(cap);
+            for (i, seg) in segments.iter().enumerate() {
+                if i > 0 {
+                    out.push('-');
+                }
+                out.push_str(seg);
+            }
+            Ok(out)
+        }
     }
 
     fn parse_stmt(&mut self) -> Result<Stmt, Error> {
@@ -1304,9 +1302,9 @@ impl<'a> Parser<'a> {
 
     fn parse_group_key(&mut self) -> Result<GroupKey, Error> {
         let save_alias = self.pos;
-        let explicit_alias = if let Some(id) = self.eat_ident_str() {
+        let explicit_alias: Option<&'a str> = if let Some(id) = self.eat_ident_str() {
             if self.eat_char(':') {
-                Some(id.to_owned())
+                Some(id)
             } else {
                 self.pos = save_alias;
                 None
@@ -1322,12 +1320,12 @@ impl<'a> Parser<'a> {
             self.expect_char(',')?;
             let step = self.parse_bin_step()?;
             self.expect_char(')')?;
-            let alias = explicit_alias.unwrap_or_else(|| field.as_str());
+            let alias = explicit_alias.map_or_else(|| field.as_str(), str::to_owned);
             return Ok(GroupKey::bin(alias, field, step));
         }
         self.pos = save_bin;
         let field = self.parse_field()?;
-        let alias = explicit_alias.unwrap_or_else(|| field.as_str());
+        let alias = explicit_alias.map_or_else(|| field.as_str(), str::to_owned);
         Ok(GroupKey {
             alias,
             expr: GroupExpr::Field(field),
@@ -1420,9 +1418,9 @@ impl<'a> Parser<'a> {
 
     fn parse_agg_spec(&mut self) -> Result<AggSpec, Error> {
         let save_alias = self.pos;
-        let explicit_alias = if let Some(id) = self.eat_ident_str() {
+        let explicit_alias: Option<&'a str> = if let Some(id) = self.eat_ident_str() {
             if self.eat_char(':') {
-                Some(id.to_owned())
+                Some(id)
             } else {
                 self.pos = save_alias;
                 None
@@ -1447,7 +1445,7 @@ impl<'a> Parser<'a> {
             "dcount" => ("dcount", AggFunc::DCount(self.parse_window_field_arg()?)),
             "percentile" => {
                 let (f, pct) = self.parse_percentile_args()?;
-                let alias = explicit_alias.unwrap_or_else(|| default_pct_alias(pct));
+                let alias = explicit_alias.map_or_else(|| default_pct_alias(pct), str::to_owned);
                 return Ok(AggSpec {
                     alias,
                     func: AggFunc::Percentile { field: f, pct },
@@ -1472,7 +1470,7 @@ impl<'a> Parser<'a> {
                     let val = self.parse_field()?;
                     (ord, val)
                 };
-                let alias = explicit_alias.unwrap_or_else(|| value.as_str());
+                let alias = explicit_alias.map_or_else(|| value.as_str(), str::to_owned);
                 let func = if is_max {
                     AggFunc::ArgMax { order, value }
                 } else {
@@ -1488,7 +1486,7 @@ impl<'a> Parser<'a> {
         };
 
         Ok(AggSpec {
-            alias: explicit_alias.unwrap_or_else(|| default_alias.to_owned()),
+            alias: explicit_alias.unwrap_or(default_alias).to_owned(),
             func,
         })
     }
@@ -1978,11 +1976,11 @@ impl<'a> Parser<'a> {
                                     flags,
                                 });
                             }
-                            let pattern = self.expect_string()?;
-                            crate::check::validate_regex(&pattern, "")?;
+                            let pattern_cow = self.expect_string_cow()?;
+                            crate::check::validate_regex(&pattern_cow, "")?;
                             return Ok(Pred::Regex {
                                 field,
-                                pattern,
+                                pattern: pattern_cow.into_owned(),
                                 flags: String::new(),
                             });
                         }
@@ -2000,46 +1998,53 @@ impl<'a> Parser<'a> {
 
     fn parse_regex_lit(&mut self) -> Result<(String, String), Error> {
         self.skip();
-        if self.peek() != Some('/') {
+        let bytes = self.src.as_bytes();
+        if bytes.get(self.pos) != Some(&b'/') {
             return Err(self.err("expected regex literal"));
         }
-        self.bump();
-        let mut pattern = String::new();
-        loop {
-            match self.peek() {
-                None | Some('\n') => return Err(self.err("unterminated regex literal")),
-                Some('/') => {
-                    self.bump();
-                    break;
+        self.pos += 1;
+        let pat_start = self.pos;
+        let pat_end = loop {
+            match bytes.get(self.pos).copied() {
+                None | Some(b'\n') => return Err(self.err("unterminated regex literal")),
+                Some(b'/') => {
+                    let end = self.pos;
+                    self.pos += 1;
+                    break end;
                 }
-                Some('\\') => {
-                    self.bump();
-                    match self.peek() {
+                Some(b'\\') => {
+                    self.pos += 1;
+                    match self.bump() {
                         None => return Err(self.err("unterminated regex literal")),
-                        Some(c) => {
-                            pattern.push('\\');
-                            pattern.push(c);
-                            self.bump();
-                        }
+                        Some(_) => {}
                     }
                 }
-                Some(c) => {
-                    pattern.push(c);
-                    self.bump();
+                Some(_) => {
+                    let _ = self.bump();
                 }
             }
+        };
+        let flags_start = self.pos;
+        while bytes
+            .get(self.pos)
+            .is_some_and(u8::is_ascii_alphabetic)
+        {
+            self.pos += 1;
         }
-        let mut flags = String::new();
-        while self.peek().is_some_and(|c| c.is_ascii_alphabetic()) {
-            flags.push(self.bump().unwrap());
-        }
-        for f in flags.chars() {
+        let pat_slice = &self.src[pat_start..pat_end];
+        let flags_slice = &self.src[flags_start..self.pos];
+        for f in flags_slice.chars() {
             if f != 'i' {
                 return Err(self.err(format!("unknown regex flag `{f}`")));
             }
         }
-        crate::check::validate_regex(&pattern, &flags)?;
-        Ok((pattern, flags))
+        crate::check::validate_regex(pat_slice, flags_slice)?;
+        let flags = if flags_slice.is_empty() {
+            String::new()
+        } else {
+            flags_slice.to_owned()
+        };
+        Ok((pat_slice.to_owned(), flags))
     }
 
     fn parse_value(&mut self) -> Result<Value, Error> {
@@ -2872,9 +2877,9 @@ pub struct ParseInspection {
 /// and read-only classification (`LIN-0469`).
 pub fn parse_inspect(src: &str) -> Result<ParseInspection, Error> {
     let stmts = parse_program(src)?;
-    let mut cols = BTreeSet::new();
-    let mut params = BTreeSet::new();
-    let mut let_names = BTreeSet::new();
+    let mut cols: BTreeSet<&str> = BTreeSet::new();
+    let mut params: BTreeSet<&str> = BTreeSet::new();
+    let mut let_names: BTreeSet<&str> = BTreeSet::new();
     let mut is_read_only = true;
 
     for stmt in &stmts {
@@ -2883,17 +2888,17 @@ pub fn parse_inspect(src: &str) -> Result<ParseInspection, Error> {
 
     Ok(ParseInspection {
         stmt_count: stmts.len(),
-        referenced_collections: cols.into_iter().collect(),
-        parameter_names: params.into_iter().collect(),
+        referenced_collections: cols.into_iter().map(str::to_owned).collect(),
+        parameter_names: params.into_iter().map(str::to_owned).collect(),
         is_read_only,
     })
 }
 
-fn inspect_stmt(
-    stmt: &Stmt,
-    cols: &mut BTreeSet<String>,
-    params: &mut BTreeSet<String>,
-    let_names: &mut BTreeSet<String>,
+fn inspect_stmt<'a>(
+    stmt: &'a Stmt,
+    cols: &mut BTreeSet<&'a str>,
+    params: &mut BTreeSet<&'a str>,
+    let_names: &mut BTreeSet<&'a str>,
     is_read_only: &mut bool,
 ) {
     match stmt {
@@ -2902,12 +2907,12 @@ fn inspect_stmt(
         }
         Stmt::Let { name, query } => {
             inspect_query(query, cols, params, let_names);
-            let_names.insert(name.clone());
+            let_names.insert(name.as_str());
         }
         Stmt::IdbPull { .. } => {}
         Stmt::AppendFacts { records } => {
             *is_read_only = false;
-            cols.insert("facts".into());
+            cols.insert("facts");
             for r in records {
                 inspect_record(r, params);
             }
@@ -2925,7 +2930,7 @@ fn inspect_stmt(
             edges,
         } => {
             *is_read_only = false;
-            cols.insert(collection.clone());
+            cols.insert(collection.as_str());
             for r in records {
                 inspect_record(r, params);
             }
@@ -2937,7 +2942,7 @@ fn inspect_stmt(
         }
         Stmt::InsertRows { collection, .. } => {
             *is_read_only = false;
-            cols.insert(collection.clone());
+            cols.insert(collection.as_str());
         }
         Stmt::Update {
             collection,
@@ -2946,7 +2951,7 @@ fn inspect_stmt(
             ..
         } => {
             *is_read_only = false;
-            cols.insert(collection.clone());
+            cols.insert(collection.as_str());
             if let Some(p) = pred {
                 inspect_pred(p, params);
             }
@@ -2956,7 +2961,7 @@ fn inspect_stmt(
             collection, pred, ..
         } => {
             *is_read_only = false;
-            cols.insert(collection.clone());
+            cols.insert(collection.as_str());
             inspect_pred(pred, params);
         }
         Stmt::DeleteEdge { from, to, .. } => {
@@ -2966,30 +2971,30 @@ fn inspect_stmt(
         }
         Stmt::Reembed { collection, .. } => {
             *is_read_only = false;
-            cols.insert(collection.clone());
+            cols.insert(collection.as_str());
         }
         Stmt::Decl(d) => {
             *is_read_only = false;
             match d {
                 Decl::Col { name, .. } => {
-                    cols.insert(name.clone());
+                    cols.insert(name.as_str());
                 }
                 Decl::Fk {
                     from_col, to_col, ..
                 } => {
-                    cols.insert(from_col.clone());
-                    cols.insert(to_col.clone());
+                    cols.insert(from_col.as_str());
+                    cols.insert(to_col.as_str());
                 }
                 Decl::Guard {
                     collection, pred, ..
                 } => {
-                    cols.insert(collection.clone());
+                    cols.insert(collection.as_str());
                     inspect_pred(pred, params);
                 }
                 Decl::Filter {
                     collection, pred, ..
                 } => {
-                    cols.insert(collection.clone());
+                    cols.insert(collection.as_str());
                     if let Some(p) = pred {
                         inspect_pred(p, params);
                     }
@@ -2997,17 +3002,17 @@ fn inspect_stmt(
                 Decl::Index {
                     collection, pred, ..
                 } => {
-                    cols.insert(collection.clone());
+                    cols.insert(collection.as_str());
                     if let Some(p) = pred {
                         inspect_pred(p, params);
                     }
                 }
                 Decl::Constraint(c) => {
-                    cols.insert(c.collection.clone());
+                    cols.insert(c.collection.as_str());
                     if let crate::constraints::ConstraintKind::ForeignKey { ref_collection, .. } =
                         &c.kind
                     {
-                        cols.insert(ref_collection.clone());
+                        cols.insert(ref_collection.as_str());
                     }
                 }
                 Decl::Rel { .. } | Decl::RelReverse { .. } | Decl::Owned { .. } => {}
@@ -3023,30 +3028,30 @@ fn inspect_stmt(
     }
 }
 
-fn inspect_query(
-    q: &Query,
-    cols: &mut BTreeSet<String>,
-    params: &mut BTreeSet<String>,
-    let_names: &BTreeSet<String>,
+fn inspect_query<'a>(
+    q: &'a Query,
+    cols: &mut BTreeSet<&'a str>,
+    params: &mut BTreeSet<&'a str>,
+    let_names: &BTreeSet<&'a str>,
 ) {
     match &q.source {
         Source::Collection(c) => {
-            if !let_names.contains(c) {
-                cols.insert(c.clone());
+            if !let_names.contains(c.as_str()) {
+                cols.insert(c.as_str());
             }
         }
         Source::Page(_) => {
-            cols.insert("docs".into());
+            cols.insert("docs");
         }
         Source::Catalog => {
-            cols.insert("catalog".into());
+            cols.insert("catalog");
         }
     }
     for step in &q.steps {
         match step {
             Step::Filter(p) => inspect_pred(p, params),
             Step::Join { collection, .. } => {
-                cols.insert(collection.clone());
+                cols.insert(collection.as_str());
             }
             Step::Union(rhs) => inspect_query(rhs, cols, params, let_names),
             _ => {}
@@ -3054,13 +3059,13 @@ fn inspect_query(
     }
 }
 
-fn inspect_record(rec: &Record, params: &mut BTreeSet<String>) {
+fn inspect_record<'a>(rec: &'a Record, params: &mut BTreeSet<&'a str>) {
     for (_, v) in &rec.fields {
         inspect_value(v, params);
     }
 }
 
-fn inspect_pred(pred: &Pred, params: &mut BTreeSet<String>) {
+fn inspect_pred<'a>(pred: &'a Pred, params: &mut BTreeSet<&'a str>) {
     match pred {
         Pred::And(a, b) | Pred::Or(a, b) => {
             inspect_pred(a, params);
@@ -3080,9 +3085,9 @@ fn inspect_pred(pred: &Pred, params: &mut BTreeSet<String>) {
     }
 }
 
-fn inspect_value(val: &Value, params: &mut BTreeSet<String>) {
+fn inspect_value<'a>(val: &'a Value, params: &mut BTreeSet<&'a str>) {
     if let Value::Param(p) = val {
-        params.insert(p.to_string());
+        params.insert(p.as_ref());
     }
 }
 
@@ -3093,7 +3098,7 @@ pub fn format_program_canonical(stmts: &[Stmt]) -> String {
         if i > 0 {
             out.push('\n');
         }
-        out.push_str(&format_stmt_canonical(stmt));
+        fmt_stmt_canon(&mut out, stmt);
     }
     out
 }
@@ -4010,12 +4015,14 @@ pub fn minimize_malformed_query(src: &str) -> String {
     let mut current = src.trim().to_string();
 
     // Pass 1: Line-level ddmin
-    let lines: Vec<String> = current.lines().map(str::to_string).collect();
-    if lines.len() > 1 {
-        let shrunk_lines = ddmin_units(&lines, "\n", &mut same_failure);
-        let joined = shrunk_lines.join("\n");
-        if joined.len() < current.len() {
-            current = joined;
+    {
+        let lines: Vec<&str> = current.lines().collect();
+        if lines.len() > 1 {
+            let shrunk_lines = ddmin_units(&lines, "\n", &mut same_failure);
+            let joined = shrunk_lines.join("\n");
+            if joined.len() < current.len() {
+                current = joined;
+            }
         }
     }
 
@@ -4063,23 +4070,29 @@ pub fn minimize_malformed_query(src: &str) -> String {
     }
 
     // Pass 3: Whitespace-separated token ddmin
-    let tokens: Vec<String> = split_shrink_tokens(&current);
-    if tokens.len() > 1 {
-        let shrunk_toks = ddmin_units(&tokens, " ", &mut same_failure);
-        let candidate = shrunk_toks.join(" ");
-        if candidate.len() < current.len() && (probe(&candidate) == Some(target_sig)) {
-            current = candidate;
+    let candidate_opt = {
+        let tokens: Vec<&str> = split_shrink_tokens(&current);
+        if tokens.len() > 1 {
+            let shrunk_toks = ddmin_units(&tokens, " ", &mut same_failure);
+            let candidate = shrunk_toks.join(" ");
+            (candidate.len() < current.len() && probe(&candidate) == Some(target_sig))
+                .then_some(candidate)
+        } else {
+            None
         }
+    };
+    if let Some(candidate) = candidate_opt {
+        current = candidate;
     }
 
     current
 }
 
-fn ddmin_units(
-    initial: &[String],
+fn ddmin_units<'a>(
+    initial: &[&'a str],
     sep: &str,
     test: &mut impl FnMut(&str) -> bool,
-) -> Vec<String> {
+) -> Vec<&'a str> {
     let mut units = initial.to_vec();
     let mut n = 2usize;
     while units.len() >= 2 {
@@ -4136,7 +4149,7 @@ fn ddmin_units(
     units
 }
 
-fn split_shrink_tokens(s: &str) -> Vec<String> {
+fn split_shrink_tokens(s: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut i = 0usize;
     let bytes = s.as_bytes();
@@ -4159,7 +4172,7 @@ fn split_shrink_tokens(s: &str) -> Vec<String> {
                 }
                 i += 1;
             }
-            out.push(s[start..i].to_string());
+            out.push(&s[start..i]);
             continue;
         }
         let start = i;
@@ -4174,7 +4187,7 @@ fn split_shrink_tokens(s: &str) -> Vec<String> {
                 i += ch.len_utf8();
             }
         }
-        out.push(s[start..i].to_string());
+        out.push(&s[start..i]);
     }
     out
 }

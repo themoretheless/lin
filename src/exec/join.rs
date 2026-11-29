@@ -1857,7 +1857,7 @@ fn partition_into(
                     _ => 16,
                 }
             }
-            let max_bytes = self.quotas.max_aggregate_bytes;
+            let max_bytes = self.quotas.effective_aggregate_bytes();
             let mut grouped: RecordBatch = match gs {
                 Step::Count { by: Some(by) } => {
                     let by_name = by.leaf()?;
@@ -2778,7 +2778,7 @@ fn partition_into(
         let Some(batch) = self.try_join_project_batch(&base_q, bindings, now) else {
             return Ok(None);
         };
-        let max_bytes = self.quotas.max_aggregate_bytes;
+        let max_bytes = self.quotas.effective_aggregate_bytes();
         let spill = self.quotas.spill_enabled;
         #[inline]
         fn key_cost(c: &Cell) -> usize {

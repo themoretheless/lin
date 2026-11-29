@@ -183,7 +183,7 @@ impl MaterializedSummarizeView {
         let rows = store.collections.get(&self.collection).unwrap_or(&empty_rows);
         let cur_epoch = store.collections.epoch();
         let cur_rewrite = store.collections.rewrite_epoch();
-        let max_bytes = quotas.max_aggregate_bytes;
+        let max_bytes = quotas.effective_aggregate_bytes();
 
         let mut rt = self.rt.lock().unwrap_or_else(|e| e.into_inner());
         let base_rows: Arc<[Row]> = if rt.partial.is_some()

@@ -150,6 +150,7 @@ pub use fts::FuzzySearchConfig;
 pub use security::{try_alloc_bytes, try_alloc_rows};
 pub use graph::GraphFmt;
 pub use plan::Plan;
+pub use stats::{PlanMemoryEstimate, estimate_plan_retained_bytes};
 pub use query::{BoundFilter, BoundQueryable, Col, FilterArg, IntoFieldList, MatchPath, Queryable};
 pub use row::{FromCell, FromRow, LinRow, ToCell, cell_get, cell_opt, map_rows};
 pub use scalars::{
@@ -253,4 +254,82 @@ pub fn explain_as(src: &str, graph: Option<GraphFmt>) -> Result<String, Error> {
 
 pub fn run(src: &str) -> Result<Handle, Error> {
     DEFAULT_DB.with_borrow_mut(|db| db.run(src))
+}
+
+/// Active compile/runtime Cargo feature flags for `lin` (`LIN-0014`).
+pub fn active_runtime_features() -> std::collections::BTreeMap<&'static str, bool> {
+    std::collections::BTreeMap::from([
+        ("derive", cfg!(feature = "derive")),
+        ("async", cfg!(feature = "async")),
+        ("gpu", cfg!(feature = "gpu")),
+        ("parallel", cfg!(feature = "parallel")),
+        ("compress-lz4", cfg!(feature = "compress-lz4")),
+        ("compress-zstd", cfg!(feature = "compress-zstd")),
+        ("compress-flate", cfg!(feature = "compress-flate")),
+        ("compress-wal", cfg!(feature = "compress-wal")),
+        ("embed-ollama", cfg!(feature = "embed-ollama")),
+        ("embed-onnx", cfg!(feature = "embed-onnx")),
+    ])
+}
+
+/// Capture `(steady_rss_bytes, peak_rss_bytes, cpu_time_ns)` for the current process (`LIN-0025`..`LIN-0027`).
+pub fn process_rusage_snapshot() -> (u64, u64, u64) {
+    #[cfg(unix)]
+    {
+        let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
+        let (peak_rss_bytes, cpu_time_ns) = if rc == 0 {
+            #[cfg(target_os = "macos")]
+            let peak = (usage.ru_maxrss.max(0)) as u64;
+            #[cfg(not(target_os = "macos"))]
+            let peak = (usage.ru_maxrss.max(0) as u64).saturating_mul(1024);
+
+            let user_ns = (usage.ru_utime.tv_sec.max(0) as u64)
+                .saturating_mul(1_000_000_000)
+                .saturating_add((usage.ru_utime.tv_usec.max(0) as u64).saturating_mul(1_000));
+            let sys_ns = (usage.ru_stime.tv_sec.max(0) as u64)
+                .saturating_mul(1_000_000_000)
+                .saturating_add((usage.ru_stime.tv_usec.max(0) as u64).saturating_mul(1_000));
+            (peak, user_ns.saturating_add(sys_ns))
+        } else {
+            (0, 0)
+        };
+        let steady_rss_bytes = read_current_rss_bytes().unwrap_or(peak_rss_bytes);
+        (
+            steady_rss_bytes,
+            peak_rss_bytes.max(steady_rss_bytes),
+            cpu_time_ns,
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        (0, 0, 0)
+    }
+}
+
+#[cfg(unix)]
+fn read_current_rss_bytes() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
+        let resident_pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if page_size > 0 {
+            return Some(resident_pages.saturating_mul(page_size as u64));
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let pid = std::process::id().to_string();
+        let out = std::process::Command::new("ps")
+            .args(["-o", "rss=", "-p", &pid])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let kib: u64 = String::from_utf8_lossy(&out.stdout).trim().parse().ok()?;
+        Some(kib.saturating_mul(1024))
+    }
 }

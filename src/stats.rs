@@ -1692,3 +1692,846 @@ fn value_as_f64(val: &Value) -> Option<f64> {
         _ => None,
     }
 }
+
+/// Estimated retained and streaming working-set memory for a compiled [`Plan`] (`LIN-0350`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanMemoryEstimate {
+    pub pipeline_breaker_bytes: usize,
+    pub streaming_working_bytes: usize,
+    pub peak_retained_bytes: usize,
+    pub is_pipeline_bounded: bool,
+}
+
+#[derive(Clone, Copy)]
+struct NodeMemoryState<'a> {
+    out_rows: usize,
+    avg_row_bytes: usize,
+    primary_col: Option<&'a str>,
+    breaker_bytes: usize,
+    streaming_bytes: usize,
+    peak_bytes: usize,
+    bounded: bool,
+}
+
+/// Estimate pipeline-breaker retained memory, streaming working-set memory, peak retained bytes,
+/// and pipeline memory boundedness for `plan` across scan, filter, sort, Top-K, hash-agg, join,
+/// window, and vector search operators (`LIN-0350`).
+pub fn estimate_plan_retained_bytes(
+    plan: &Plan,
+    stats: Option<&StatsCatalog>,
+) -> PlanMemoryEstimate {
+    let est = CostEstimator::default();
+    let state = estimate_node_memory(&plan.root, None, stats, &est);
+    let peak_retained_bytes = state
+        .peak_bytes
+        .max(state.breaker_bytes)
+        .max(state.streaming_bytes);
+    PlanMemoryEstimate {
+        pipeline_breaker_bytes: state.breaker_bytes,
+        streaming_working_bytes: state.streaming_bytes,
+        peak_retained_bytes,
+        is_pipeline_bounded: state.bounded,
+    }
+}
+
+fn parse_agg_by_fields(by: &str) -> Vec<&str> {
+    let trimmed = by.trim();
+    if trimmed.is_empty() || trimmed == "*" {
+        return Vec::new();
+    }
+    let inner = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    inner
+        .split(',')
+        .filter_map(|part| {
+            let p = part.trim();
+            if p.is_empty() {
+                return None;
+            }
+            let expr = p.split_once(':').map_or(p, |(_, rhs)| rhs.trim());
+            let field = if let Some(rest) = expr.strip_prefix("bin(") {
+                rest.split(',').next().unwrap_or(rest).trim()
+            } else {
+                expr
+            };
+            let leaf = field.rsplit('.').next().unwrap_or(field).trim();
+            (!leaf.is_empty()).then_some(leaf)
+        })
+        .collect()
+}
+
+fn parse_join_fk_keys(fk: &str) -> (&str, &str) {
+    if let Some((lhs, rhs)) = fk.split_once('→') {
+        let l_key = lhs.rsplit('.').next().unwrap_or(lhs).trim();
+        let r_key = if rhs.contains('.') {
+            rhs.rsplit('.').next().unwrap_or("id").trim()
+        } else {
+            "id"
+        };
+        (
+            if l_key.is_empty() { "id" } else { l_key },
+            if r_key.is_empty() { "id" } else { r_key },
+        )
+    } else {
+        ("id", "id")
+    }
+}
+
+fn estimate_table_row_shape(
+    collection: &str,
+    projected_cols: &[String],
+    stats: Option<&StatsCatalog>,
+) -> (usize, usize) {
+    const DEFAULT_ROWS: usize = 1_000;
+    const DEFAULT_ROW_BYTES: usize = 128;
+
+    let Some(ts) = stats.and_then(|s| s.inspect(collection)) else {
+        let col_bytes = if projected_cols.is_empty() {
+            DEFAULT_ROW_BYTES
+        } else {
+            let vec_bonus = if projected_cols.iter().any(|c| c == "embedding") {
+                512
+            } else {
+                0
+            };
+            projected_cols
+                .len()
+                .saturating_mul(32)
+                .saturating_add(vec_bonus)
+                .max(32)
+        };
+        return (DEFAULT_ROWS, col_bytes);
+    };
+
+    let base_bytes = ts.avg_row_bytes.max(32);
+    if projected_cols.is_empty() || ts.columns.is_empty() {
+        return (ts.row_count, base_bytes);
+    }
+    let total_cols = ts.columns.len().max(1);
+    let mut est_bytes = if projected_cols.len() >= total_cols {
+        base_bytes
+    } else {
+        ((base_bytes.saturating_mul(projected_cols.len())) / total_cols).max(32)
+    };
+    if projected_cols.iter().any(|c| c == "embedding")
+        && let Some(vs) = ts.columns.get("embedding").and_then(|c| c.vec_stats.as_ref())
+    {
+        est_bytes = est_bytes.max(vs.max_dim.saturating_mul(4).saturating_add(32));
+    }
+    (ts.row_count, est_bytes)
+}
+
+fn estimate_node_memory<'a>(
+    node: &'a Node,
+    downstream_limit: Option<usize>,
+    stats: Option<&StatsCatalog>,
+    est: &CostEstimator,
+) -> NodeMemoryState<'a> {
+    const STREAM_BATCH_ROWS: usize = 256;
+
+    match &node.kind {
+        NodeKind::Reduce { .. }
+        | NodeKind::Let { .. }
+        | NodeKind::Cas { .. }
+        | NodeKind::BatchCAS { .. } => {
+            if let Some(child) = node.children.first() {
+                estimate_node_memory(child, downstream_limit, stats, est)
+            } else {
+                NodeMemoryState {
+                    out_rows: 0,
+                    avg_row_bytes: 64,
+                    primary_col: None,
+                    breaker_bytes: 0,
+                    streaming_bytes: 64,
+                    peak_bytes: 64,
+                    bounded: true,
+                }
+            }
+        }
+        NodeKind::Seq | NodeKind::Split | NodeKind::Exchange => {
+            let mut out_rows = 0usize;
+            let mut avg_row_bytes = 64usize;
+            let mut breaker_bytes = 0usize;
+            let mut streaming_bytes = 64usize;
+            let mut peak_bytes = 64usize;
+            let mut bounded = true;
+            let mut primary_col = None;
+            for ch in &node.children {
+                let cs = estimate_node_memory(ch, downstream_limit, stats, est);
+                out_rows = cs.out_rows;
+                avg_row_bytes = cs.avg_row_bytes;
+                primary_col = cs.primary_col;
+                breaker_bytes = breaker_bytes.max(cs.breaker_bytes);
+                streaming_bytes = streaming_bytes.max(cs.streaming_bytes);
+                peak_bytes = peak_bytes.max(cs.peak_bytes);
+                bounded &= cs.bounded;
+            }
+            NodeMemoryState {
+                out_rows,
+                avg_row_bytes,
+                primary_col,
+                breaker_bytes,
+                streaming_bytes,
+                peak_bytes,
+                bounded,
+            }
+        }
+        NodeKind::Scan { collection, cols } => {
+            let (rows, avg_row_bytes) = estimate_table_row_shape(collection, cols, stats);
+            let out_rows = match downstream_limit {
+                Some(k) => rows.min(k),
+                None => rows,
+            };
+            let batch_rows = out_rows.min(STREAM_BATCH_ROWS);
+            let stream = if batch_rows == 0 {
+                64
+            } else {
+                batch_rows.saturating_mul(avg_row_bytes)
+            };
+            NodeMemoryState {
+                out_rows,
+                avg_row_bytes,
+                primary_col: Some(collection.as_str()),
+                breaker_bytes: 0,
+                streaming_bytes: stream,
+                peak_bytes: stream,
+                bounded: true,
+            }
+        }
+        NodeKind::Get { collection, .. } => {
+            let (table_rows, avg_row_bytes) = estimate_table_row_shape(collection, &[], stats);
+            let out_rows = usize::from(table_rows > 0 || stats.is_none());
+            let stream = avg_row_bytes.max(64);
+            NodeMemoryState {
+                out_rows,
+                avg_row_bytes,
+                primary_col: Some(collection.as_str()),
+                breaker_bytes: 0,
+                streaming_bytes: stream,
+                peak_bytes: stream,
+                bounded: true,
+            }
+        }
+        NodeKind::IndexSeek { collection, fields } => {
+            let (total_rows, avg_row_bytes) = estimate_table_row_shape(collection, &[], stats);
+            let seek_rows = if let Some(ts) = stats.and_then(|s| s.inspect(collection)) {
+                if total_rows == 0 {
+                    0
+                } else if let Some(first_f) = fields.first()
+                    && let Some(cs) = ts.columns.get(first_f)
+                {
+                    (total_rows / cs.distinct_estimate.max(1)).clamp(1, total_rows)
+                } else {
+                    (total_rows / 10).clamp(1, total_rows)
+                }
+            } else {
+                100
+            };
+            let out_rows = match downstream_limit {
+                Some(k) => seek_rows.min(k),
+                None => seek_rows,
+            };
+            let stream = out_rows
+                .min(STREAM_BATCH_ROWS)
+                .max(usize::from(out_rows > 0))
+                .saturating_mul(avg_row_bytes)
+                .max(64);
+            NodeMemoryState {
+                out_rows,
+                avg_row_bytes,
+                primary_col: Some(collection.as_str()),
+                breaker_bytes: 0,
+                streaming_bytes: stream,
+                peak_bytes: stream,
+                bounded: true,
+            }
+        }
+        NodeKind::FtsSeek {
+            collection, query, ..
+        } => {
+            let (total_rows, avg_row_bytes) = estimate_table_row_shape(collection, &[], stats);
+            let hit_rows = if let Some(ts) = stats.and_then(|s| s.inspect(collection)) {
+                let body_est = est.estimate_substring(ts, "body", query.len()).rows;
+                let title_est = est.estimate_substring(ts, "title", query.len()).rows;
+                body_est.max(title_est).min(total_rows)
+            } else {
+                (total_rows / 8).max(1)
+            };
+            let out_rows = match downstream_limit {
+                Some(k) => hit_rows.min(k),
+                None => hit_rows,
+            };
+            let stream = out_rows
+                .min(STREAM_BATCH_ROWS)
+                .saturating_mul(avg_row_bytes)
+                .saturating_add(hit_rows.min(1_024).saturating_mul(8))
+                .max(64);
+            NodeMemoryState {
+                out_rows,
+                avg_row_bytes,
+                primary_col: Some(collection.as_str()),
+                breaker_bytes: 0,
+                streaming_bytes: stream,
+                peak_bytes: stream,
+                bounded: true,
+            }
+        }
+        NodeKind::Filter { pred } => {
+            let Some(child) = node.children.first() else {
+                return NodeMemoryState {
+                    out_rows: 0,
+                    avg_row_bytes: 64,
+                    primary_col: None,
+                    breaker_bytes: 0,
+                    streaming_bytes: 64,
+                    peak_bytes: 64,
+                    bounded: true,
+                };
+            };
+            let cs = estimate_node_memory(child, None, stats, est);
+            let filtered_rows = if cs.out_rows == 0 {
+                0
+            } else if let Some(col_name) = cs.primary_col
+                && let Some(ts) = stats.and_then(|s| s.inspect(col_name))
+                && ts.row_count > 0
+                && let Ok(parsed) = crate::parse::parse_pred_src(pred)
+            {
+                let res = est.estimate_residual_filter(ts, &parsed);
+                let ratio = (res.rows as f64 / ts.row_count as f64).clamp(0.0, 1.0);
+                ((cs.out_rows as f64) * ratio).round() as usize
+            } else {
+                (cs.out_rows / 3).max(1)
+            };
+            let out_rows = match downstream_limit {
+                Some(k) => filtered_rows.min(k),
+                None => filtered_rows,
+            };
+            let local_stream = out_rows
+                .min(STREAM_BATCH_ROWS)
+                .saturating_mul(cs.avg_row_bytes)
+                .max(64);
+            let streaming_bytes = cs.streaming_bytes.max(local_stream);
+            NodeMemoryState {
+                out_rows,
+                avg_row_bytes: cs.avg_row_bytes,
+                primary_col: cs.primary_col,
+                breaker_bytes: cs.breaker_bytes,
+                streaming_bytes,
+                peak_bytes: cs.peak_bytes.max(streaming_bytes),
+                bounded: cs.bounded,
+            }
+        }
+        NodeKind::Project { fields } => {
+            let cs = node
+                .children
+                .first()
+                .map(|c| estimate_node_memory(c, downstream_limit, stats, est))
+                .unwrap_or(NodeMemoryState {
+                    out_rows: 0,
+                    avg_row_bytes: 64,
+                    primary_col: None,
+                    breaker_bytes: 0,
+                    streaming_bytes: 64,
+                    peak_bytes: 64,
+                    bounded: true,
+                });
+            let proj_bytes = fields
+                .len()
+                .max(1)
+                .saturating_mul(32)
+                .min(cs.avg_row_bytes)
+                .max(32);
+            NodeMemoryState {
+                avg_row_bytes: proj_bytes,
+                ..cs
+            }
+        }
+        NodeKind::Without { fields } => {
+            let cs = node
+                .children
+                .first()
+                .map(|c| estimate_node_memory(c, downstream_limit, stats, est))
+                .unwrap_or(NodeMemoryState {
+                    out_rows: 0,
+                    avg_row_bytes: 64,
+                    primary_col: None,
+                    breaker_bytes: 0,
+                    streaming_bytes: 64,
+                    peak_bytes: 64,
+                    bounded: true,
+                });
+            let drop_bytes = fields.len().saturating_mul(24);
+            let kept_bytes = cs.avg_row_bytes.saturating_sub(drop_bytes).max(32);
+            NodeMemoryState {
+                avg_row_bytes: kept_bytes,
+                ..cs
+            }
+        }
+        NodeKind::Skip { n } => {
+            let skip_n = (*n).max(0) as usize;
+            let child_limit = downstream_limit.map(|k| k.saturating_add(skip_n));
+            let cs = node
+                .children
+                .first()
+                .map(|c| estimate_node_memory(c, child_limit, stats, est))
+                .unwrap_or(NodeMemoryState {
+                    out_rows: 0,
+                    avg_row_bytes: 64,
+                    primary_col: None,
+                    breaker_bytes: 0,
+                    streaming_bytes: 64,
+                    peak_bytes: 64,
+                    bounded: true,
+                });
+            NodeMemoryState {
+                out_rows: cs.out_rows.saturating_sub(skip_n),
+                ..cs
+            }
+        }
+        NodeKind::Take { n, .. } => {
+            let take_limit = n.map(|v| v.max(0) as usize);
+            let merged_limit = match (downstream_limit, take_limit) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (None, Some(b)) => Some(b),
+                (Some(a), None) => Some(a),
+                (None, None) => None,
+            };
+            let cs = node
+                .children
+                .first()
+                .map(|c| estimate_node_memory(c, merged_limit, stats, est))
+                .unwrap_or(NodeMemoryState {
+                    out_rows: 0,
+                    avg_row_bytes: 64,
+                    primary_col: None,
+                    breaker_bytes: 0,
+                    streaming_bytes: 64,
+                    peak_bytes: 64,
+                    bounded: true,
+                });
+            let out_rows = match merged_limit {
+                Some(k) => cs.out_rows.min(k),
+                None => cs.out_rows,
+            };
+            NodeMemoryState { out_rows, ..cs }
+        }
+        NodeKind::Sort { .. } => {
+            let cs = node
+                .children
+                .first()
+                .map(|c| estimate_node_memory(c, None, stats, est))
+                .unwrap_or(NodeMemoryState {
+                    out_rows: 0,
+                    avg_row_bytes: 64,
+                    primary_col: None,
+                    breaker_bytes: 0,
+                    streaming_bytes: 64,
+                    peak_bytes: 64,
+                    bounded: true,
+                });
+            let sort_bytes = est.estimate_sort_bytes(cs.out_rows, cs.avg_row_bytes, downstream_limit);
+            let sort_bounded = downstream_limit.is_some();
+            let out_rows = match downstream_limit {
+                Some(k) => cs.out_rows.min(k),
+                None => cs.out_rows,
+            };
+            let breaker_bytes = cs.breaker_bytes.saturating_add(sort_bytes);
+            let stage_peak = sort_bytes.saturating_add(cs.streaming_bytes);
+            NodeMemoryState {
+                out_rows,
+                avg_row_bytes: cs.avg_row_bytes,
+                primary_col: cs.primary_col,
+                breaker_bytes,
+                streaming_bytes: cs.streaming_bytes,
+                peak_bytes: cs.peak_bytes.max(stage_peak).max(breaker_bytes),
+                bounded: cs.bounded && sort_bounded,
+            }
+        }
+        NodeKind::Agg { op, by } => {
+            let cs = node
+                .children
+                .first()
+                .map(|c| estimate_node_memory(c, None, stats, est))
+                .unwrap_or(NodeMemoryState {
+                    out_rows: 0,
+                    avg_row_bytes: 64,
+                    primary_col: None,
+                    breaker_bytes: 0,
+                    streaming_bytes: 64,
+                    peak_bytes: 64,
+                    bounded: true,
+                });
+            let group_fields = parse_agg_by_fields(by);
+            let has_exact_pct = op.contains("percentile");
+            let (groups, agg_bytes, agg_bounded, out_row_bytes) = if group_fields.is_empty() {
+                let base_acc = if has_exact_pct {
+                    cs.out_rows.saturating_mul(8).max(64)
+                } else if op.starts_with("arg_") {
+                    cs.avg_row_bytes.saturating_add(32)
+                } else {
+                    64
+                };
+                (usize::from(cs.out_rows > 0 || op == "count"), base_acc, !has_exact_pct, 48)
+            } else {
+                let est_groups = if cs.out_rows == 0 {
+                    0
+                } else if let Some(col_name) = cs.primary_col
+                    && let Some(ts) = stats.and_then(|s| s.inspect(col_name))
+                    && ts.row_count > 0
+                {
+                    est.estimate_agg_groups(ts, &group_fields)
+                        .min(cs.out_rows)
+                        .max(1)
+                } else {
+                    (cs.out_rows / 4).clamp(1, cs.out_rows)
+                };
+                let per_group = 64usize
+                    .saturating_add(group_fields.len().saturating_mul(24))
+                    .saturating_add(if op.starts_with("arg_") {
+                        cs.avg_row_bytes
+                    } else if has_exact_pct {
+                        (cs.out_rows / est_groups.max(1)).saturating_mul(8).max(32)
+                    } else {
+                        32
+                    });
+                let bytes = est_groups.saturating_mul(per_group);
+                let row_b = group_fields.len().saturating_mul(24).saturating_add(32);
+                (est_groups, bytes, false, row_b)
+            };
+            let out_rows = match downstream_limit {
+                Some(k) => groups.min(k),
+                None => groups,
+            };
+            let breaker_bytes = cs.breaker_bytes.saturating_add(agg_bytes);
+            let stage_peak = agg_bytes.saturating_add(cs.streaming_bytes);
+            NodeMemoryState {
+                out_rows,
+                avg_row_bytes: out_row_bytes,
+                primary_col: None,
+                breaker_bytes,
+                streaming_bytes: cs.streaming_bytes,
+                peak_bytes: cs.peak_bytes.max(stage_peak).max(breaker_bytes),
+                bounded: cs.bounded && agg_bounded,
+            }
+        }
+        NodeKind::Join { fk, .. } => {
+            let left = node
+                .children
+                .first()
+                .map(|c| estimate_node_memory(c, None, stats, est))
+                .unwrap_or(NodeMemoryState {
+                    out_rows: 0,
+                    avg_row_bytes: 64,
+                    primary_col: None,
+                    breaker_bytes: 0,
+                    streaming_bytes: 64,
+                    peak_bytes: 64,
+                    bounded: true,
+                });
+            let right = node
+                .children
+                .get(1)
+                .map(|c| estimate_node_memory(c, None, stats, est))
+                .unwrap_or(NodeMemoryState {
+                    out_rows: 100,
+                    avg_row_bytes: 96,
+                    primary_col: None,
+                    breaker_bytes: 0,
+                    streaming_bytes: 64,
+                    peak_bytes: 64,
+                    bounded: true,
+                });
+            let (l_key, r_key) = parse_join_fk_keys(fk);
+            let (joined_rows, build_bytes) = if let (Some(lc), Some(rc)) =
+                (left.primary_col, right.primary_col)
+                && let (Some(lts), Some(rts)) = (
+                    stats.and_then(|s| s.inspect(lc)),
+                    stats.and_then(|s| s.inspect(rc)),
+                )
+            {
+                let j = est.estimate_join(lts, rts, l_key, r_key);
+                let scale = if lts.row_count > 0 {
+                    (left.out_rows as f64 / lts.row_count as f64).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let scaled_out = ((j.output_rows as f64) * scale).round() as usize;
+                (
+                    scaled_out,
+                    j.build_bytes.max(right.out_rows.saturating_mul(24)),
+                )
+            } else {
+                let build = right
+                    .out_rows
+                    .saturating_mul(right.avg_row_bytes.max(64).saturating_add(24));
+                (left.out_rows, build)
+            };
+            let out_rows = match downstream_limit {
+                Some(k) => joined_rows.min(k),
+                None => joined_rows,
+            };
+            let merged_row_bytes = left.avg_row_bytes.saturating_add(right.avg_row_bytes);
+            let streaming_bytes = left.streaming_bytes.max(right.streaming_bytes);
+            let breaker_bytes = left
+                .breaker_bytes
+                .saturating_add(right.breaker_bytes)
+                .saturating_add(build_bytes);
+            let stage_peak = build_bytes.saturating_add(streaming_bytes);
+            NodeMemoryState {
+                out_rows,
+                avg_row_bytes: merged_row_bytes,
+                primary_col: left.primary_col,
+                breaker_bytes,
+                streaming_bytes,
+                peak_bytes: left
+                    .peak_bytes
+                    .max(right.peak_bytes)
+                    .max(stage_peak)
+                    .max(breaker_bytes),
+                bounded: false,
+            }
+        }
+        NodeKind::Window { by, frame, .. } => {
+            let cs = node
+                .children
+                .first()
+                .map(|c| estimate_node_memory(c, None, stats, est))
+                .unwrap_or(NodeMemoryState {
+                    out_rows: 0,
+                    avg_row_bytes: 64,
+                    primary_col: None,
+                    breaker_bytes: 0,
+                    streaming_bytes: 64,
+                    peak_bytes: 64,
+                    bounded: true,
+                });
+            let win_bytes = if cs.out_rows == 0 {
+                0
+            } else {
+                let per_row_meta = 32usize
+                    .saturating_add(by.len().saturating_mul(8))
+                    .saturating_add(usize::from(frame.is_some()).saturating_mul(16));
+                cs.out_rows
+                    .saturating_mul(cs.avg_row_bytes.max(32).saturating_add(per_row_meta))
+            };
+            let out_rows = match downstream_limit {
+                Some(k) => cs.out_rows.min(k),
+                None => cs.out_rows,
+            };
+            let breaker_bytes = cs.breaker_bytes.saturating_add(win_bytes);
+            let stage_peak = win_bytes.saturating_add(cs.streaming_bytes);
+            NodeMemoryState {
+                out_rows,
+                avg_row_bytes: cs.avg_row_bytes.saturating_add(16),
+                primary_col: cs.primary_col,
+                breaker_bytes,
+                streaming_bytes: cs.streaming_bytes,
+                peak_bytes: cs.peak_bytes.max(stage_peak).max(breaker_bytes),
+                bounded: false,
+            }
+        }
+        NodeKind::Search { mode, k, .. } => {
+            let k_usz = (*k).max(1) as usize;
+            let eff_k = downstream_limit.map_or(k_usz, |lim| k_usz.min(lim.max(1)));
+            let cs = node
+                .children
+                .first()
+                .map(|c| estimate_node_memory(c, None, stats, est))
+                .unwrap_or(NodeMemoryState {
+                    out_rows: k_usz,
+                    avg_row_bytes: 128,
+                    primary_col: None,
+                    breaker_bytes: 0,
+                    streaming_bytes: 128,
+                    peak_bytes: 128,
+                    bounded: true,
+                });
+            let kept = cs.out_rows.min(eff_k);
+            let query_vec_bytes = match mode {
+                crate::ast::SearchMode::Vec | crate::ast::SearchMode::Hybrid => 1_536,
+                crate::ast::SearchMode::Lex => 256,
+            };
+            let heap_bytes = kept
+                .saturating_mul(cs.avg_row_bytes.max(32).saturating_add(24))
+                .saturating_add(query_vec_bytes);
+            let breaker_bytes = cs.breaker_bytes.saturating_add(heap_bytes);
+            let stage_peak = heap_bytes.saturating_add(cs.streaming_bytes);
+            NodeMemoryState {
+                out_rows: kept,
+                avg_row_bytes: cs.avg_row_bytes,
+                primary_col: cs.primary_col,
+                breaker_bytes,
+                streaming_bytes: cs.streaming_bytes,
+                peak_bytes: cs.peak_bytes.max(stage_peak).max(breaker_bytes),
+                bounded: cs.bounded,
+            }
+        }
+        NodeKind::Rrf { k } => {
+            let k_usz = (*k).max(1) as usize;
+            let mut breaker_bytes = 0usize;
+            let mut streaming_bytes = 64usize;
+            let mut peak_bytes = 64usize;
+            let mut avg_row_bytes = 128usize;
+            let mut primary_col = None;
+            let mut bounded = true;
+            let mut child_rows = 0usize;
+            for ch in &node.children {
+                let cs = estimate_node_memory(ch, Some(k_usz), stats, est);
+                child_rows = child_rows.saturating_add(cs.out_rows);
+                avg_row_bytes = cs.avg_row_bytes;
+                primary_col = cs.primary_col.or(primary_col);
+                breaker_bytes = breaker_bytes.saturating_add(cs.breaker_bytes);
+                streaming_bytes = streaming_bytes.max(cs.streaming_bytes);
+                peak_bytes = peak_bytes.max(cs.peak_bytes);
+                bounded &= cs.bounded;
+            }
+            let rrf_table_bytes = child_rows.min(k_usz.saturating_mul(2)).saturating_mul(96);
+            breaker_bytes = breaker_bytes.saturating_add(rrf_table_bytes);
+            let out_rows = child_rows.min(downstream_limit.map_or(k_usz, |l| k_usz.min(l)));
+            NodeMemoryState {
+                out_rows,
+                avg_row_bytes,
+                primary_col,
+                breaker_bytes,
+                streaming_bytes,
+                peak_bytes: peak_bytes
+                    .max(rrf_table_bytes.saturating_add(streaming_bytes))
+                    .max(breaker_bytes),
+                bounded,
+            }
+        }
+        NodeKind::Hop { depth, cap, .. } | NodeKind::Graph { depth, cap, .. } => {
+            let cap_usz = (*cap).max(1) as usize;
+            let cs = node
+                .children
+                .first()
+                .map(|c| estimate_node_memory(c, None, stats, est))
+                .unwrap_or(NodeMemoryState {
+                    out_rows: 1,
+                    avg_row_bytes: 96,
+                    primary_col: None,
+                    breaker_bytes: 0,
+                    streaming_bytes: 96,
+                    peak_bytes: 96,
+                    bounded: true,
+                });
+            let exp = est.estimate_graph_expansion(
+                cs.out_rows.max(1),
+                4.0,
+                (*depth).max(1) as usize,
+                cap_usz,
+            );
+            let frontier_bytes = exp.rows.max(1).min(cap_usz).saturating_mul(96);
+            let breaker_bytes = cs.breaker_bytes.saturating_add(frontier_bytes);
+            NodeMemoryState {
+                out_rows: downstream_limit.map_or(exp.rows, |l| exp.rows.min(l)),
+                avg_row_bytes: cs.avg_row_bytes,
+                primary_col: cs.primary_col,
+                breaker_bytes,
+                streaming_bytes: cs.streaming_bytes,
+                peak_bytes: cs
+                    .peak_bytes
+                    .max(frontier_bytes.saturating_add(cs.streaming_bytes))
+                    .max(breaker_bytes),
+                bounded: cs.bounded,
+            }
+        }
+        NodeKind::Match { hops, cap, .. } => {
+            let cap_usz = (*cap).max(1) as usize;
+            let cs = node
+                .children
+                .first()
+                .map(|c| estimate_node_memory(c, None, stats, est))
+                .unwrap_or(NodeMemoryState {
+                    out_rows: 1,
+                    avg_row_bytes: 96,
+                    primary_col: None,
+                    breaker_bytes: 0,
+                    streaming_bytes: 96,
+                    peak_bytes: 96,
+                    bounded: true,
+                });
+            let exp = est.estimate_graph_expansion(cs.out_rows.max(1), 4.0, hops.len().max(1), cap_usz);
+            let frontier_bytes = exp.rows.max(1).min(cap_usz).saturating_mul(128);
+            let breaker_bytes = cs.breaker_bytes.saturating_add(frontier_bytes);
+            NodeMemoryState {
+                out_rows: downstream_limit.map_or(exp.rows, |l| exp.rows.min(l)),
+                avg_row_bytes: cs.avg_row_bytes.saturating_add(hops.len().saturating_mul(32)),
+                primary_col: cs.primary_col,
+                breaker_bytes,
+                streaming_bytes: cs.streaming_bytes,
+                peak_bytes: cs
+                    .peak_bytes
+                    .max(frontier_bytes.saturating_add(cs.streaming_bytes))
+                    .max(breaker_bytes),
+                bounded: cs.bounded,
+            }
+        }
+        NodeKind::Union => {
+            let mut out_rows = 0usize;
+            let mut avg_row_bytes = 64usize;
+            let mut breaker_bytes = 0usize;
+            let mut streaming_bytes = 64usize;
+            let mut peak_bytes = 64usize;
+            let mut bounded = true;
+            for ch in &node.children {
+                let cs = estimate_node_memory(ch, downstream_limit, stats, est);
+                out_rows = out_rows.saturating_add(cs.out_rows);
+                avg_row_bytes = avg_row_bytes.max(cs.avg_row_bytes);
+                breaker_bytes = breaker_bytes.saturating_add(cs.breaker_bytes);
+                streaming_bytes = streaming_bytes.max(cs.streaming_bytes);
+                peak_bytes = peak_bytes.max(cs.peak_bytes);
+                bounded &= cs.bounded;
+            }
+            if let Some(lim) = downstream_limit {
+                out_rows = out_rows.min(lim);
+            }
+            NodeMemoryState {
+                out_rows,
+                avg_row_bytes,
+                primary_col: None,
+                breaker_bytes,
+                streaming_bytes,
+                peak_bytes: peak_bytes.max(breaker_bytes).max(streaming_bytes),
+                bounded,
+            }
+        }
+        NodeKind::InsertPack { n, .. } | NodeKind::Append { n, .. } => {
+            let stream = (*n).min(STREAM_BATCH_ROWS).max(1).saturating_mul(128);
+            let breaker = if *n > STREAM_BATCH_ROWS {
+                n.saturating_mul(128)
+            } else {
+                0
+            };
+            NodeMemoryState {
+                out_rows: *n,
+                avg_row_bytes: 128,
+                primary_col: None,
+                breaker_bytes: breaker,
+                streaming_bytes: stream,
+                peak_bytes: stream.max(breaker),
+                bounded: *n <= STREAM_BATCH_ROWS,
+            }
+        }
+        NodeKind::Delete { .. }
+        | NodeKind::DeleteEdge { .. }
+        | NodeKind::Schema { .. }
+        | NodeKind::Reembed { .. } => {
+            if let Some(child) = node.children.first() {
+                estimate_node_memory(child, downstream_limit, stats, est)
+            } else {
+                NodeMemoryState {
+                    out_rows: 0,
+                    avg_row_bytes: 64,
+                    primary_col: None,
+                    breaker_bytes: 0,
+                    streaming_bytes: 64,
+                    peak_bytes: 64,
+                    bounded: true,
+                }
+            }
+        }
+    }
+}

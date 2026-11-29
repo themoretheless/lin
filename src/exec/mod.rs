@@ -300,6 +300,7 @@ pub struct Quotas {
     pub max_journal_bytes: usize,
     pub max_tx_mutations: usize,
     pub spill_enabled: bool,
+    pub max_query_alloc_bytes: Option<usize>,
 }
 
 impl Default for Quotas {
@@ -320,6 +321,24 @@ impl Default for Quotas {
             max_journal_bytes: 128 * 1024 * 1024,
             max_tx_mutations: 100_000,
             spill_enabled: false,
+            max_query_alloc_bytes: None,
+        }
+    }
+}
+
+impl Quotas {
+    /// Set a per-query working-set / materialization allocation budget in bytes (`LIN-0349`).
+    #[inline]
+    pub const fn with_max_query_alloc_bytes(mut self, bytes: usize) -> Self {
+        self.max_query_alloc_bytes = Some(bytes);
+        self
+    }
+
+    #[inline]
+    pub(crate) fn effective_aggregate_bytes(&self) -> usize {
+        match self.max_query_alloc_bytes {
+            Some(budget) => self.max_aggregate_bytes.min(budget),
+            None => self.max_aggregate_bytes,
         }
     }
 }
@@ -4473,7 +4492,7 @@ impl Db {
         #[cfg(not(feature = "gpu"))]
         let has_gpu_agg = false;
 
-        if !has_gpu_agg && let Some(agg) = agg_plan {
+        if !has_gpu_agg && self.quotas.max_query_alloc_bytes.is_none() && let Some(agg) = agg_plan {
             let t0 = Instant::now();
             let now = if agg.needs_now { now_ms() } else { 0 };
             let rows = self.execute_agg_plan(agg, now)?;
@@ -4735,17 +4754,20 @@ impl Db {
         if prepared.writes {
             return Err(Error::runtime("run_batch is read-only"));
         }
-        if prepared.stmts.len() == 1
+        if self.quotas.max_query_alloc_bytes.is_none()
+            && prepared.stmts.len() == 1
             && let Stmt::Query(q) = &prepared.stmts[0]
             && let Some(batch) = self.try_columnar_query_batch(q)
         {
             return Ok(batch);
         }
         let h = self.run_prepared(prepared)?;
-        Ok(match &prepared.stmts[..] {
+        let batch = match &prepared.stmts[..] {
             [Stmt::Query(q)] => rows_to_query_batch(&h.rows, q),
             _ => rows_to_rough_batch(&h.rows),
-        })
+        };
+        self.check_batch_alloc_quota(&batch)?;
+        Ok(batch)
     }
 
     pub fn run_batch(&mut self, src: &str) -> Result<RecordBatch, Error> {
@@ -4763,13 +4785,17 @@ impl Db {
         if prepared.writes {
             return Err(Error::runtime("read-only snapshot: writes not allowed"));
         }
-        if let Some(h) = self.try_fast_docs_id_title_get(prepared) {
+        if self.quotas.max_query_alloc_bytes.is_none()
+            && let Some(h) = self.try_fast_docs_id_title_get(prepared)
+        {
             return Ok(h);
         }
         if let Some(pgr) = &prepared.point_graph
             && let Some(res) = self.execute_point_graph(pgr, &prepared.plan, true)
         {
-            return res;
+            let h = res?;
+            self.check_output_quota(&h.rows)?;
+            return Ok(h);
         }
         if let Some(pg) = &prepared.point_get {
             let row = self.execute_point_get(pg);
@@ -4777,6 +4803,7 @@ impl Db {
                 Some(r) => (crate::store::wrap_single_row_vec(r), 1),
                 None => (Vec::new(), 0),
             };
+            self.check_output_quota(&rows)?;
             return Ok(Handle {
                 plan: Arc::clone(&prepared.plan),
                 rows,
@@ -4815,7 +4842,10 @@ impl Db {
         #[cfg(not(feature = "gpu"))]
         let has_gpu_agg = false;
 
-        if !has_gpu_agg && let Some(agg) = &prepared.agg_plan {
+        if !has_gpu_agg
+            && self.quotas.max_query_alloc_bytes.is_none()
+            && let Some(agg) = &prepared.agg_plan
+        {
             let t0 = Instant::now();
             let now = if agg.needs_now { now_ms() } else { 0 };
             let rows = self.execute_agg_plan(agg, now)?;
@@ -4859,10 +4889,59 @@ impl Db {
     }
 
     #[inline]
+    pub(crate) fn check_query_alloc_bytes(
+        &self,
+        bytes: usize,
+        context: &str,
+    ) -> Result<(), Error> {
+        if let Some(budget) = self.quotas.max_query_alloc_bytes
+            && bytes > budget
+        {
+            return Err(Error::resource_limit(format!(
+                "query {context} allocation bytes {bytes} exceeds max_query_alloc_bytes quota {budget}"
+            )));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn check_query_alloc_rows(
+        &self,
+        rows: &[Row],
+        extra_bytes: usize,
+        context: &str,
+    ) -> Result<(), Error> {
+        if let Some(budget) = self.quotas.max_query_alloc_bytes {
+            let row_bytes = rows.iter().map(crate::store::row_byte_size).sum::<usize>();
+            let total = row_bytes.saturating_add(extra_bytes);
+            if total > budget {
+                return Err(Error::resource_limit(format!(
+                    "query {context} allocation bytes {total} exceeds max_query_alloc_bytes quota {budget}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn check_batch_alloc_quota(&self, batch: &RecordBatch) -> Result<(), Error> {
+        if let Some(budget) = self.quotas.max_query_alloc_bytes {
+            let bytes = batch.byte_size();
+            if bytes > budget {
+                return Err(Error::resource_limit(format!(
+                    "query batch materialization bytes {bytes} exceeds max_query_alloc_bytes quota {budget}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
     pub(crate) fn check_output_quota(&self, rows: &[Row]) -> Result<(), Error> {
         if rows.is_empty() {
             return Ok(());
         }
+        self.check_query_alloc_rows(rows, 0, "materialization")?;
         let max_bytes = self.quotas.max_output_bytes;
         if rows.len() > 256 && max_bytes >= 64 * 1024 * 1024 {
             let sample_n = 32usize;
@@ -4877,7 +4956,7 @@ impl Db {
         }
         let out_bytes = rows.iter().map(crate::store::row_byte_size).sum::<usize>();
         if out_bytes > max_bytes {
-            return Err(Error::runtime(format!(
+            return Err(Error::resource_limit(format!(
                 "query output bytes {} exceeds max_output_bytes quota {}",
                 out_bytes, max_bytes
             )));
@@ -6804,6 +6883,7 @@ impl Db {
             0
         };
 
+        let has_alloc_budget = self.quotas.max_query_alloc_bytes.is_some();
         let gpu_filter = self.uses_gpu_filter(q)
             || self.uses_gpu_count(q)
             || self.uses_gpu_join(q)
@@ -6811,42 +6891,53 @@ impl Db {
             || self.uses_gpu_graph(q);
         if !gpu_filter {
             if bindings.is_empty() && let Some(rows) = self.ordered_index_top_k(q, now) {
+                self.check_query_alloc_rows(&rows, 0, "ordered_index_top_k")?;
                 return Ok(rows);
             }
             if let Some(rows) = self.try_point_get(q) {
+                self.check_query_alloc_rows(&rows, 0, "point_get")?;
                 return Ok(rows);
             }
             if let Some(rows) = self.try_filter_count(q, bindings, now) {
+                self.check_query_alloc_rows(&rows, 0, "filter_count")?;
                 return Ok(rows);
             }
-            if let Some(rows) = self.try_agg(q, bindings, now)? {
-                return Ok(rows);
-            }
-            if bindings.is_empty()
-                && let Some(rows) = self.try_materialized_view_query(q, allow_implicit_take)?
+            if has_alloc_budget
+                && let Some(rows) =
+                    self.try_streaming_sort_top_k(q, bindings, now, allow_implicit_take)?
             {
                 return Ok(rows);
             }
-            if let Some(rows) = self.try_summarize_fast(q, bindings, now)? {
-                return Ok(rows);
-            }
-            if let Some(rows) = self.try_filter_project(q, bindings, now) {
-                return Ok(rows);
-            }
-            if let Some(rows) = self.try_fts_search(q, bindings)? {
-                return Ok(rows);
-            }
-            if let Some(rows) = self.try_join_project(q, bindings, now) {
-                return Ok(rows);
-            }
-            if let Some(rows) = self.try_join_agg(q, bindings, now)? {
-                return Ok(rows);
-            }
-            if let Some(rows) = self.try_window_project(q, bindings, now) {
-                return Ok(rows);
-            }
-            if let Some(batch) = self.try_sort_project_batch(q, bindings, now) {
-                return Ok(batch.into_rows());
+            if !has_alloc_budget {
+                if let Some(rows) = self.try_agg(q, bindings, now)? {
+                    return Ok(rows);
+                }
+                if bindings.is_empty()
+                    && let Some(rows) = self.try_materialized_view_query(q, allow_implicit_take)?
+                {
+                    return Ok(rows);
+                }
+                if let Some(rows) = self.try_summarize_fast(q, bindings, now)? {
+                    return Ok(rows);
+                }
+                if let Some(rows) = self.try_filter_project(q, bindings, now) {
+                    return Ok(rows);
+                }
+                if let Some(rows) = self.try_fts_search(q, bindings)? {
+                    return Ok(rows);
+                }
+                if let Some(rows) = self.try_join_project(q, bindings, now) {
+                    return Ok(rows);
+                }
+                if let Some(rows) = self.try_join_agg(q, bindings, now)? {
+                    return Ok(rows);
+                }
+                if let Some(rows) = self.try_window_project(q, bindings, now) {
+                    return Ok(rows);
+                }
+                if let Some(batch) = self.try_sort_project_batch(q, bindings, now) {
+                    return Ok(batch.into_rows());
+                }
             }
         }
 
@@ -7098,6 +7189,26 @@ impl Db {
                 work, self.quotas.max_execution_work
             )));
         }
+        // When the query consists solely of streaming `Filter`/`Count`/`Sum`/`Min`/`Max`/`Avg`/`Summarize`
+        // over an in-memory collection without materializing rows downstream, only check post-step working set;
+        // otherwise check initial scan working-set allocation immediately.
+        let pure_single_agg_tail = q.steps.first().is_some_and(|s| {
+            matches!(
+                s,
+                Step::Count { .. }
+                    | Step::Sum { .. }
+                    | Step::Min { .. }
+                    | Step::Max { .. }
+                    | Step::Avg { .. }
+                    | Step::Summarize { .. }
+                    | Step::ArgExtremum { .. }
+            )
+        });
+        if has_alloc_budget && !pure_single_agg_tail {
+            self.check_query_alloc_rows(&rows, 0, "scan")?;
+        }
+
+        let eff_agg_bytes = self.quotas.effective_aggregate_bytes();
 
         for (step_idx, step) in q.steps.iter().enumerate() {
             check_active_query_guard()?;
@@ -7129,31 +7240,66 @@ impl Db {
                         continue;
                     }
                     rows = project_owned(rows, fields);
+                    if has_alloc_budget {
+                        self.check_query_alloc_rows(&rows, 0, "project")?;
+                    }
                 }
                 Step::Without(fields) => {
                     rows = without_rows(rows, fields);
+                    if has_alloc_budget {
+                        self.check_query_alloc_rows(&rows, 0, "without")?;
+                    }
                 }
                 Step::Join {
                     left,
                     collection,
                     on,
                 } => {
+                    if has_alloc_budget && !rows.is_empty() {
+                        let right_rows = self.store.collection(collection);
+                        if !right_rows.is_empty() {
+                            let sample_n = right_rows.len().min(16);
+                            let avg_r = right_rows[..sample_n]
+                                .iter()
+                                .map(crate::store::row_byte_size)
+                                .sum::<usize>()
+                                / sample_n;
+                            let build_est =
+                                right_rows.len().min(rows.len().saturating_mul(4)).saturating_mul(avg_r.max(24));
+                            self.check_query_alloc_rows(&rows, build_est, "join")?;
+                        }
+                    }
                     #[cfg(feature = "gpu")]
                     if self.gpu.is_some() {
                         rows = self.gpu_join_rows(&primary, rows, collection, on, *left)?;
+                        if has_alloc_budget {
+                            self.check_query_alloc_rows(&rows, 0, "join")?;
+                        }
                         continue;
                     }
                     rows = self.join_rows(&primary, rows, collection, on, *left)?;
+                    if has_alloc_budget {
+                        self.check_query_alloc_rows(&rows, 0, "join")?;
+                    }
                 }
                 Step::Hop { rel, depth } => {
                     rows = self.hop(&primary, &rows, rel, depth.unwrap_or(1))?;
+                    if has_alloc_budget {
+                        self.check_query_alloc_rows(&rows, 0, "hop")?;
+                    }
                 }
                 Step::Graph { rel, depth } => {
                     rows = self.graph_edges(&rows, rel, depth.unwrap_or(1))?;
                     primary = Cow::Borrowed("edges");
+                    if has_alloc_budget {
+                        self.check_query_alloc_rows(&rows, 0, "graph")?;
+                    }
                 }
                 Step::Match { start, hops } => {
                     rows = self.match_path(&primary, rows, start.as_deref(), hops)?;
+                    if has_alloc_budget {
+                        self.check_query_alloc_rows(&rows, 0, "match")?;
+                    }
                 }
                 Step::Search { mode, query } => {
                     if matches!(mode, crate::ast::SearchMode::Vec)
@@ -7172,6 +7318,9 @@ impl Db {
                     } else {
                         rows = self.search_rows(&rows, *mode, query)?;
                     }
+                    if has_alloc_budget {
+                        self.check_query_alloc_rows(&rows, 0, "search")?;
+                    }
                 }
                 Step::Count { by } => {
                     implicit_take = false;
@@ -7180,18 +7329,19 @@ impl Db {
                     if let Some(result) = self.gpu_count_rows(&rows, by.as_ref())? {
                         rows = result;
                         primary = Cow::Borrowed("");
+                        if has_alloc_budget {
+                            self.check_query_alloc_rows(&rows, 0, "count")?;
+                        }
                         continue;
                     }
                     rows = match by {
-                        Some(by) => agg_count(
-                            &rows,
-                            by,
-                            self.quotas.max_aggregate_bytes,
-                            self.quotas.spill_enabled,
-                        )?,
+                        Some(by) => agg_count(&rows, by, eff_agg_bytes, self.quotas.spill_enabled)?,
                         None => vec![hits_row(rows.len() as i64)],
                     };
                     primary = Cow::Borrowed("");
+                    if has_alloc_budget {
+                        self.check_query_alloc_rows(&rows, 0, "count")?;
+                    }
                 }
                 Step::Sum { field, by } => {
                     implicit_take = false;
@@ -7200,16 +7350,22 @@ impl Db {
                     if let Some(result) = self.gpu_sum_rows(&rows, field, by.as_ref())? {
                         rows = result;
                         primary = Cow::Borrowed("");
+                        if has_alloc_budget {
+                            self.check_query_alloc_rows(&rows, 0, "sum")?;
+                        }
                         continue;
                     }
                     rows = agg_sum(
                         &rows,
                         field,
                         by.as_ref(),
-                        self.quotas.max_aggregate_bytes,
+                        eff_agg_bytes,
                         self.quotas.spill_enabled,
                     )?;
                     primary = Cow::Borrowed("");
+                    if has_alloc_budget {
+                        self.check_query_alloc_rows(&rows, 0, "sum")?;
+                    }
                 }
                 Step::Min { field, by } => {
                     implicit_take = false;
@@ -7218,10 +7374,13 @@ impl Db {
                         &rows,
                         field,
                         by.as_ref(),
-                        self.quotas.max_aggregate_bytes,
+                        eff_agg_bytes,
                         self.quotas.spill_enabled,
                     )?;
                     primary = Cow::Borrowed("");
+                    if has_alloc_budget {
+                        self.check_query_alloc_rows(&rows, 0, "min")?;
+                    }
                 }
                 Step::Max { field, by } => {
                     implicit_take = false;
@@ -7230,10 +7389,13 @@ impl Db {
                         &rows,
                         field,
                         by.as_ref(),
-                        self.quotas.max_aggregate_bytes,
+                        eff_agg_bytes,
                         self.quotas.spill_enabled,
                     )?;
                     primary = Cow::Borrowed("");
+                    if has_alloc_budget {
+                        self.check_query_alloc_rows(&rows, 0, "max")?;
+                    }
                 }
                 Step::Avg { field, by } => {
                     implicit_take = false;
@@ -7242,10 +7404,13 @@ impl Db {
                         &rows,
                         field,
                         by.as_ref(),
-                        self.quotas.max_aggregate_bytes,
+                        eff_agg_bytes,
                         self.quotas.spill_enabled,
                     )?;
                     primary = Cow::Borrowed("");
+                    if has_alloc_budget {
+                        self.check_query_alloc_rows(&rows, 0, "avg")?;
+                    }
                 }
                 Step::Summarize { specs, by } => {
                     implicit_take = false;
@@ -7259,9 +7424,12 @@ impl Db {
                         specs,
                         by,
                         &sum_f64_flags,
-                        self.quotas.max_aggregate_bytes,
+                        eff_agg_bytes,
                     )?;
                     primary = Cow::Borrowed("");
+                    if has_alloc_budget {
+                        self.check_query_alloc_rows(&rows, 0, "summarize")?;
+                    }
                 }
                 Step::ArgExtremum { is_max, order, by } => {
                     implicit_take = false;
@@ -7273,12 +7441,22 @@ impl Db {
                         *is_max,
                         order,
                         by,
-                        self.quotas.max_aggregate_bytes,
+                        eff_agg_bytes,
                     )?;
+                    if has_alloc_budget {
+                        self.check_query_alloc_rows(&rows, 0, "arg_extremum")?;
+                    }
                 }
                 Step::Sort { field, desc } => {
                     #[cfg(feature = "gpu")]
                     if let Some(gpu) = &self.gpu {
+                        if has_alloc_budget {
+                            self.check_query_alloc_rows(
+                                &rows,
+                                rows.len().saturating_mul(24),
+                                "sort",
+                            )?;
+                        }
                         let key = field.as_str();
                         let cells: Vec<&Cell> = rows
                             .iter()
@@ -7328,6 +7506,14 @@ impl Db {
                     } else {
                         None
                     };
+                    if has_alloc_budget {
+                        let retained = top_k.map_or(rows.len(), |k| rows.len().min(k));
+                        self.check_query_alloc_rows(
+                            &rows,
+                            retained.saturating_mul(24),
+                            "sort",
+                        )?;
+                    }
                     sort_rows_top_k(&mut rows, field, *desc, top_k);
                 }
                 Step::Window {
@@ -7338,6 +7524,13 @@ impl Db {
                     frame,
                     as_field,
                 } => {
+                    if has_alloc_budget {
+                        self.check_query_alloc_rows(
+                            &rows,
+                            rows.len().saturating_mul(32),
+                            "window",
+                        )?;
+                    }
                     rows = eval_window(
                         rows,
                         func,
@@ -7347,6 +7540,9 @@ impl Db {
                         frame.as_ref(),
                         as_field,
                     );
+                    if has_alloc_budget {
+                        self.check_query_alloc_rows(&rows, 0, "window")?;
+                    }
                 }
                 Step::Skip { n } => {
                     let n = (*n).max(0) as usize;
@@ -7368,6 +7564,9 @@ impl Db {
                 Step::Union(rhs) => {
                     let mut right = self.exec_query_lim(rhs, bindings, false)?;
                     rows.append(&mut right);
+                    if has_alloc_budget {
+                        self.check_query_alloc_rows(&rows, 0, "union")?;
+                    }
                 }
             }
         }
@@ -7376,6 +7575,183 @@ impl Db {
             rows.truncate(50);
         }
         Ok(rows)
+    }
+
+    /// Bounded-memory streaming `Top-K` execution for `[Filter*] -> Sort -> [Project/Without/Skip]* -> Take(k)`
+    /// over an in-memory collection (`LIN-0349`, `LIN-0350`). Retains at most `skip + k` rows
+    /// instead of cloning the full source collection.
+    fn try_streaming_sort_top_k(
+        &self,
+        q: &Query,
+        bindings: &BTreeMap<String, Vec<Row>>,
+        now: i64,
+        allow_implicit_take: bool,
+    ) -> Result<Option<Vec<Row>>, Error> {
+        let Source::Collection(name) = &q.source else {
+            return Ok(None);
+        };
+        if bindings.contains_key(name)
+            || self.store.is_disk_backed(name)
+            || (name == "docs" && self.store.has_deferred_doc_ops())
+            || (name == "facts" && self.store.facts_rows_stale)
+        {
+            return Ok(None);
+        }
+        let Some(sort_idx) = q.steps.iter().position(|s| matches!(s, Step::Sort { .. })) else {
+            return Ok(None);
+        };
+        if !q.steps[..sort_idx]
+            .iter()
+            .all(|s| matches!(s, Step::Filter(_)))
+        {
+            return Ok(None);
+        }
+        let Step::Sort { field, desc } = &q.steps[sort_idx] else {
+            return Ok(None);
+        };
+        let tail = &q.steps[sort_idx + 1..];
+        if !tail.iter().all(|s| {
+            matches!(
+                s,
+                Step::Project(_) | Step::Without(_) | Step::Skip { .. } | Step::Take { .. }
+            )
+        }) {
+            return Ok(None);
+        }
+        let mut total_skip = 0usize;
+        let mut explicit_take: Option<Option<usize>> = None;
+        for s in tail {
+            match s {
+                Step::Skip { n } if explicit_take.is_none() => {
+                    total_skip = total_skip.saturating_add((*n).max(0) as usize);
+                }
+                Step::Take { n: Some(k) } => {
+                    let k = (*k).max(0) as usize;
+                    explicit_take = Some(Some(match explicit_take {
+                        Some(Some(prev)) => prev.min(k),
+                        _ => k,
+                    }));
+                }
+                Step::Take { n: None } => {
+                    explicit_take = Some(None);
+                }
+                _ => {}
+            }
+        }
+        let keep_k = match explicit_take {
+            Some(Some(k)) => total_skip.saturating_add(k),
+            Some(None) => return Ok(None), // `take all` is an unbounded sort
+            None if allow_implicit_take => total_skip.saturating_add(50),
+            None => return Ok(None),
+        };
+        let col = self.store.collection(name);
+        if col.len() > self.quotas.max_execution_work {
+            return Err(Error::runtime(format!(
+                "query execution work {} exceeds max_execution_work quota {}",
+                col.len(),
+                self.quotas.max_execution_work
+            )));
+        }
+        if keep_k == 0 || col.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+
+        let mut filter_slots: Vec<eval::PredSlots> = q.steps[..sort_idx]
+            .iter()
+            .filter_map(|s| match s {
+                Step::Filter(p) => Some(eval::PredSlots::new(p)),
+                _ => None,
+            })
+            .collect();
+        let sort_key = field.as_str();
+        let mut key_slot = crate::store::row::FieldSlot::new(&sort_key);
+        static NULL_SORT_CELL: Cell = Cell::Null;
+
+        // Maintain bounded vector of `(row_idx)` of size <= `keep_k` ordered from best to worst.
+        let mut winners: Vec<usize> = Vec::with_capacity(keep_k.min(col.len()));
+        let cmp_idx = |a_idx: usize, b_idx: usize, key_slot: &mut crate::store::row::FieldSlot| {
+            let ca = key_slot.get(&col[a_idx]).unwrap_or(&NULL_SORT_CELL);
+            let cb = key_slot.get(&col[b_idx]).unwrap_or(&NULL_SORT_CELL);
+            let ord = if *desc {
+                eval::cmp_sort(cb, ca)
+            } else {
+                eval::cmp_sort(ca, cb)
+            };
+            ord.then_with(|| a_idx.cmp(&b_idx))
+        };
+
+        for (idx, row) in col.iter().enumerate() {
+            if !filter_slots.iter_mut().all(|fs| fs.eval(row, now)) {
+                continue;
+            }
+            if winners.len() < keep_k {
+                let pos = winners.partition_point(|&w| {
+                    cmp_idx(w, idx, &mut key_slot) == std::cmp::Ordering::Less
+                });
+                winners.insert(pos, idx);
+            } else if let Some(&worst) = winners.last()
+                && cmp_idx(idx, worst, &mut key_slot) == std::cmp::Ordering::Less
+            {
+                winners.pop();
+                let pos = winners.partition_point(|&w| {
+                    cmp_idx(w, idx, &mut key_slot) == std::cmp::Ordering::Less
+                });
+                winners.insert(pos, idx);
+            }
+        }
+
+        let index_scratch_bytes = winners.len().saturating_mul(std::mem::size_of::<usize>() + 16);
+        self.check_query_alloc_bytes(index_scratch_bytes, "top_k_sort")?;
+
+        let (mut rows, tail_rest): (Vec<Row>, &[Step]) = match tail.first() {
+            Some(Step::Project(fields)) => {
+                let names: SmallVec<[Cow<'_, str>; 8]> =
+                    fields.iter().map(Field::as_cow_str).collect();
+                let mut proj = SliceRowProjector::new(&names);
+                let projected: Vec<Row> = winners
+                    .into_iter()
+                    .map(|i| proj.project(&col[i]))
+                    .collect();
+                (projected, &tail[1..])
+            }
+            _ => (
+                winners.into_iter().map(|i| col[i].clone()).collect(),
+                tail,
+            ),
+        };
+        self.check_query_alloc_rows(&rows, index_scratch_bytes, "top_k_sort")?;
+
+        for s in tail_rest {
+            match s {
+                Step::Project(fields) => {
+                    rows = project_owned(rows, fields);
+                }
+                Step::Without(fields) => {
+                    rows = without_rows(rows, fields);
+                }
+                Step::Skip { n } => {
+                    let n = (*n).max(0) as usize;
+                    if n >= rows.len() {
+                        rows.clear();
+                    } else if n > 0 {
+                        rows.drain(0..n);
+                    }
+                }
+                Step::Take { n: Some(n) } => {
+                    let n = (*n).max(0) as usize;
+                    if rows.len() > n {
+                        rows.truncate(n);
+                    }
+                }
+                Step::Take { n: None } => {}
+                _ => unreachable!(),
+            }
+        }
+        if explicit_take.is_none() && allow_implicit_take && rows.len() > 50 {
+            rows.truncate(50);
+        }
+        self.check_query_alloc_rows(&rows, 0, "top_k_sort")?;
+        Ok(Some(rows))
     }
 
     pub(super) fn filter_scan(
@@ -7947,17 +8323,20 @@ impl ReadDb {
         if prepared.writes {
             return Err(Error::runtime("run_batch is read-only"));
         }
-        if prepared.stmts.len() == 1
+        if self.inner.quotas.max_query_alloc_bytes.is_none()
+            && prepared.stmts.len() == 1
             && let Stmt::Query(q) = &prepared.stmts[0]
             && let Some(batch) = self.inner.try_columnar_query_batch(q)
         {
             return Ok(batch);
         }
         let h = self.run_prepared(prepared)?;
-        Ok(match &prepared.stmts[..] {
+        let batch = match &prepared.stmts[..] {
             [Stmt::Query(q)] => rows_to_query_batch(&h.rows, q),
             _ => rows_to_rough_batch(&h.rows),
-        })
+        };
+        self.inner.check_batch_alloc_quota(&batch)?;
+        Ok(batch)
     }
 
     pub fn run_batch(&self, src: &str) -> Result<RecordBatch, Error> {

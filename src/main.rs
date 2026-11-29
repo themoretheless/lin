@@ -3165,6 +3165,7 @@ fn cmd_config(args: &[String], data: Option<PathBuf>, follower: bool) -> ExitCod
             "max_query_bytes": quotas.max_query_bytes,
             "max_ast_depth": quotas.max_ast_depth,
             "max_output_bytes": quotas.max_output_bytes,
+            "max_query_alloc_bytes": quotas.max_query_alloc_bytes,
             "spill_enabled": quotas.spill_enabled,
         },
         "env_overrides": env_overrides,
