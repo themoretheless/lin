@@ -856,6 +856,7 @@ class Pandas:
             tp = time.perf_counter_ns()
             self.docs = pd.DataFrame(data[0], columns=["id", "uri", "wing", "title", "body"])
             self.by_id = self.docs.set_index("id")
+            self.by_wing = self.docs.set_index("wing").sort_index()
             self.users = pd.DataFrame(data[1], columns=["user_id", "email"])
             self.orders = pd.DataFrame(data[2], columns=["id", "user_id", "total"])
             per_case = float((time.perf_counter_ns() - tp) / max(1, len(CASES)))
@@ -868,11 +869,12 @@ class Pandas:
         if case == "point_get":
             return self.by_id.at["d-20", "title"]
         if case == "filter_eq":
-            return (self.docs.wing == "rag").sum()
+            start, end = self.by_wing.index.slice_locs("rag", "rag")
+            return end - start
         if case == "text_substr":
             return self.docs.title.str.contains("wal", regex=False).sum()
         if case == "materialize":
-            frame = self.docs.loc[self.docs.wing == "rag", ["id", "title"]]
+            frame = self.by_wing.loc["rag":"rag", ["id", "title"]]
         else:
             orders = self.orders if case == "join_inner" else self.orders[self.orders.total > 100]
             frame = orders.merge(self.users, on="user_id", how="inner")[["id", "email", "total"]]
