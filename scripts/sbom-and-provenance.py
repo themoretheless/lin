@@ -65,12 +65,12 @@ def license_is_allowed(expr: str | None, pkg_name: str, source: str | None) -> b
             any(tok in p for tok in ALLOWED_LICENSE_TOKENS) for p in parts
         ):
             return True
-    return any(tok in expr for tok in ALLOWED_LICENSE_TOKENS)
+    return False
 
 
 def collect_metadata(repo_root: Path) -> dict:
     raw = run_cmd(
-        ["cargo", "metadata", "--format-version", "1", "--manifest-path", str(repo_root / "Cargo.toml")],
+        ["cargo", "metadata", "--locked", "--format-version", "1", "--manifest-path", str(repo_root / "Cargo.toml")],
         cwd=repo_root,
     )
     return json.loads(raw)

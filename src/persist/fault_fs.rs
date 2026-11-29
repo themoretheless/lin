@@ -730,6 +730,23 @@ fn crash_spec() -> Option<&'static CrashHookSpec> {
 }
 
 #[inline(always)]
+fn consume_crash_skip(counter: &AtomicUsize) -> usize {
+    let mut prev = counter.load(Ordering::Acquire);
+    while prev > 0 {
+        match counter.compare_exchange_weak(
+            prev,
+            prev - 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(p) => return p,
+            Err(actual) => prev = actual,
+        }
+    }
+    0
+}
+
+#[inline(always)]
 pub(crate) fn has_crash_hook() -> bool {
     crash_spec().is_some()
 }
@@ -739,16 +756,8 @@ pub(crate) fn maybe_crash_point(point: &str) {
     let Some(spec) = crash_spec() else {
         return;
     };
-    if spec.point == point {
-        let prev = spec
-            .skip_remaining
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |x| {
-                Some(x.saturating_sub(1))
-            })
-            .unwrap_or(0);
-        if prev == 0 {
-            immediate_process_crash();
-        }
+    if spec.point == point && consume_crash_skip(&spec.skip_remaining) == 0 {
+        immediate_process_crash();
     }
 }
 
@@ -757,28 +766,17 @@ fn maybe_crash_wal_write(log: &mut File, bytes: &[u8]) {
         return;
     };
     if spec.point == "pre_wal_write" {
-        let prev = spec
-            .skip_remaining
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |x| {
-                Some(x.saturating_sub(1))
-            })
-            .unwrap_or(0);
-        if prev == 0 {
+        if consume_crash_skip(&spec.skip_remaining) == 0 {
             immediate_process_crash();
         }
-    } else if spec.point == "mid_wal_frame" && bytes.len() > 6 {
-        let prev = spec
-            .skip_remaining
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |x| {
-                Some(x.saturating_sub(1))
-            })
-            .unwrap_or(0);
-        if prev == 0 {
-            let half = (bytes.len() / 2).max(5).min(bytes.len() - 1);
-            let _ = log.write_all(&bytes[..half]);
-            let _ = log.flush();
-            immediate_process_crash();
-        }
+    } else if spec.point == "mid_wal_frame"
+        && bytes.len() > 6
+        && consume_crash_skip(&spec.skip_remaining) == 0
+    {
+        let half = (bytes.len() / 2).max(5).min(bytes.len() - 1);
+        let _ = log.write_all(&bytes[..half]);
+        let _ = log.flush();
+        immediate_process_crash();
     }
 }
 
