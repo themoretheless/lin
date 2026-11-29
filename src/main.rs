@@ -1799,7 +1799,7 @@ fn write_batch_cli(w: &mut impl io::Write, batch: &lin::RecordBatch) -> io::Resu
                         w.write_all(b"null")?;
                     }
                 }
-                col @ (lin::Column::Text { .. } | lin::Column::Dict { .. }) => {
+                col @ (lin::Column::Text { .. } | lin::Column::Dict { .. } | lin::Column::TaggedText(_)) => {
                     match col.text_at(row_idx) {
                         Some(s) => write!(w, "{s:?}")?,
                         None => w.write_all(b"null")?,
