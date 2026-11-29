@@ -1676,7 +1676,7 @@ fn append_vec_rows_field_parallel(
         Vec<std::sync::mpsc::SyncSender<std::sync::Arc<VecEncodeTask>>>,
     > = std::sync::OnceLock::new();
     let workers = POOL.get_or_init(|| {
-        let threads = std::thread::available_parallelism()
+        let threads = crate::profile_cpu_query(1)
             .map(|p| p.get())
             .unwrap_or(1)
             .min(8);

@@ -71,6 +71,8 @@ fn main() -> Result<()> {
                 let done = db.insert_batch("docs", &batch)?;
                 elapsed = start.elapsed();
                 eprintln!("lin {} {}", prepared.as_nanos(), (elapsed - prepared).as_nanos());
+                let cpu_time = lin::PROFILE_CPU_QUERY_NS.each_ref().map(|x| x.swap(0, std::sync::atomic::Ordering::Relaxed));
+                eprintln!("cpu {} {}",cpu_time[0],cpu_time[1]);
                 assert_eq!(done.n, n);
                 if durable {
                     if let Some(target) = std::env::var_os("LIN_BENCH_EXPORT_WAL") {

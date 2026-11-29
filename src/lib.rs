@@ -333,3 +333,14 @@ fn read_current_rss_bytes() -> Option<u64> {
         Some(kib.saturating_mul(1024))
     }
 }
+
+#[doc(hidden)]
+pub static PROFILE_CPU_QUERY_NS: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+pub(crate) fn profile_cpu_query(site: usize) -> std::io::Result<std::num::NonZeroUsize> {
+    let start = std::time::Instant::now();
+    let result = std::thread::available_parallelism();
+    PROFILE_CPU_QUERY_NS[site].fetch_add(start.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    result
+}
