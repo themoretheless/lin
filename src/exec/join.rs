@@ -3764,8 +3764,8 @@ fn partition_into(
             let mut second_col = Column::with_capacity(selected.len());
             for &index in selected {
                 let Some(row) = col_rows.get(index) else { return None };
-                first_col.push(first_slot.get(row).map(Cell::clone_for_borrow).unwrap_or(Cell::Null));
-                second_col.push(second_slot.get(row).map(Cell::clone_for_borrow).unwrap_or(Cell::Null));
+                first_col.push_projected(first_slot.get(row).unwrap_or(&Cell::Null));
+                second_col.push_projected(second_slot.get(row).unwrap_or(&Cell::Null));
             }
             let mut batch = RecordBatch { names: names_arc, cols: vec![first_col, second_col] };
             finish_batch(&mut batch, 0, explicit_take);
