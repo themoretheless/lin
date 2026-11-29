@@ -2515,8 +2515,18 @@ pub(crate) fn build_batch_insert_rows(
                 let worker_chunk = n / (threads + 1);
                 let last_start = worker_chunk * (threads - 1);
                 let mut handles = Vec::with_capacity(threads - 1);
-                for start in (0..last_start).step_by(worker_chunk) {
-                    handles.push(scope.spawn(move || build_range(start, start + worker_chunk)));
+                let workers = threads - 1;
+                let mut start = 0;
+                for worker in 1..=workers {
+                    // Earlier workers can build rows while the caller starts later workers.
+                    let lead = if n < 2048 {
+                        worker_chunk * worker * (workers - worker) / (4 * workers)
+                    } else {
+                        0
+                    };
+                    let end = worker * worker_chunk + lead;
+                    handles.push(scope.spawn(move || build_range(start, end)));
+                    start = end;
                 }
                 let last = build_range(last_start, n);
                 handles
