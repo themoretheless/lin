@@ -3,6 +3,14 @@ type Doc = (String, String, String, String, i64, String);
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const DDL: &str = "CREATE TABLE docs(id VARCHAR PRIMARY KEY,uri VARCHAR UNIQUE,wing VARCHAR,title VARCHAR,ts BIGINT,body VARCHAR); CREATE INDEX docs_wing_ts ON docs(wing,ts)";
 const READ: &str = "SELECT id,uri,wing,title,ts,body FROM docs ORDER BY id";
+fn file_len(path: &std::path::Path) -> std::io::Result<u64> {
+    match std::fs::metadata(path) {
+        Ok(metadata) => Ok(metadata.len()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(error) => Err(error),
+    }
+}
+
 fn main() -> Result<()> {
     let args: Vec<_> = env::args().collect();
     let n = args[2].parse::<usize>()?;
@@ -41,6 +49,8 @@ fn main() -> Result<()> {
                     Db::empty()
                 };
                 db.run("index docs [wing, ts]")?;
+                let wal = lin::persist::log_path(&path);
+                let before = file_len(&wal)?;
                 start = Instant::now();
                 let names = ["id", "uri", "wing", "title", "ts", "body", "layer"].map(String::from);
                 let mut batch = RecordBatch::with_capacity(names.to_vec(), n);
@@ -58,6 +68,7 @@ fn main() -> Result<()> {
                 let prepared = start.elapsed();
                 let done = db.insert_batch("docs", &batch)?;
                 elapsed = start.elapsed();
+                if durable { println!("lin {n} {before} {}", file_len(&wal)?); }
                 eprintln!("lin {} {}", prepared.as_nanos(), (elapsed - prepared).as_nanos());
                 assert_eq!(done.n, n);
                 if durable {
@@ -143,6 +154,8 @@ fn main() -> Result<()> {
                 };
                 db.execute_batch(DDL)?;
                 db.prepare_cached("INSERT INTO docs VALUES(?,?,?,?,?,?)")?;
+                let wal = path.with_file_name(format!("db-{sample}-wal"));
+                let before = file_len(&wal)?;
                 start = Instant::now();
                 let tx = db.transaction()?;
                 {
@@ -154,6 +167,7 @@ fn main() -> Result<()> {
                 let inserted = start.elapsed();
                 tx.commit()?;
                 elapsed = start.elapsed();
+                if durable { println!("sqlite {n} {before} {}", file_len(&wal)?); }
                 eprintln!("sqlite {} {}", inserted.as_nanos(), (elapsed - inserted).as_nanos());
                 if durable {
                     drop(db);
