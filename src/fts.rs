@@ -7,6 +7,8 @@
 //! updates postings incrementally.
 
 use rustc_hash::{FxHashMap, FxHashSet};
+
+type PostingMap = hashbrown::HashMap<Arc<str>, SmallVec<[usize; 2]>, rustc_hash::FxBuildHasher>;
 use smallvec::{SmallVec, smallvec};
 use std::fs::{self, File};
 use std::io::Read;
@@ -134,7 +136,7 @@ fn build_fts_slots(fields: &[String]) -> SmallVec<[OwnedFieldSlot; 4]> {
 
 #[derive(Debug, Clone, Default)]
 struct FtsInner {
-    postings: FxHashMap<Arc<str>, SmallVec<[usize; 2]>>,
+    postings: PostingMap,
     dels: FxHashMap<Arc<str>, SmallVec<[usize; 2]>>,
     adds: FxHashMap<Arc<str>, SmallVec<[usize; 2]>>,
 }
@@ -379,7 +381,7 @@ impl FtsIndex {
                 .retain(|_, list| !list.is_empty());
         } else {
             self.inner = Arc::new(FtsInner {
-                postings: FxHashMap::with_capacity_and_hasher(rows.len(), Default::default()),
+                postings: PostingMap::with_capacity_and_hasher(rows.len(), Default::default()),
                 dels: FxHashMap::default(),
                 adds: FxHashMap::default(),
             });
@@ -1004,7 +1006,7 @@ impl FtsIndex {
         }
         let nterms = read_u32(bytes, &mut i)? as usize;
         let mut postings =
-            FxHashMap::with_capacity_and_hasher(nterms.min((bytes.len() - i) / 8), Default::default());
+            PostingMap::with_capacity_and_hasher(nterms.min((bytes.len() - i) / 8), Default::default());
         for _ in 0..nterms {
             let tok = read_arc_str(bytes, &mut i)?;
             let n = read_u32(bytes, &mut i)? as usize;
@@ -1634,7 +1636,7 @@ fn union_sorted(a: &[usize], b: &[usize]) -> Vec<usize> {
 /// Insert into a sorted, unique pending list; merges rely on this invariant.
 fn push_pending(
     map: &mut FxHashMap<Arc<str>, SmallVec<[usize; 2]>>,
-    postings: &FxHashMap<Arc<str>, SmallVec<[usize; 2]>>,
+    postings: &PostingMap,
     tok: &str,
     row_idx: usize,
 ) -> usize {
@@ -1676,25 +1678,19 @@ fn cancel(map: &mut FxHashMap<Arc<str>, SmallVec<[usize; 2]>>, tok: &str, row_id
 /// Add `row_idx` to a token's sorted list, allocating a posting list only when
 /// the token is new.
 fn add_posting(
-    postings: &mut FxHashMap<Arc<str>, SmallVec<[usize; 2]>>,
+    postings: &mut PostingMap,
     tok: &str,
     row_idx: usize,
 ) {
-    if let Some(list) = postings.get_mut(tok) {
-        if let Some(&last) = list.last() {
-            if last == row_idx {
-                return;
-            }
-            if last < row_idx {
-                list.push(row_idx);
-                return;
+    let list = postings.entry_ref(tok).or_default();
+    match list.last() {
+        Some(&last) if last == row_idx => {}
+        Some(&last) if last > row_idx => {
+            if let Err(pos) = list.binary_search(&row_idx) {
+                list.insert(pos, row_idx);
             }
         }
-        if let Err(pos) = list.binary_search(&row_idx) {
-            list.insert(pos, row_idx);
-        }
-    } else {
-        postings.insert(Arc::from(tok), smallvec![row_idx]);
+        _ => list.push(row_idx),
     }
 }
 
