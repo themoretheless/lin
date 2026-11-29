@@ -2495,7 +2495,9 @@ pub(crate) fn build_batch_insert_rows(
         let threads = std::thread::available_parallelism()
             .map(|p| p.get())
             .unwrap_or(1);
-        cpu_budget = Some(threads);
+        if cfg!(target_arch = "aarch64") && n <= 1024 {
+            cpu_budget = Some(threads);
+        }
         let threads = threads.min(8)
             .min((n + min_chunk - 1) / min_chunk);
         if threads > 1 {
