@@ -865,7 +865,7 @@ impl AsyncDb {
                 }
                 let (tx, rx) = mpsc::channel::<Vec<Result<Row, Error>>>(1);
                 let _ = tx.try_send(vec![Err(err)]);
-                ReceiverStream::new(rx)
+                Box::pin(ReceiverStream::new(rx)) as RowChunkStream
             }
             Ok((slot, queue_wait_ns)) => {
                 let read = self.snapshot().await;
@@ -1216,9 +1216,20 @@ struct StreamProducerState {
     timed_out: bool,
     dropped_early: bool,
     had_err: bool,
+    /// Set when the deadline error could not be queued (channel full); the
+    /// consumer side then appends it after the buffered rows.
+    lost_deadline: Arc<AtomicBool>,
 }
 
 impl StreamProducerState {
+    fn send_deadline(&mut self, msg: &str) {
+        if let Err(mpsc::error::TrySendError::Full(_)) =
+            self.tx.try_send(vec![Err(Error::deadline_exceeded(msg))])
+        {
+            self.lost_deadline.store(true, Ordering::Release);
+        }
+    }
+
     #[inline]
     fn deadline_reached(&self) -> bool {
         self.deadline.is_some_and(|d| Instant::now() >= d)
@@ -1259,9 +1270,7 @@ impl StreamProducerState {
         while iter.peek().is_some() {
             if self.deadline_reached() {
                 self.timed_out = true;
-                let _ = self.tx.try_send(vec![Err(Error::deadline_exceeded(
-                    "async stream execution timed out",
-                ))]);
+                self.send_deadline("async stream execution timed out");
                 return;
             }
             let batch: Vec<Result<Row, Error>> = iter.by_ref().take(chunk_cap).map(Ok).collect();
@@ -1270,9 +1279,7 @@ impl StreamProducerState {
                 Ok(()) => self.yielded_rows += batch_len,
                 Err(true) => {
                     self.timed_out = true;
-                    let _ = self.tx.try_send(vec![Err(Error::deadline_exceeded(
-                        "async stream execution timed out under backpressure",
-                    ))]);
+                    self.send_deadline("async stream execution timed out under backpressure");
                     return;
                 }
                 Err(false) => {
@@ -1298,9 +1305,7 @@ impl StreamProducerState {
             if self.deadline_reached() {
                 self.timed_out = true;
                 let _ = cur.cancel_with_reason("async stream timeout");
-                let _ = self.tx.try_send(vec![Err(Error::deadline_exceeded(
-                    "async stream execution timed out",
-                ))]);
+                self.send_deadline("async stream execution timed out");
                 return;
             }
             if self.tx.is_closed() {
@@ -1329,9 +1334,7 @@ impl StreamProducerState {
                     Err(true) => {
                         self.timed_out = true;
                         let _ = cur.cancel_with_reason("async stream timeout");
-                        let _ = self.tx.try_send(vec![Err(Error::deadline_exceeded(
-                            "async stream execution timed out under backpressure",
-                        ))]);
+                        self.send_deadline("async stream execution timed out under backpressure");
                         return;
                     }
                     Err(false) => {
@@ -1359,7 +1362,8 @@ fn spawn_bounded_cursor(
     mut gated: Option<(ActiveSlot, u64, Option<Instant>)>,
     max_buffered_rows: usize,
     receipt_tx: Option<oneshot::Sender<StreamCompletionReceipt>>,
-) -> ReceiverStream<Vec<Result<Row, Error>>> {
+) -> RowChunkStream {
+    use futures_util::StreamExt;
     let cap_rows = max_buffered_rows.max(1);
     let (channel_slots, initial_chunk, max_chunk) = if cap_rows <= STREAM_INITIAL_CHUNK {
         (cap_rows, 1usize, 1usize)
@@ -1371,6 +1375,8 @@ fn spawn_bounded_cursor(
     };
 
     let (tx, rx) = mpsc::channel::<Vec<Result<Row, Error>>>(channel_slots);
+    let lost_deadline = Arc::new(AtomicBool::new(false));
+    let lost_tail = Arc::clone(&lost_deadline);
     spawn_blocking(move || {
         let exec_start = Instant::now();
         let deadline = gated.as_ref().and_then(|(_, _, dl)| *dl);
@@ -1384,6 +1390,7 @@ fn spawn_bounded_cursor(
             timed_out: false,
             dropped_early: false,
             had_err: false,
+            lost_deadline,
         };
 
         match job {
@@ -1431,8 +1438,19 @@ fn spawn_bounded_cursor(
         }
     });
 
-    ReceiverStream::new(rx)
+    // The receiver ends only after the producer returned, so the flag is final here.
+    let tail = futures_util::stream::once(async move {
+        lost_tail.load(Ordering::Acquire).then(|| {
+            vec![Err(Error::deadline_exceeded(
+                "async stream execution timed out under backpressure",
+            ))]
+        })
+    })
+    .filter_map(|chunk| async move { chunk });
+    Box::pin(ReceiverStream::new(rx).chain(tail))
 }
+
+type RowChunkStream = std::pin::Pin<Box<dyn Stream<Item = Vec<Result<Row, Error>>> + Send>>;
 
 fn typed_map_stream<S, T>(rows: S) -> impl Stream<Item = Result<T, Error>> + Send
 where

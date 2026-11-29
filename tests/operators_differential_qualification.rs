@@ -786,6 +786,44 @@ mod async_db_qualification {
     use lin::error::ErrorCode;
     use lin::{Db, SyncMode};
 
+    /// A stream cut off by its deadline while the consumer is not reading (channel
+    /// full) still ends with `DeadlineExceeded` after the buffered rows, so a slow
+    /// consumer can never mistake a truncated stream for a complete one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stream_timed_out_under_backpressure_reports_the_deadline() {
+        let mut db = Db::empty();
+        let mut src = String::from("col big { id: text }\ninsert big [");
+        for i in 0..200 {
+            if i > 0 {
+                src.push(',');
+            }
+            src.push_str(&format!(r#"{{ id: "b{i}" }}"#));
+        }
+        src.push(']');
+        db.run(&src).unwrap();
+        let adb = AsyncDb::new(db).with_limits(AsyncExecutionLimits {
+            max_concurrent_blocking: 1,
+            max_queued_queries: 4,
+            max_queued_input_bytes: 64 * 1024,
+            max_stream_buffered_rows: 2,
+            timeout: Some(Duration::from_millis(100)),
+        });
+        let stream = adb.stream("big | take all").await;
+        futures_util::pin_mut!(stream);
+        let _ = stream.next().await.unwrap().unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let mut rows = 1;
+        let mut last_err = None;
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(_) => rows += 1,
+                Err(e) => last_err = Some(e.code()),
+            }
+        }
+        assert!(rows < 200, "stream was not cut off ({rows} rows)");
+        assert_eq!(last_err, Some(ErrorCode::DeadlineExceeded), "truncated after {rows} rows without an error");
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn async_db_backpressure_queue_limit_timeout_and_checkpoint() {
         let dir = std::env::temp_dir().join(format!(
@@ -887,13 +925,38 @@ mod async_db_qualification {
             timeout: Some(Duration::from_millis(15)),
         });
         {
+            // The blocker shares the 15 ms limit and started first, so its own deadline
+            // may free the slot before the read's runs out: then the read is admitted,
+            // and the blocker must have been cut off by its deadline instead.
             let blocker = timeout_adb.stream("users | take 50").await;
             futures_util::pin_mut!(blocker);
             let _ = blocker.next().await.unwrap().unwrap();
-            let t_err = timeout_adb.run_read("users | take 1").await.unwrap_err();
-            assert_eq!(t_err.code(), ErrorCode::DeadlineExceeded);
+            match timeout_adb.run_read("users | take 1").await {
+                Err(t_err) => assert_eq!(t_err.code(), ErrorCode::DeadlineExceeded),
+                Ok(_) => {
+                    let mut cut = false;
+                    while let Some(item) = blocker.next().await {
+                        if let Err(e) = item {
+                            assert_eq!(e.code(), ErrorCode::DeadlineExceeded);
+                            cut = true;
+                        }
+                    }
+                    assert!(cut, "read admitted while the blocker still held the slot");
+                }
+            }
             assert!(timeout_adb.telemetry_snapshot().cancelled_by_timeout >= 1);
         }
+        // A zero timeout is exceeded before admission, deterministically.
+        let zero_adb = adb.clone().with_limits(AsyncExecutionLimits {
+            max_concurrent_blocking: 1,
+            max_queued_queries: 4,
+            max_queued_input_bytes: 64 * 1024,
+            max_stream_buffered_rows: 2,
+            timeout: Some(Duration::ZERO),
+        });
+        let z_err = zero_adb.run_read("users | take 1").await.unwrap_err();
+        assert_eq!(z_err.code(), ErrorCode::DeadlineExceeded);
+        assert_eq!(zero_adb.telemetry_snapshot().cancelled_by_timeout, 1);
 
         // 5. Durable `checkpoint_async` flushes & compacts WAL cleanly.
         adb.execute(r#"insert users [{ id: "u-999", email: "ckpt@lin.dev" }]"#)
@@ -903,6 +966,7 @@ mod async_db_qualification {
         drop(adb);
         drop(tight_adb);
         drop(timeout_adb);
+        drop(zero_adb);
 
         let reopened = Db::open_read(&dir).unwrap();
         let check = reopened
