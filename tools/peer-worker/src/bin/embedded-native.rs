@@ -68,6 +68,7 @@ fn main() -> Result<()> {
                     ]);
                 }
                 let prepared = start.elapsed();
+                eprintln!("insert-start");
                 let done = db.insert_batch("docs", &batch)?;
                 elapsed = start.elapsed();
                 eprintln!("lin {} {}", prepared.as_nanos(), (elapsed - prepared).as_nanos());

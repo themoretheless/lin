@@ -912,7 +912,10 @@ fn durable_sync_os(file: &File) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::io::AsRawFd;
+        let before = std::time::Instant::now();
         let rc = unsafe { libc::fdatasync(file.as_raw_fd()) };
+        let elapsed = before.elapsed();
+        if rc == 0 { eprintln!("sync {}", elapsed.as_nanos()); }
         if rc == 0 {
             Ok(())
         } else {
