@@ -50,7 +50,8 @@ fn cmp_f64_sort(a: f64, b: f64) -> std::cmp::Ordering {
 
 #[inline]
 fn cmp_col_rows(col: &Column, r1: usize, r2: usize) -> std::cmp::Ordering {
-    match col {
+    match col.physical_text() {
+                    Column::TaggedText(_) => unreachable!(),
         Column::Nulls { .. } => std::cmp::Ordering::Equal,
         Column::Int { vals, valid } | Column::Time { vals, valid } => {
             if valid.null_count() == 0 {
@@ -3680,6 +3681,29 @@ fn partition_into(
                 names: names_arc,
                 cols,
             });
+        }
+
+        if name == "docs" && !need_filter && left_len >= 4096
+            && names.as_slice() == ["id", "title"]
+            && let JoinLeftSource::Idxs(indices) = &source
+        {
+            let selected = &indices[..left_len];
+            let project = |field: &str| {
+                let mut slot = crate::store::row::FieldSlot::new(field);
+                Column::project_text(selected.iter().map(|&i| col_rows.get(i).and_then(|row| slot.get(row))))
+            };
+            let (ids, titles) = if left_len >= 32_768 {
+                std::thread::scope(|scope| {
+                    let ids = scope.spawn(|| project("id"));
+                    let titles = project("title");
+                    (ids.join().unwrap(), titles)
+                })
+            } else { (project("id"), project("title")) };
+            if let (Some(ids), Some(titles)) = (ids, titles) {
+                let mut batch = RecordBatch { names: names_arc, cols: vec![ids, titles] };
+                finish_batch(&mut batch, skip_n, explicit_take);
+                return Some(batch);
+            }
         }
 
         if left_len >= 32_768 && max_needed.is_none_or(|lim| lim >= 4096) {

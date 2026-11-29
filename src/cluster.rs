@@ -1061,7 +1061,8 @@ impl ShardRouter {
                 let col = &batch.cols[cidx];
                 let strategy = self.config.strategy;
                 let null_shard = pick_shard(hash_bytes_tagged(6, &[]), num_shards, strategy);
-                match col {
+                match col.physical_text() {
+                    Column::TaggedText(_) => unreachable!(),
                     Column::Nulls { .. } => {
                         let r = self.shards[null_shard].insert_batch(collection, batch)?;
                         let elapsed_us =

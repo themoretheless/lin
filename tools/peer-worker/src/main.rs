@@ -839,14 +839,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 black_box(query.run_batch(db)?);
             }
             let mut timings = Vec::with_capacity(samples as usize);
+            let mut builds = Vec::new();
+            let mut drops = Vec::new();
             let mut actual_ops = 0u64;
             for _ in 0..samples {
                 let start = Instant::now();
+                let mut build = 0u128;
+                let mut release = 0u128;
                 for _ in 0..iterations {
-                    black_box(query.run_batch(db)?);
+                    let begin = Instant::now();
+                    let batch = black_box(query.run_batch(db)?);
+                    let ready = Instant::now();
+                    drop(batch);
+                    release += ready.elapsed().as_nanos();
+                    build += ready.duration_since(begin).as_nanos();
                     actual_ops += 1;
                 }
+                builds.push(build / iterations as u128);
+                drops.push(release / iterations as u128);
                 timings.push(start.elapsed().as_nanos() as f64 / iterations as f64);
+            }
+            if samples >= 8 {
+                use std::io::Write as _;
+                let mut profile = std::fs::OpenOptions::new().append(true).create(true)
+                    .open(std::env::var("LIN_COLUMN_PROFILE")?)?;
+                writeln!(profile, "{}", json!({"rows": before.as_array().ok_or("expected canonical row array")?.len(), "build_ns": builds, "drop_ns": drops}))?;
             }
             let after = canonical(&query.run_batch(db)?.to_rows(), &fields);
             if before != after {

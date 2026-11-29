@@ -5745,6 +5745,10 @@ impl Db {
                     has_null |= valid.null_count() > 0;
                     kinds.push(Value::Timestamp(0));
                 }
+                Column::TaggedText(_) => {
+                    has_null |= col.null_count() > 0;
+                    kinds.push(Value::String(Arc::from("")));
+                }
                 Column::Text { valid, .. } | Column::Dict { valid, .. } => {
                     has_null |= valid.null_count() > 0;
                     kinds.push(Value::String(Arc::from("")));

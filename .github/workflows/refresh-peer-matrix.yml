@@ -2,7 +2,7 @@ name: Refresh native peer benchmarks
 
 on:
   push:
-    branches: [codex/projection-caller-last]
+    branches: [codex/tagged-owned-projection]
 
 permissions:
   contents: read
@@ -59,7 +59,7 @@ jobs:
           mkdir "$RUNNER_TEMP/peer-results"
           lscpu > "$RUNNER_TEMP/peer-results/cpu.txt"
           cp target/release/lin-peer-worker "$RUNNER_TEMP/candidate"
-          git restore --source=9b0211246 -- src/exec/join.rs
+          git restore --source=6a48777ef -- src
           export LIN_TCMALLOC_ARCHIVE="$RUNNER_TEMP/perftools/usr/lib/x86_64-linux-gnu/libtcmalloc_minimal.a"
           scripts/build-linux-release.sh
           for rep in {1..6}; do
@@ -73,7 +73,7 @@ jobs:
               for variant in "${variants[@]}"; do
                 worker=target/release/lin-peer-worker
                 if [[ "$variant" == candidate ]]; then worker="$RUNNER_TEMP/candidate"; fi
-                python scripts/bench-peers.py --lin-binary "$worker" --engines lin pandas --cases materialize --rows "$size" --samples 8 --repeats 1 --output "$RUNNER_TEMP/peer-results/$rep-$variant-$size"
+                LIN_COLUMN_PROFILE="$RUNNER_TEMP/peer-results/$rep-$variant-$size.jsonl" python scripts/bench-peers.py --lin-binary "$worker" --engines lin pandas --cases materialize --rows "$size" --samples 8 --repeats 1 --output "$RUNNER_TEMP/peer-results/$rep-$variant-$size"
               done
             done
           done
