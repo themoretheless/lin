@@ -5933,7 +5933,7 @@ impl Db {
                 }
             }
             let shape = dml::BuiltShape {
-            cpu_budget: None,
+                cpu_budget: None,
                 // Without nulls every row has the batch's fields, in one sorted order.
                 all_uniform: !has_null,
                 all_embedded: !needs_embed,

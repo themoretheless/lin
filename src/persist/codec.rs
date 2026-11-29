@@ -560,11 +560,11 @@ pub(crate) fn acquire_encoder() -> Option<std::sync::Arc<EncoderWorker>> {
     Some(worker)
 }
 thread_local! {
-    static INSERT_CPU_BUDGET: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static INSERT_CPU_BUDGET: std::cell::Cell<Option<std::num::NonZeroU8>> = const { std::cell::Cell::new(None) };
 }
 
 pub(crate) struct EncodeJob {
-    pub(super) cpu_budget: Option<usize>,
+    pub(super) cpu_budget: Option<std::num::NonZeroU8>,
     pub(super) generation: u64,
     pub(super) next_id: u64,
     pub(super) collection: String,
@@ -593,7 +593,7 @@ impl EncodeJob {
                 mode: _,
             reply: _,
         } = self;
-        let previous_budget = INSERT_CPU_BUDGET.replace(cpu_budget);
+        let previous_budget = cpu_budget.map(|hint| INSERT_CPU_BUDGET.replace(Some(hint)));
         let staged = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             #[cfg(test)]
             if mode == 2 {
@@ -617,7 +617,9 @@ impl EncodeJob {
             }
             staged
         }));
-        INSERT_CPU_BUDGET.set(previous_budget);
+        if let Some(previous) = previous_budget {
+            INSERT_CPU_BUDGET.set(previous);
+        }
         // Drop the worker input before reply; the caller recovers its Vec without copying.
         drop(rows);
         staged.unwrap_or_else(|payload| PreparedInsert {
@@ -637,7 +639,7 @@ pub(crate) fn start_insert_encoding(
     next_id: u64,
     collection: &str,
     rows: std::sync::Arc<Vec<Row>>,
-    cpu_budget: Option<usize>,
+    cpu_budget: Option<std::num::NonZeroU8>,
     uniform_keys: bool,
     bytes: Vec<u8>,
     mode: u8,
@@ -1686,7 +1688,7 @@ fn append_vec_rows_field_parallel(
         Vec<std::sync::mpsc::SyncSender<std::sync::Arc<VecEncodeTask>>>,
     > = std::sync::OnceLock::new();
     let workers = POOL.get_or_init(|| {
-        let threads = INSERT_CPU_BUDGET.get().unwrap_or_else(|| {
+        let threads = INSERT_CPU_BUDGET.get().map(|n| usize::from(n.get())).unwrap_or_else(|| {
             std::thread::available_parallelism().map(|p| p.get()).unwrap_or(1)
         })
             .min(8);

@@ -2496,7 +2496,7 @@ pub(crate) fn build_batch_insert_rows(
             .map(|p| p.get())
             .unwrap_or(1);
         if cfg!(target_arch = "aarch64") && n <= 1024 {
-            cpu_budget = Some(threads);
+            cpu_budget = std::num::NonZeroU8::new(threads.min(8) as u8);
         }
         let threads = threads.min(8)
             .min((n + min_chunk - 1) / min_chunk);
@@ -2580,7 +2580,7 @@ fn cell_lossless_kind(cell: &Cell) -> u8 {
 /// What [`build_insert_rows`] (or a column batch) established about the built rows.
 #[derive(Clone, Copy)]
 pub(crate) struct BuiltShape {
-    pub cpu_budget: Option<usize>,
+    pub cpu_budget: Option<std::num::NonZeroU8>,
     /// Every row has the same fields in the same order.
     pub all_uniform: bool,
     /// Every row that needs an embedding already has one.
