@@ -256,6 +256,7 @@ pub struct Db {
     /// When enabled, reject vectors returned by a custom [`Embedder`] whose length != `dim()`.
     pub(crate) strict_embed_dim: bool,
     /// Lazily built mirrors of the declared fields, keyed by collection.
+    pub(crate) docs_projection: std::sync::RwLock<Option<Arc<join::DocsProjection>>>,
     pub(crate) col_mirrors: std::sync::RwLock<FxHashMap<String, Arc<mirror::ColMirror>>>,
     /// Lazily built flat SQ8+f32 vector search matrices, keyed by `collection -> (len, docs_epoch, col_epoch, matrix)`.
     #[allow(clippy::type_complexity)]
@@ -481,6 +482,7 @@ impl DbBuilder {
                     declared_cols: Default::default(),
                     catalog_soa: false,
                     strict_embed_dim: false,
+                    docs_projection: Default::default(),
                     col_mirrors: Default::default(),
                     vec_matrices: Default::default(),
                     mat_views: Default::default(),
@@ -759,6 +761,7 @@ impl Db {
             declared_cols: Default::default(),
             catalog_soa: false,
             strict_embed_dim: false,
+            docs_projection: Default::default(),
             col_mirrors: Default::default(),
             vec_matrices: Default::default(),
             mat_views: Default::default(),
@@ -982,6 +985,7 @@ impl Db {
                 declared_cols: Default::default(),
                 catalog_soa: false,
                 strict_embed_dim: false,
+                docs_projection: Default::default(),
                 col_mirrors: Default::default(),
                 vec_matrices: Default::default(),
                 mat_views: Default::default(),
@@ -1025,6 +1029,7 @@ impl Db {
             declared_cols: Default::default(),
             catalog_soa: false,
             strict_embed_dim: false,
+            docs_projection: Default::default(),
             col_mirrors: Default::default(),
             vec_matrices: Default::default(),
             mat_views: Default::default(),
@@ -1176,6 +1181,7 @@ impl Db {
         let pw_ex = self.pulled_wal.capacity().saturating_sub(self.pulled_wal.len());
         freed = freed.saturating_add(pw_ex);
         self.pulled_wal.shrink_to_fit();
+        *self.docs_projection.write().unwrap_or_else(|e| e.into_inner()) = None;
         if let Ok(mut mirrors) = self.col_mirrors.write() {
             mirrors.clear();
             mirrors.shrink_to_fit();
@@ -1248,6 +1254,7 @@ impl Db {
             declared_cols: Default::default(),
             catalog_soa: false,
             strict_embed_dim: false,
+            docs_projection: Default::default(),
             col_mirrors: Default::default(),
             vec_matrices: Default::default(),
             mat_views: Default::default(),
@@ -1411,6 +1418,7 @@ impl Db {
                 declared_cols: self.declared_cols.clone(),
                 catalog_soa: self.catalog_soa,
                 strict_embed_dim: self.strict_embed_dim,
+                docs_projection: Default::default(),
                 col_mirrors: std::sync::RwLock::new(mirrors),
                 vec_matrices: Arc::clone(&self.vec_matrices),
                 mat_views: Arc::clone(&self.mat_views),

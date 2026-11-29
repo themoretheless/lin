@@ -834,7 +834,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return Err("empty measurement".into());
             }
             let fields: Vec<String> = serde_json::from_value(request["fields"].clone())?;
-            let before = canonical(&query.run_batch(db)?.to_rows(), &fields);
+            let first_start = Instant::now();
+            let initial = query.run_batch(db)?;
+            let first_ns = first_start.elapsed().as_nanos();
+            let before = canonical(&initial.to_rows(), &fields);
+            drop(initial);
             for _ in 0..3 {
                 black_box(query.run_batch(db)?);
             }
@@ -863,7 +867,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 use std::io::Write as _;
                 let mut profile = std::fs::OpenOptions::new().append(true).create(true)
                     .open(std::env::var("LIN_COLUMN_PROFILE")?)?;
-                writeln!(profile, "{}", json!({"rows": before.as_array().ok_or("expected canonical row array")?.len(), "build_ns": builds, "drop_ns": drops}))?;
+                writeln!(profile, "{}", json!({"rows": before.as_array().ok_or("expected canonical row array")?.len(), "initial_request_ns": first_ns, "build_ns": builds, "drop_ns": drops}))?;
             }
             let after = canonical(&query.run_batch(db)?.to_rows(), &fields);
             if before != after {

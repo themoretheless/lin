@@ -19,6 +19,57 @@ pub(crate) enum JoinFieldPlan {
     Right { out: String, idx: usize },
 }
 
+#[derive(Debug)]
+pub(crate) struct DocsProjection {
+    epoch: u64,
+    ids: Column,
+    titles: Column,
+}
+
+/// Diagnostic replay of the row gather. Each worker stages borrowed cells in
+/// 256-row blocks so the read and copy intervals do not overlap in that worker.
+fn profile_projection_rows(rows: &[crate::store::Row], indices: &[usize], path: &std::ffi::OsStr) {
+    use std::io::Write;
+    use std::time::Instant;
+    let workers = std::thread::available_parallelism().map_or(1, |p| p.get()).min(8);
+    let wall = Instant::now();
+    let phases = std::thread::scope(|scope| {
+        let build = |part: &[usize]| {
+            let mut id = crate::store::row::FieldSlot::new("id");
+            let mut title = crate::store::row::FieldSlot::new("title");
+            let mut ids = Column::tagged_text(part.len());
+            let mut titles = Column::tagged_text(part.len());
+            let mut refs = Vec::with_capacity(256);
+            let (mut read, mut copy) = (0, 0);
+            for block in part.chunks(256) {
+                let start = Instant::now();
+                refs.clear();
+                for &i in block {
+                    let row = &rows[i];
+                    refs.push((id.get(row), title.get(row)));
+                }
+                let ready = Instant::now();
+                for &(a,b) in &refs {
+                    assert!(ids.push_tagged_text(a).is_some());
+                    assert!(titles.push_tagged_text(b).is_some());
+                }
+                read += (ready-start).as_nanos();
+                copy += ready.elapsed().as_nanos();
+            }
+            std::hint::black_box((ids, titles));
+            (read, copy)
+        };
+        let mut parts = indices.chunks(indices.len().div_ceil(workers));
+        let tail = parts.next_back().unwrap();
+        let handles: Vec<_> = parts.map(|part| scope.spawn(move || build(part))).collect();
+        let last = build(tail);
+        handles.into_iter().map(|h| h.join().unwrap()).chain(Some(last)).collect::<Vec<_>>()
+    });
+    let elapsed = wall.elapsed().as_nanos();
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
+    writeln!(f, "{}", serde_json::json!({"rows":indices.len(),"ns":phases,"wall_ns":elapsed})).unwrap();
+}
+
 enum JoinLeftSource {
     Idxs(Vec<usize>),
     Scan { len: usize },
@@ -3681,6 +3732,52 @@ fn partition_into(
                 names: names_arc,
                 cols,
             });
+        }
+
+        if name == "docs" && !need_filter && left_len >= 32_768
+            && names.as_slice() == ["id", "title"]
+            && !self.store.is_disk_backed(name) && !self.store.has_deferred_doc_ops()
+            && let JoinLeftSource::Idxs(indices) = &source
+        {
+            let epoch = self.store.collections.epoch();
+            let cached = self.docs_projection.read().unwrap_or_else(|e| e.into_inner())
+                .as_ref().filter(|m| m.epoch == epoch).cloned();
+            let mirror = cached.or_else(|| {
+                let mut lock = self.docs_projection.write().unwrap_or_else(|e| e.into_inner());
+                if let Some(m) = lock.as_ref().filter(|m| m.epoch == epoch) { return Some(m.clone()); }
+                let diag = std::env::var_os("LIN_PROJECTION_DIAG");
+                if let Some(path) = diag.as_deref() {
+                    for _ in 0..8 { profile_projection_rows(col_rows, &indices[..left_len], path); }
+                }
+                let init = std::time::Instant::now();
+                let mut ids = Column::tagged_text(col_rows.len());
+                let mut titles = Column::tagged_text(col_rows.len());
+                let mut id_slot = crate::store::row::FieldSlot::new("id");
+                let mut title_slot = crate::store::row::FieldSlot::new("title");
+                for row in col_rows {
+                    ids.push_tagged_text(id_slot.get(row))?;
+                    titles.push_tagged_text(title_slot.get(row))?;
+                }
+                let m = Arc::new(DocsProjection { epoch, ids, titles });
+                let init_ns = init.elapsed().as_nanos();
+                if let Some(path) = std::env::var_os("LIN_PROJECTION_INIT") {
+                    use std::io::Write;
+                    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
+                    writeln!(f, "{} {} {}", col_rows.len(), init_ns, m.ids.heap_bytes() + m.titles.heap_bytes()).unwrap();
+                }
+                *lock = Some(m.clone());
+                Some(m)
+            });
+            if let Some(m) = mirror {
+                let selected = &indices[..left_len];
+                let ids = m.ids.gather_tagged(selected);
+                let titles = m.titles.gather_tagged(selected);
+                if let (Some(ids), Some(titles)) = (ids, titles) {
+                    let mut batch = RecordBatch { names: names_arc, cols: vec![ids, titles] };
+                    finish_batch(&mut batch, skip_n, explicit_take);
+                    return Some(batch);
+                }
+            }
         }
 
         if name == "docs" && !need_filter && (4096..32_768).contains(&left_len)

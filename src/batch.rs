@@ -381,6 +381,30 @@ impl Column {
         Some(column)
     }
 
+    /// Copy selected UTF-8 ranges into independent output buffers.
+    pub(crate) fn gather_tagged(&self, indices: &[usize]) -> Option<Self> {
+        let Self::TaggedText(source) = self else { return None };
+        let Self::Text { offsets, data, valid } = &source.packed else { return None };
+        let n = indices.len();
+        let mut out = Vec::with_capacity(n.checked_mul(data.len() / valid.len.max(1) + 1)?);
+        let mut ends = Vec::with_capacity(n + 1);
+        let mut tags = Vec::with_capacity(n);
+        let mut validity = if valid.null_count() == 0 { Validity::all_valid(n) } else { Validity::default() };
+        ends.push(0);
+        for &i in indices {
+            let start = *offsets.get(i)? as usize;
+            let end = *offsets.get(i.checked_add(1)?)? as usize;
+            out.extend_from_slice(&data[start..end]);
+            ends.push(u32::try_from(out.len()).ok()?);
+            tags.push(source.arc_tags[i]);
+            if valid.null_count() != 0 { validity.push(valid.is_valid(i)); }
+        }
+        Some(Self::TaggedText(Box::new(TaggedText {
+            packed: Self::Text { offsets: ends, data: out, valid: validity },
+            arc_tags: tags,
+        })))
+    }
+
     pub fn new() -> Self {
         Column::Nulls { n: 0, cap: 0 }
     }
