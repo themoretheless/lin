@@ -1503,11 +1503,14 @@ impl<'a> Parser<'a> {
 
     fn parse_window_offset_field(&mut self) -> Result<(usize, Field), Error> {
         let offset = if self.eat_char('(') {
-            let off = self.expect_int()? as usize;
+            let raw = self.expect_int()?;
+            let off = usize::try_from(raw)
+                .map_err(|_| self.err("window offset must be non-negative"))?;
             self.expect_char(')')?;
             off
         } else if self.peek().is_some_and(|c| c.is_ascii_digit()) {
-            self.expect_int()? as usize
+            let raw = self.expect_int()?;
+            usize::try_from(raw).map_err(|_| self.err("window offset must be non-negative"))?
         } else {
             1
         };

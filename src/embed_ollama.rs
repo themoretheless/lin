@@ -55,37 +55,48 @@ impl OllamaEmbedder {
             .rsplit_once('/')
             .map(|(m, _)| m.to_string())
             .unwrap_or_else(|| id.clone());
-        let base = base_url.trim_end_matches('/').to_string();
+        let base = base_url.trim().trim_end_matches('/').to_string();
         if base.is_empty() {
             return Err(Error::runtime("ollama base_url is empty"));
         }
-        if base.starts_with("http://") {
-            let host_part = base
-                .strip_prefix("http://")
-                .unwrap_or("")
-                .split(&[':', '/'][..])
-                .next()
-                .unwrap_or("");
-            if host_part != "127.0.0.1"
-                && host_part != "localhost"
+        let lower_scheme = base.as_bytes().get(..8).map(|b| b.to_ascii_lowercase());
+        let (is_http, after_scheme) = if base.len() >= 7
+            && base.as_bytes()[..7].eq_ignore_ascii_case(b"http://")
+        {
+            (true, &base[7..])
+        } else if lower_scheme.as_deref() == Some(b"https://") {
+            (false, &base[8..])
+        } else {
+            return Err(Error::runtime(
+                "ollama base_url must start with http:// or https://",
+            ));
+        };
+        let authority = after_scheme.split('/').next().unwrap_or("");
+        if authority.is_empty() || authority.contains('@') {
+            return Err(Error::runtime("ollama base_url has invalid authority"));
+        }
+        if is_http {
+            let host_part = if let Some(rest) = authority.strip_prefix('[') {
+                let end = rest
+                    .find(']')
+                    .ok_or_else(|| Error::runtime("invalid IPv6 host in ollama base_url"))?;
+                &authority[..end + 2]
+            } else {
+                authority.split(':').next().unwrap_or("")
+            };
+            if !host_part.eq_ignore_ascii_case("localhost")
+                && host_part != "127.0.0.1"
                 && host_part != "[::1]"
-                && host_part != "::1"
             {
                 return Err(Error::runtime("remote HTTP requires TLS (https://)"));
             }
         }
         let endpoint_url = format!("{base}/api/embeddings");
-        let agent: ureq::Agent = match timeout {
-            Some(dur) => ureq::Agent::config_builder()
-                .timeout_global(Some(dur))
-                .http_status_as_error(false)
-                .build()
-                .into(),
-            None => ureq::Agent::config_builder()
-                .http_status_as_error(false)
-                .build()
-                .into(),
-        };
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(timeout.unwrap_or(Duration::from_secs(60))))
+            .http_status_as_error(false)
+            .build()
+            .into();
         let zero_vec: Arc<[f32]> = Arc::from(vec![0f32; dim]);
         Ok(Self {
             id,
@@ -281,5 +292,14 @@ mod tests {
         // Second request — spin another accept by restarting is awkward; just check dims.
         assert_eq!(e.dim(), 4);
         assert_eq!(e.id(), "mock/4");
+    }
+
+    #[test]
+    fn ollama_url_validation_rejects_userinfo_and_uppercase_remote_http() {
+        assert!(OllamaEmbedder::new("http://127.0.0.1:80@evil.example", "m/4").is_err());
+        assert!(OllamaEmbedder::new("HTTP://evil.example:11434", "m/4").is_err());
+        assert!(OllamaEmbedder::new("ftp://localhost:11434", "m/4").is_err());
+        assert!(OllamaEmbedder::new("http://[::1]:11434", "m/4").is_ok());
+        assert!(OllamaEmbedder::new("HTTP://localhost:11434", "m/4").is_ok());
     }
 }

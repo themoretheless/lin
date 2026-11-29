@@ -86,7 +86,7 @@ pub(crate) fn stmt_append_only(s: &Stmt) -> bool {
 }
 
 pub(crate) fn stmt_schema(s: &Stmt) -> bool {
-    matches!(s, Stmt::Decl(_))
+    matches!(s, Stmt::Decl(_) | Stmt::Reembed { .. })
 }
 
 pub(crate) fn pack_has_schema(pack: &Pack) -> bool {
@@ -97,6 +97,14 @@ pub(crate) fn pack_has_schema(pack: &Pack) -> bool {
         | Pack::SchemaFilter { .. }
         | Pack::SchemaOwned { .. } => true,
         Pack::Batch { packs } => packs.iter().any(pack_has_schema),
+        _ => false,
+    }
+}
+
+pub(crate) fn pack_has_reembed(pack: &Pack) -> bool {
+    match pack {
+        Pack::Reembed => true,
+        Pack::Batch { packs } => packs.iter().any(pack_has_reembed),
         _ => false,
     }
 }
@@ -603,13 +611,13 @@ impl Db {
                 Ok((rows, Some(format!("let {name}")), None, false, n))
             }
             Stmt::Reembed { collection, .. } => {
-                let n = self.reembed_collection(collection)?;
+                let (n, reembed_pack) = self.reembed_collection_in_memory(collection)?;
                 let id = self
                     .embedder
                     .as_ref()
                     .map(|e| e.id().to_string())
                     .unwrap_or_else(|| self.store.embed_id.clone());
-                let pack = if durable { Some(Pack::Reembed) } else { None };
+                let pack = if durable { reembed_pack } else { None };
                 Ok((
                     Vec::new(),
                     Some(format!("reembed {collection}: {n} rows; embed_id={id}")),
@@ -2635,14 +2643,15 @@ fn run_build_chunks(task: &BuildTask, is_caller: bool) {
         let mut guard = ChunkDone(task, is_caller, true);
         let start = c * task.chunk_size;
         let end = (start + task.chunk_size).min(task.n);
+        let count = end - start;
         let recs = unsafe {
-            &std::slice::from_raw_parts(task.records_ptr as *const Record, task.n)[start..end]
+            std::slice::from_raw_parts((task.records_ptr as *const Record).add(start), count)
         };
         let out = unsafe {
-            &mut std::slice::from_raw_parts_mut(
-                task.out_ptr as *mut std::mem::MaybeUninit<Row>,
-                task.n,
-            )[start..end]
+            std::slice::from_raw_parts_mut(
+                (task.out_ptr as *mut std::mem::MaybeUninit<Row>).add(start),
+                count,
+            )
         };
         let (u, e, l) = build_batch_shape_rows_into(
             out,
@@ -2734,9 +2743,15 @@ fn build_insert_rows(
             impl Drop for WaitBuildGuard<'_> {
                 fn drop(&mut self) {
                     if std::thread::panicking() {
-                        self.0
+                        let prev = self
+                            .0
                             .next_chunk
-                            .store(self.0.total_chunks, Ordering::Release);
+                            .swap(self.0.total_chunks, Ordering::AcqRel);
+                        if prev < self.0.total_chunks {
+                            self.0
+                                .done_chunks
+                                .fetch_add(self.0.total_chunks - prev, Ordering::AcqRel);
+                        }
                     }
                     while self.0.done_chunks.load(Ordering::Acquire) < self.0.total_chunks {
                         if !self.0.finished.load(Ordering::Acquire) {
@@ -2774,12 +2789,20 @@ fn build_insert_rows(
             let mut lossless_cols = (neg & 4) == 0;
             if (all_uniform || lossless_cols) && let Some(fs) = rows[0].shape_arc() {
                 let first_cells = rows[0].cells_slice();
+                let first_fields = &records[0].fields;
                 for c in 1..total_chunks {
                     let bi = c * chunk_size;
                     let same_shape = rows[bi].shape_arc().is_some_and(|s| Arc::ptr_eq(s, fs));
-                    all_uniform &= same_shape;
+                    let same_record_order = records[bi].fields.len() == first_fields.len()
+                        && records[bi]
+                            .fields
+                            .iter()
+                            .zip(first_fields)
+                            .all(|((ka, _), (kb, _))| ka == kb);
+                    all_uniform &= same_shape && same_record_order;
                     if lossless_cols {
                         lossless_cols = same_shape
+                            && same_record_order
                             && rows[bi].cells_slice().len() == first_cells.len()
                             && rows[bi]
                                 .cells_slice()

@@ -2298,8 +2298,18 @@ fn pred_fp_inner(pred: &Pred, negated: bool, depth: usize) -> u64 {
             h.finish()
         }
         Pred::Cmp { field, op, value } => {
-            let eff_op = if negated { invert_cmp_op(*op) } else { *op };
-            cmp_atom_fp(field, eff_op, value)
+            if negated && matches!(op, CmpOp::Eq | CmpOp::Ne) {
+                let eff_op = if *op == CmpOp::Eq {
+                    CmpOp::Ne
+                } else {
+                    CmpOp::Eq
+                };
+                cmp_atom_fp(field, eff_op, value)
+            } else if negated {
+                wrap_not_fp(cmp_atom_fp(field, *op, value))
+            } else {
+                cmp_atom_fp(field, *op, value)
+            }
         }
         Pred::IsNull {
             field,
@@ -2426,18 +2436,6 @@ fn collect_norm_disjunct_fps(pred: &Pred, negated: bool, depth: usize, out: &mut
         }
     }
     out.push(pred_fp_inner(pred, negated, depth));
-}
-
-#[inline]
-const fn invert_cmp_op(op: CmpOp) -> CmpOp {
-    match op {
-        CmpOp::Eq => CmpOp::Ne,
-        CmpOp::Ne => CmpOp::Eq,
-        CmpOp::Gt => CmpOp::Le,
-        CmpOp::Lt => CmpOp::Ge,
-        CmpOp::Ge => CmpOp::Lt,
-        CmpOp::Le => CmpOp::Gt,
-    }
 }
 
 fn wrap_not_fp(inner_fp: u64) -> u64 {

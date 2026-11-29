@@ -236,6 +236,25 @@ impl FsObjectStore {
         }
         Ok(())
     }
+
+    fn check_leaf_no_symlink(&self, p: &Path) -> Result<(), Error> {
+        let mut cur = p.parent();
+        while let Some(anc) = cur {
+            if anc.exists() {
+                self.ensure_within_root(anc)?;
+                break;
+            }
+            cur = anc.parent();
+        }
+        match fs::symlink_metadata(p) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                Err(Error::runtime("symlink not allowed in object store"))
+            }
+            Ok(_) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(io_err(e)),
+        }
+    }
 }
 
 impl ColdObjectStore for FsObjectStore {
@@ -261,6 +280,7 @@ impl ColdObjectStore for FsObjectStore {
 
     fn get(&self, key: &str) -> Result<Option<Vec<u8>>, Error> {
         let p = self.key_to_path(key)?;
+        self.check_leaf_no_symlink(&p)?;
         match fs::read(&p) {
             Ok(bytes) => Ok(Some(bytes)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -278,6 +298,7 @@ impl ColdObjectStore for FsObjectStore {
 
     fn delete(&self, key: &str) -> Result<(), Error> {
         let p = self.key_to_path(key)?;
+        self.check_leaf_no_symlink(&p)?;
         match fs::remove_file(&p) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -680,6 +701,18 @@ pub struct S3HttpObjectStore {
 
 impl S3HttpObjectStore {
     pub fn new(mut cfg: S3Config) -> Result<Self, Error> {
+        let has_ctl = |s: &str| s.bytes().any(|b| b < 0x20 || b == 0x7f);
+        if has_ctl(&cfg.endpoint)
+            || has_ctl(&cfg.region)
+            || has_ctl(&cfg.bucket)
+            || has_ctl(&cfg.access_key)
+            || has_ctl(&cfg.secret_key)
+            || cfg.session_token.as_deref().is_some_and(has_ctl)
+        {
+            return Err(Error::runtime(
+                "S3Config header fields must not contain ASCII control characters",
+            ));
+        }
         if cfg.bucket.trim().is_empty() {
             return Err(Error::runtime("S3Config bucket cannot be empty"));
         }

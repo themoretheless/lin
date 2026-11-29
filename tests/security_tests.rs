@@ -558,3 +558,80 @@ fn test_logs_bounded_value_formatting_lin_1800() {
     let truncated = truncate_log_value(&huge_str, 256);
     assert_eq!(truncated.len(), 256);
 }
+
+#[test]
+fn test_inline_str_new_truncate_utf8_boundary_safety() {
+    let s = format!("{}я", "a".repeat(21));
+    let trunc = lin::InlineStr::new_truncate(&s);
+    assert_eq!(trunc.as_str(), "a".repeat(21));
+}
+
+#[test]
+fn test_import_jsonl_rejects_linql_header_injection() {
+    let mut db = Db::empty();
+    db.run(r#"insert docs { id: "d1", title: "keep me", body: "b", uri: "u://1" }"#)
+        .unwrap();
+
+    let malicious =
+        "{\"a: i64 }\\ndelete docs[id != \\\"\\\"]\\ncol pwn { b\": 1}\n";
+    let mut reader = std::io::Cursor::new(malicious.as_bytes());
+    let err = lin::io_formats::import_jsonl_reader(
+        &mut db,
+        "imported",
+        &mut reader,
+        &lin::io_formats::ImportLimits::default(),
+        &lin::io_formats::ImportSchemaMapping::default(),
+        None,
+        &mut |_, _| {},
+        &|| false,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("invalid imported field identifier"), "{err}");
+    let docs_count = db.run("docs | count").unwrap().scalar().unwrap().as_i64();
+    assert_eq!(docs_count, Some(1));
+    assert!(db.catalog.collection("pwn").is_none());
+}
+
+#[test]
+fn test_fs_object_store_rejects_symlink_and_s3_rejects_crlf() {
+    use lin::{ColdObjectStore, FsObjectStore, S3Config, S3HttpObjectStore};
+
+    #[cfg(unix)]
+    {
+        let root = std::env::temp_dir().join(format!(
+            "lin-fs-symlink-sec-{}",
+            std::process::id()
+        ));
+        let outside = std::env::temp_dir().join(format!(
+            "lin-fs-outside-sec-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::create_dir_all(&root);
+        std::fs::write(&outside, b"secret-outside").unwrap();
+        let store = FsObjectStore::open(&root).unwrap();
+        let link = root.join("leak.bin");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+        assert!(store.get("leak.bin").is_err());
+        assert!(store.delete("leak.bin").is_err());
+        assert_eq!(std::fs::read(&outside).unwrap(), b"secret-outside");
+
+        let _ = std::fs::remove_file(&outside);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    let cfg = S3Config {
+        endpoint: "http://127.0.0.1:9000".to_string(),
+        region: "us-east-1\r\nX-Injected: yes".to_string(),
+        bucket: "lin-bucket".to_string(),
+        access_key: "ak".to_string(),
+        secret_key: "sk".to_string(),
+        ..Default::default()
+    };
+    let err = match S3HttpObjectStore::new(cfg) {
+        Ok(_) => panic!("expected CRLF rejection"),
+        Err(e) => e,
+    };
+    assert!(err.to_string().contains("control characters"), "{err}");
+}

@@ -1223,12 +1223,26 @@ pub fn infer_csv_schema<R: BufRead>(
 // Streaming Importers (`import_jsonl_reader` & `import_csv_reader`)
 // ---------------------------------------------------------------------------
 
+fn is_valid_lin_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 fn ensure_collection_for_rows(
     db: &mut Db,
     collection: &str,
     rows: &[(usize, u64, Vec<u8>, Row)],
     mapping: &ImportSchemaMapping,
 ) -> Result<(), Error> {
+    if !is_valid_lin_ident(collection) {
+        return Err(Error::runtime(format!(
+            "invalid collection identifier {collection:?}"
+        )));
+    }
     if db.catalog.collection(collection).is_some() {
         return Ok(());
     }
@@ -1254,14 +1268,15 @@ fn ensure_collection_for_rows(
     if !field_types.contains_key("id") {
         field_types.insert("id".to_string(), Type::Text);
     }
-    let mut decl = format!("col {collection} {{ ");
-    for (idx, (fname, ty)) in field_types.iter().enumerate() {
-        if idx > 0 {
-            decl.push_str(", ");
+    let mut col_fields: Vec<(String, crate::ast::TypeExpr)> =
+        Vec::with_capacity(field_types.len());
+    for (fname, ty) in &field_types {
+        if !is_valid_lin_ident(fname) {
+            return Err(Error::runtime(format!(
+                "invalid imported field identifier {fname:?}"
+            )));
         }
-        decl.push_str(fname);
-        decl.push_str(": ");
-        if *ty == Type::Vec {
+        let type_expr = if *ty == Type::Vec {
             let dim = rows
                 .iter()
                 .find_map(|(_, _, _, r)| match r.get(fname.as_str()) {
@@ -1290,17 +1305,25 @@ fn ensure_collection_for_rows(
                 })
                 .collect();
             let model = if clean_model.is_empty() {
-                "hash"
+                "hash".to_string()
             } else {
-                clean_model.as_str()
+                clean_model
             };
-            decl.push_str(&format!("vec[{}]@{model}", dim.max(1)));
+            crate::ast::TypeExpr::Vec {
+                dim: dim.max(1) as i64,
+                model,
+            }
         } else {
-            decl.push_str(ty.name());
-        }
+            crate::ast::TypeExpr::Named(ty.name().to_string())
+        };
+        col_fields.push((fname.clone(), type_expr));
     }
-    decl.push_str(" }");
-    db.execute(&decl)?;
+    db.run_stmt(crate::ast::Stmt::Decl(crate::ast::Decl::Col {
+        name: collection.to_string(),
+        append: false,
+        strict: false,
+        fields: col_fields,
+    }))?;
     Ok(())
 }
 

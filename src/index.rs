@@ -1585,11 +1585,20 @@ impl LiveIndex {
             let lower = matches!(op, CmpOp::Gt | CmpOp::Ge);
             let p = value_part(val, now);
             if !lower {
-                // Null has no numeric value and must not enter a covered range.
+                // Null and unrelated types must not enter a typed range scan.
                 lo[pos] = match p {
                     IndexPart::Num(_, _) => IndexPart::Num(0, i32::MIN),
                     IndexPart::Time(_) => IndexPart::Time(i64::MIN),
+                    IndexPart::Text(_) | IndexPart::SmallText(_) => {
+                        IndexPart::SmallText(crate::store::InlineStr::new_truncate(""))
+                    }
                     _ => lo[pos].clone(),
+                };
+            } else if use_.opposite_bound.is_none() {
+                hi[pos] = match p {
+                    IndexPart::Num(_, _) => IndexPart::Num(u64::MAX, i32::MAX),
+                    IndexPart::Time(_) => IndexPart::Time(i64::MAX),
+                    _ => hi[pos].clone(),
                 };
             }
             for (op, value) in std::iter::once((*op, val))
@@ -2060,7 +2069,7 @@ fn value_part(v: &Value, now: i64) -> IndexPart {
         Value::Bool(b) => IndexPart::Bool(*b),
         Value::Timestamp(millis) => IndexPart::Time(*millis),
         Value::Now => IndexPart::Time(now),
-        Value::NowMinus(d) => IndexPart::Time(now - d.as_millis()),
+        Value::NowMinus(d) => IndexPart::Time(now.saturating_sub(d.as_millis())),
         Value::Duration(d) => numeric_part(d.as_millis() as f64, Some(d.as_millis())),
         Value::Param(_) => IndexPart::Null,
     }
@@ -2612,6 +2621,11 @@ fn index_covers_atoms(atoms: &[std::borrow::Cow<'_, Pred>], use_: &IndexUse) -> 
             Pred::Cmp { field, op, value }
                 if matches!(op, CmpOp::Gt | CmpOp::Lt | CmpOp::Ge | CmpOp::Le) =>
             {
+                if matches!(value, Value::Bool(_))
+                    || matches!(value, Value::Float(f) if f.is_nan())
+                {
+                    return false;
+                }
                 let Some((rf, rop, rv)) = &use_.range else {
                     return false;
                 };

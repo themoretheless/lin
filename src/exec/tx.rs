@@ -16,7 +16,7 @@ use crate::persist::{
 use crate::plan::{self, Backend, Effect, Node, NodeKind, Plan};
 use crate::store::{Cell, Row, Store, now_ms};
 
-use super::dml::{stmt_append_only, stmt_schema, stmt_writes};
+use super::dml::{pack_has_reembed, stmt_append_only, stmt_schema, stmt_writes};
 use super::eval::{bind_stmt_params, value_cell};
 use super::prepared::{ExecPlan, Prepared};
 use super::{Db, Done, Handle, pack_affect_n};
@@ -1827,6 +1827,7 @@ impl<'a> Transaction<'a> {
                     {
                         p.catalog_hash = self.db.catalog.hash_str().to_string();
                     }
+                    let has_reembed = pack_has_reembed(&combined);
                     let new_gen = match self
                         .db
                         .durable_commit_batch_or_chunks(combined, self.base_gen)
@@ -1840,6 +1841,16 @@ impl<'a> Transaction<'a> {
                         }
                     };
                     self.db.store.r#gen = new_gen;
+                    if has_reembed && let Some(p) = self.db.persist.as_ref() {
+                        crate::persist::write_head(
+                            &p.dir,
+                            &crate::persist::Head {
+                                r#gen: self.db.store.r#gen,
+                                catalog_hash: p.catalog_hash.clone(),
+                                embed_id: self.db.store.embed_id.clone(),
+                            },
+                        )?;
+                    }
                     if self.disk_savepoint {
                         self.db.store.commit_disk_overlay_savepoint();
                         self.disk_savepoint = false;

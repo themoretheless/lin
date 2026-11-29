@@ -32,7 +32,7 @@ pub(crate) fn value_cell(v: &Value, now: i64) -> Cell {
         Value::Bool(b) => Cell::Bool(*b),
         Value::Timestamp(millis) => Cell::Time(*millis),
         Value::Now => Cell::Time(now),
-        Value::NowMinus(d) => Cell::Time(now - d.as_millis()),
+        Value::NowMinus(d) => Cell::Time(now.saturating_sub(d.as_millis())),
         Value::Duration(d) => Cell::Int(d.as_millis()),
         Value::Name(n) => {
             if n == "null" {
@@ -981,7 +981,7 @@ pub(crate) fn cell_eq_val(left: &Cell, value: &Value, now: i64) -> bool {
         (Cell::Float(x), Value::Int(y)) => int_eq_f64(*y, *x),
         (Cell::Time(x), Value::Timestamp(y)) => *x == *y,
         (Cell::Time(x), Value::Now) => *x == now,
-        (Cell::Time(x), Value::NowMinus(d)) => *x == now - d.as_millis(),
+        (Cell::Time(x), Value::NowMinus(d)) => *x == now.saturating_sub(d.as_millis()),
         (Cell::Int(x), Value::Duration(d)) => *x == d.as_millis(),
         (Cell::Float(x), Value::Duration(d)) => int_eq_f64(d.as_millis(), *x),
         _ => false,
@@ -997,7 +997,7 @@ pub(crate) fn cmp_cell(left: &Cell, value: &Value, op: CmpOp, now: i64) -> bool 
                 (Cell::Int(l), Value::Int(r)) => Some(l.cmp(r)),
                 (Cell::Time(l), Value::Timestamp(r)) => Some(l.cmp(r)),
                 (Cell::Time(l), Value::Now) => Some(l.cmp(&now)),
-                (Cell::Time(l), Value::NowMinus(d)) => Some(l.cmp(&(now - d.as_millis()))),
+                (Cell::Time(l), Value::NowMinus(d)) => Some(l.cmp(&(now.saturating_sub(d.as_millis())))),
                 (Cell::Int(l), Value::Duration(d)) => Some(l.cmp(&d.as_millis())),
                 (Cell::Float(l), Value::Float(r)) => l.partial_cmp(r),
                 (Cell::Int(l), Value::Float(r)) => cmp_i64_f64(*l, *r),
@@ -1629,8 +1629,10 @@ pub(crate) fn window_values_len(
             let off = *offset;
             (0..n)
                 .map(|i| {
-                    if i + off < tv.len() {
-                        tv[i + off].clone_for_borrow()
+                    if let Some(idx) = i.checked_add(off)
+                        && idx < tv.len()
+                    {
+                        tv[idx].clone_for_borrow()
                     } else {
                         Cell::Null
                     }

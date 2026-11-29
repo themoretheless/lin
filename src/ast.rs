@@ -496,17 +496,20 @@ impl Pred {
                         field,
                         negated: !negated,
                     },
-                    Pred::Cmp { field, op, value } => Pred::Cmp {
-                        field,
-                        op: match op {
-                            CmpOp::Eq => CmpOp::Ne,
-                            CmpOp::Ne => CmpOp::Eq,
-                            CmpOp::Gt => CmpOp::Le,
-                            CmpOp::Lt => CmpOp::Ge,
-                            CmpOp::Ge => CmpOp::Lt,
-                            CmpOp::Le => CmpOp::Gt,
+                    Pred::Cmp { field, op, value } => match op {
+                        CmpOp::Eq => Pred::Cmp {
+                            field,
+                            op: CmpOp::Ne,
+                            value,
                         },
-                        value,
+                        CmpOp::Ne => Pred::Cmp {
+                            field,
+                            op: CmpOp::Eq,
+                            value,
+                        },
+                        CmpOp::Gt | CmpOp::Lt | CmpOp::Ge | CmpOp::Le => Pred::Not(Box::new(
+                            Pred::Cmp { field, op, value },
+                        )),
                     },
                     other => Pred::Not(Box::new(other)),
                 }

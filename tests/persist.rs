@@ -6080,3 +6080,91 @@ fn declared_column_mirror_matches_row_pipeline() {
     decl.declare_columns("ev", &[]).unwrap();
     check(&mut plain, &mut decl, "undeclared");
 }
+
+#[test]
+fn test_checkpoint_lcol_roundtrip_with_wal_dictionary_writer_enabled() {
+    struct ResetDict(bool);
+    impl Drop for ResetDict {
+        fn drop(&mut self) {
+            lin::persist::set_wal_dictionary_writer(self.0);
+        }
+    }
+    let _reset = ResetDict(lin::persist::wal_dictionary_writer());
+    lin::persist::set_wal_dictionary_writer(true);
+
+    let dir = std::env::temp_dir().join(format!(
+        "lin-dict-snap-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    {
+        let emb = std::sync::Arc::new(lin::HashingEmbedder::new("dict-snap/256", 256));
+        let mut db = Db::open(&dir).unwrap().with_embedder(emb).with_wal_dictionary(true);
+        // Enough sparse/repeated vectors across rows to trigger dictionary writer if allowed.
+        let mut stmts = String::from("insert docs [");
+        for i in 0..300 {
+            if i > 0 {
+                stmts.push(',');
+            }
+            let topic = ["wal shipping", "vector search", "graph walk", "cold tier"][i % 4];
+            stmts.push_str(&format!(
+                r#"{{ id: "d{i}", uri: "lin://ds/{i}", title: "doc {topic}", body: "same sparse {topic}" }}"#
+            ));
+        }
+        stmts.push(']');
+        db.run(&stmts).unwrap();
+        db.checkpoint().unwrap();
+    }
+    let emb = std::sync::Arc::new(lin::HashingEmbedder::new("dict-snap/256", 256));
+    let mut reopened = Db::open(&dir).unwrap().with_embedder(emb);
+    let cnt = reopened.run("docs | count").unwrap().scalar().unwrap().as_i64();
+    assert_eq!(cnt, Some(300));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_tx_reembed_rollback_and_commit_across_reopen() {
+    let dir = std::env::temp_dir().join(format!(
+        "lin-tx-reembed-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let emb_a = std::sync::Arc::new(lin::HashingEmbedder::new("reembed-a/16", 16));
+    let emb_b = std::sync::Arc::new(lin::HashingEmbedder::new("reembed-b/32", 32));
+
+    {
+        let mut db = Db::open(&dir).unwrap().with_embedder(emb_a.clone());
+        db.run(r#"insert docs [{ id: "r1", uri: "lin://r/1", title: "distributed raft log" }]"#)
+            .unwrap();
+        db = db.with_embedder(emb_b.clone());
+        {
+            let mut tx = db.transaction().unwrap();
+            tx.run("reembed docs").unwrap();
+            tx.rollback().unwrap();
+        }
+        assert_eq!(db.store.embed_id, "reembed-a/16");
+    }
+
+    {
+        let mut recovered = Db::open(&dir).unwrap().with_embedder(emb_a);
+        let row = recovered
+            .run(r#"docs | id == "r1" | { embedding }"#)
+            .unwrap();
+        let vec = row.rows[0].get("embedding").and_then(lin::Cell::as_vec).unwrap();
+        assert_eq!(vec.len(), 16);
+
+        recovered = recovered.with_embedder(emb_b.clone());
+        let mut tx = recovered.transaction().unwrap();
+        tx.run("reembed docs").unwrap();
+        tx.commit().unwrap();
+    }
+
+    let mut final_db = Db::open(&dir).unwrap().with_embedder(emb_b);
+    assert_eq!(final_db.store.embed_id, "reembed-b/32");
+    let row = final_db
+        .run(r#"docs | id == "r1" | { embedding }"#)
+        .unwrap();
+    let vec = row.rows[0].get("embedding").and_then(lin::Cell::as_vec).unwrap();
+    assert_eq!(vec.len(), 32);
+    let _ = std::fs::remove_dir_all(&dir);
+}

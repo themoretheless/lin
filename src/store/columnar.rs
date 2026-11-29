@@ -740,7 +740,11 @@ impl Store {
             return None;
         }
         let n = self.docs_id.len();
-        if n != self.collections.get("docs").map_or(0, Vec::len) {
+        if n != self.collections.get("docs").map_or(0, Vec::len)
+            || self.docs_title.len() != n
+            || self.docs_layer.len() != n
+            || self.docs_wing.len() != n
+        {
             return None;
         }
         let dict = match filter_field {
@@ -887,7 +891,11 @@ impl Store {
         }
 
         let n = self.docs_id.len();
-        if n != self.collections.get("docs").map_or(0, Vec::len) {
+        if n != self.collections.get("docs").map_or(0, Vec::len)
+            || self.docs_title.len() != n
+            || self.docs_layer.len() != n
+            || self.docs_wing.len() != n
+        {
             return None;
         }
         let total_idxs = idxs.len();
@@ -951,8 +959,9 @@ impl Store {
                 });
 
                 let out = unsafe {
+                    let cap = out_buffer.capacity();
                     let mut b = std::mem::ManuallyDrop::new(out_buffer);
-                    Vec::from_raw_parts(b.as_mut_ptr() as *mut Row, total_idxs, total_idxs)
+                    Vec::from_raw_parts(b.as_mut_ptr() as *mut Row, total_idxs, cap)
                 };
                 return Some(out);
             }

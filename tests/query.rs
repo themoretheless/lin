@@ -928,3 +928,81 @@ async fn async_concurrent_readers_and_transactions() {
     assert_eq!(sync_many[0].rows[0]["email"].text(), Some("carol@lin.dev"));
     assert_eq!(sync_many[1].rows[0]["total"].as_f64(), Some(250.0));
 }
+
+#[test]
+fn test_bulk_insert_reordered_fields_catches_duplicate_pk() {
+    let mut db = Db::empty();
+    db.run("col items { id: text, name: text }").unwrap();
+    let mut rows_lit = String::from("insert items [");
+    for i in 0..520 {
+        if i > 0 {
+            rows_lit.push(',');
+        }
+        if i < 64 {
+            rows_lit.push_str(&format!(r#"{{ id: "k{i}", name: "n{i}" }}"#));
+        } else if i == 100 {
+            rows_lit.push_str(r#"{ name: "dup", id: "k0" }"#);
+        } else {
+            rows_lit.push_str(&format!(r#"{{ name: "n{i}", id: "k{i}" }}"#));
+        }
+    }
+    rows_lit.push(']');
+    let err = db.run(&rows_lit).unwrap_err();
+    assert!(err.to_string().contains("duplicate") || err.to_string().contains("unique"), "{err}");
+    assert_eq!(db.run("items | count").unwrap().scalar().unwrap().as_i64(), Some(0));
+}
+
+#[test]
+fn test_not_inequality_preserves_null_and_indexed_range_excludes_null_and_text() {
+    let mut db = Db::empty();
+    db.run("col rooms { id: text, score: f64 | text }").unwrap();
+    db.run("index rooms [score]").unwrap();
+    db.run(
+        r#"insert rooms [
+            { id: "r1", score: 10.0 },
+            { id: "r2", score: 80.0 },
+            { id: "r3", score: null },
+            { id: "r4" },
+            { id: "r5", score: "zebra" }
+        ]"#,
+    )
+    .unwrap();
+
+    let via_run: Vec<String> = db
+        .run("rooms | not (score > 50.0) | sort id asc | { id } | take all")
+        .unwrap()
+        .rows
+        .iter()
+        .filter_map(|r| r.get("id").and_then(|c| c.text()).map(str::to_string))
+        .collect();
+    let via_batch: Vec<String> = db
+        .run_batch("rooms | not (score > 50.0) | sort id asc | { id } | take all")
+        .unwrap()
+        .to_rows()
+        .iter()
+        .filter_map(|r| r.get("id").and_then(|c| c.text()).map(str::to_string))
+        .collect();
+    assert_eq!(via_run, vec!["r1", "r3", "r4", "r5"]);
+    assert_eq!(via_batch, via_run);
+
+    let gt_zero: Vec<String> = db
+        .run("rooms | score > 0.0 | sort id asc | { id } | take all")
+        .unwrap()
+        .rows
+        .iter()
+        .filter_map(|r| r.get("id").and_then(|c| c.text()).map(str::to_string))
+        .collect();
+    assert_eq!(gt_zero, vec!["r1", "r2"]);
+}
+
+#[test]
+fn test_window_lead_negative_offset_rejected() {
+    let mut db = Db::empty();
+    db.run("col w { id: text, v: i64 }").unwrap();
+    db.run(r#"insert w [{ id: "w1", v: 1 }, { id: "w2", v: 2 }]"#)
+        .unwrap();
+    let err = db
+        .run("w | window lead(-1) v sort id asc as nxt")
+        .unwrap_err();
+    assert!(err.to_string().contains("non-negative"), "{err}");
+}

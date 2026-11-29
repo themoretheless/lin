@@ -324,7 +324,10 @@ impl InlineStr {
     #[inline]
     pub fn new_truncate(s: &str) -> Self {
         let b = s.as_bytes();
-        let len = b.len().min(Self::MAX_LEN);
+        let mut len = b.len().min(Self::MAX_LEN);
+        while len > 0 && !s.is_char_boundary(len) {
+            len -= 1;
+        }
         let mut buf = [0u8; 22];
         buf[..len].copy_from_slice(&b[..len]);
         Self {

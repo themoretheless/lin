@@ -7858,14 +7858,8 @@ impl DiskEngine {
                         Vec::new()
                     } else {
                         let mut col_buf = Vec::new();
-                        let raw = if let Some((magic, _)) =
-                            crate::persist::encode_insert_rows_direct(0, 0, "", batch, &mut col_buf)
-                        {
-                            let mut framed = Vec::with_capacity(8 + col_buf.len());
-                            framed.extend_from_slice(b"LCOL");
-                            framed.extend_from_slice(&magic);
-                            framed.extend_from_slice(&col_buf);
-                            framed
+                        let raw = if crate::persist::encode_insert_rows_lcol(batch, &mut col_buf) {
+                            col_buf
                         } else {
                             rmp_serde::encode::to_vec_named(batch).map_err(io_err)?
                         };

@@ -989,9 +989,15 @@ impl Db {
         }
     }
 
-    /// Recompute `embedding` for every row in a collection that has a vec field,
-    /// durably logging the updated vectors and `embed_id` to the WAL when persistent.
-    pub fn reembed_collection(&mut self, collection: &str) -> Result<usize, Error> {
+    pub(crate) fn reembed_collection_in_memory(
+        &mut self,
+        collection: &str,
+    ) -> Result<(usize, Option<crate::persist::Pack>), Error> {
+        if self.read_only {
+            return Err(Error::permission_denied(
+                "read-only database: writes not allowed",
+            ));
+        }
         if self.follower {
             return Err(Error::runtime("follower is read-only"));
         }
@@ -1045,20 +1051,38 @@ impl Db {
         if self.store.hnsw.contains_key(collection) {
             self.store.build_hnsw(collection, 16, 64);
         }
+        let updated_rows: Vec<Row> = self
+            .store
+            .collection(collection)
+            .iter()
+            .filter(|r| row_text(r, "id").is_some())
+            .cloned()
+            .collect();
+        let pack = if updated_rows.is_empty() {
+            crate::persist::Pack::Reembed
+        } else {
+            crate::persist::Pack::Batch {
+                packs: vec![
+                    crate::persist::Pack::Update {
+                        collection: collection.to_string(),
+                        rows: updated_rows,
+                    },
+                    crate::persist::Pack::Reembed,
+                ],
+            }
+        };
+        self.clear_plan_cache();
+        self.reader_cache = None;
+        Ok((n, Some(pack)))
+    }
+
+    /// Recompute `embedding` for every row in a collection that has a vec field,
+    /// durably logging the updated vectors and `embed_id` to the WAL when persistent.
+    pub fn reembed_collection(&mut self, collection: &str) -> Result<usize, Error> {
+        let (n, pack_opt) = self.reembed_collection_in_memory(collection)?;
         if let Some(p) = self.persist.as_mut() {
             p.catalog_hash = self.catalog.hash_str().to_string();
-            let updated_rows: Vec<Row> = self
-                .store
-                .collection(collection)
-                .iter()
-                .filter(|r| row_text(r, "id").is_some())
-                .cloned()
-                .collect();
-            if !updated_rows.is_empty() {
-                let pack = crate::persist::Pack::Update {
-                    collection: collection.to_string(),
-                    rows: updated_rows,
-                };
+            if let Some(pack) = pack_opt {
                 self.store.durable_commit(p, pack)?;
                 self.store.r#gen = self.store.r#gen.saturating_add(1);
             }
@@ -1071,8 +1095,6 @@ impl Db {
                 },
             )?;
         }
-        self.clear_plan_cache();
-        self.reader_cache = None;
         Ok(n)
     }
 

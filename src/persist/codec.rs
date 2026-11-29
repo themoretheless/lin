@@ -743,6 +743,7 @@ pub(crate) fn prepare_insert_columns_ext(
         collection,
         rows,
         uniform_keys,
+        true,
         &mut bytes,
     ) {
         let n = rows.len() as u32;
@@ -1763,6 +1764,15 @@ fn append_vec_rows_field_parallel(
         fn drop(&mut self) {
             if std::thread::panicking() {
                 self.0.aborted.store(true, Ordering::Relaxed);
+                let prev = self
+                    .0
+                    .next_chunk
+                    .swap(self.0.total_chunks, Ordering::AcqRel);
+                if prev < self.0.total_chunks {
+                    self.0
+                        .done_chunks
+                        .fetch_add(self.0.total_chunks - prev, Ordering::AcqRel);
+                }
             }
             while self.0.done_chunks.load(Ordering::Acquire) < self.0.total_chunks {
                 if !self.0.finished.load(Ordering::Acquire) {
@@ -1836,13 +1846,23 @@ pub(crate) fn encode_insert_rows_direct_ext(
     uniform_keys: bool,
     buf: &mut Vec<u8>,
 ) -> Option<([u8; 4], Vec<String>)> {
-    encode_insert_rows_direct_at(0, rec_gen, next_id, collection, rows, uniform_keys, buf)
+    encode_insert_rows_direct_at(
+        0,
+        rec_gen,
+        next_id,
+        collection,
+        rows,
+        uniform_keys,
+        true,
+        buf,
+    )
 }
 
 /// Encode snapshot rows directly into `buf` with an in-place 8-byte `LCOL` + `magic` header,
 /// avoiding a second buffer allocation and `memcpy` per chunk.
-pub(super) fn encode_insert_rows_lcol(rows: &[Row], buf: &mut Vec<u8>) -> bool {
-    let Some((magic, _)) = encode_insert_rows_direct_at(8, 0, 0, "", rows, false, buf) else {
+pub(crate) fn encode_insert_rows_lcol(rows: &[Row], buf: &mut Vec<u8>) -> bool {
+    let Some((magic, _)) = encode_insert_rows_direct_at(8, 0, 0, "", rows, false, false, buf)
+    else {
         return false;
     };
     buf[..4].copy_from_slice(b"LCOL");
@@ -1857,6 +1877,7 @@ fn encode_insert_rows_direct_at(
     collection: &str,
     rows: &[Row],
     uniform_keys: bool,
+    allow_dict: bool,
     buf: &mut Vec<u8>,
 ) -> Option<([u8; 4], Vec<String>)> {
     if rows.is_empty() {
@@ -2092,7 +2113,7 @@ fn encode_insert_rows_direct_at(
                     let mut accepted_sparse = false;
                     let mut used_dict = false;
                     let mark = buf.len();
-                    let mut try_raw_sparse = !dictionary_writer_enabled();
+                    let mut try_raw_sparse = !allow_dict || !dictionary_writer_enabled();
                     if !try_raw_sparse {
                         let dict_give_up = if has_empty {
                             usize::MAX

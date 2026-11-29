@@ -137,15 +137,27 @@ impl WalSyncGroup {
     /// Leader-follower group sync barrier: guarantees `target_seq` is durably flushed on disk
     /// before returning `Ok(())`.
     pub(crate) fn wait_synced(&self, target_seq: u64, sync_file: File) -> Result<(), Error> {
+        struct SyncingResetGuard<'a>(&'a WalSyncGroup, bool);
+        impl Drop for SyncingResetGuard<'_> {
+            fn drop(&mut self) {
+                if self.1 {
+                    let mut g = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+                    g.syncing = false;
+                    self.0.cv.notify_all();
+                }
+            }
+        }
+
         let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
         loop {
+            if let Some((lo, hi, ref err)) = g.last_error
+                && target_seq > lo
+                && target_seq <= hi
+                && !g.syncing
+            {
+                return Err(err.clone());
+            }
             if g.synced_seq >= target_seq {
-                if let Some((lo, hi, ref err)) = g.last_error
-                    && target_seq > lo
-                    && target_seq <= hi
-                {
-                    return Err(err.clone());
-                }
                 return Ok(());
             }
             if g.syncing {
@@ -157,8 +169,10 @@ impl WalSyncGroup {
             let batch_hi = g.written_seq.max(target_seq);
             drop(g);
 
+            let mut panic_guard = SyncingResetGuard(self, true);
             let sync_res = crate::persist::durable_sync(&sync_file)
                 .map_err(|e| Error::runtime(format!("group commit sync failed: {e}")));
+            panic_guard.1 = false;
 
             g = self.state.lock().unwrap_or_else(|e| e.into_inner());
             g.syncing = false;
@@ -173,14 +187,14 @@ impl WalSyncGroup {
                         g.last_error = None;
                     }
                     self.synced_seq.store(g.synced_seq, Ordering::Release);
+                    self.cv.notify_all();
                 }
                 Err(err) => {
-                    g.synced_seq = g.synced_seq.max(batch_hi);
-                    g.last_error = Some((batch_lo, batch_hi, err));
-                    self.synced_seq.store(g.synced_seq, Ordering::Release);
+                    g.last_error = Some((batch_lo, batch_hi, err.clone()));
+                    self.cv.notify_all();
+                    return Err(err);
                 }
             }
-            self.cv.notify_all();
         }
     }
 

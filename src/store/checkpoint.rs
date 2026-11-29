@@ -1987,14 +1987,8 @@ fn write_snapshot_stubbing_cold(
                     return Ok(Vec::new());
                 }
                 let mut col_buf = Vec::new();
-                let raw = if let Some((magic, _)) =
-                    persist::encode_insert_rows_direct(0, 0, "", rows, &mut col_buf)
-                {
-                    let mut framed = Vec::with_capacity(8 + col_buf.len());
-                    framed.extend_from_slice(b"LCOL");
-                    framed.extend_from_slice(&magic);
-                    framed.extend_from_slice(&col_buf);
-                    framed
+                let raw = if persist::encode_insert_rows_lcol(rows, &mut col_buf) {
+                    col_buf
                 } else {
                     rmp_serde::encode::to_vec_named(rows).map_err(persist::io_err)?
                 };

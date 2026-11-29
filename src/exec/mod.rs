@@ -41,7 +41,7 @@ pub(crate) use join::{
     rows_to_rough_batch,
 };
 
-use dml::{pack_has_schema, stmt_append_only, stmt_schema, stmt_writes};
+use dml::{pack_has_reembed, pack_has_schema, stmt_append_only, stmt_schema, stmt_writes};
 use gpu_ops::rows_to_query_batch;
 use prepared::stmt_has_param;
 use tx::{Undo, dummy_dml_plan};
@@ -4656,6 +4656,7 @@ impl Db {
                 self.rollback(undo, cat_backup, base_gen);
                 return Err(e);
             }
+            let has_reembed = pack.as_ref().is_some_and(pack_has_reembed);
             if let Some(pack) = pack {
                 if let Some(p) = self.persist.as_mut()
                     && p.log_bytes > self.quotas.max_log_bytes
@@ -4683,6 +4684,16 @@ impl Db {
                 }
             }
             self.store.r#gen = self.store.r#gen.saturating_add(1);
+            if has_reembed && let Some(p) = self.persist.as_ref() {
+                crate::persist::write_head(
+                    &p.dir,
+                    &crate::persist::Head {
+                        r#gen: self.store.r#gen,
+                        catalog_hash: p.catalog_hash.clone(),
+                        embed_id: self.store.embed_id.clone(),
+                    },
+                )?;
+            }
             if matches!(undo, Undo::Full(_)) {
                 self.store.commit_disk_overlay_savepoint();
             }
