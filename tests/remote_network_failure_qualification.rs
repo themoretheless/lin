@@ -21,15 +21,31 @@ fn flaky() -> Arc<Flaky> {
     Arc::new(Flaky { inner: MemoryObjectStore::new(), fail_gets: AtomicU32::new(0), puts_left: AtomicU32::new(u32::MAX) })
 }
 
+fn dec_if_nonzero(a: &AtomicU32, keep_max: bool) -> bool {
+    let mut cur = a.load(Ordering::SeqCst);
+    loop {
+        if keep_max && cur == u32::MAX {
+            return true;
+        }
+        if cur == 0 {
+            return false;
+        }
+        match a.compare_exchange_weak(cur, cur - 1, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return true,
+            Err(next) => cur = next,
+        }
+    }
+}
+
 impl ColdObjectStore for Flaky {
     fn put(&self, key: &str, bytes: &[u8]) -> Result<(), Error> {
-        if self.puts_left.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| if n == u32::MAX { Some(n) } else { n.checked_sub(1) }).is_err() {
+        if !dec_if_nonzero(&self.puts_left, true) {
             return Err(Error::runtime("network: connection reset"));
         }
         self.inner.put(key, bytes)
     }
     fn get(&self, key: &str) -> Result<Option<Vec<u8>>, Error> {
-        if self.fail_gets.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
+        if dec_if_nonzero(&self.fail_gets, false) {
             return Err(Error::runtime("network: timed out"));
         }
         self.inner.get(key)
