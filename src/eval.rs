@@ -34,7 +34,13 @@ pub(crate) fn value_cell(v: &Value, now: i64) -> Cell {
         Value::Now => Cell::Time(now),
         Value::NowMinus(d) => Cell::Time(now - d.as_millis()),
         Value::Duration(d) => Cell::Int(d.as_millis()),
-        Value::Name(n) => Cell::text_arc(n.as_str()),
+        Value::Name(n) => {
+            if n == "null" {
+                Cell::Null
+            } else {
+                Cell::text_arc(n.as_str())
+            }
+        }
         Value::Param(_) => Cell::Null,
     }
 }
@@ -270,6 +276,153 @@ pub(crate) fn bind_stmt_params(
             rel: rel.clone(),
             from: bind_val(from),
             to: bind_val(to),
+        },
+        other => other.clone(),
+    }
+}
+
+/// Safely substitute AST [`Value`]s into `:param` / `$param` placeholders without string interpolation (`LIN-0458`).
+pub(crate) fn bind_stmt_ast_values(
+    stmt: &crate::ast::Stmt,
+    params: &[(&str, Value)],
+) -> crate::ast::Stmt {
+    use crate::ast::{EdgeTarget, InsertEdge, Query, Record, Step, Stmt};
+
+    fn lookup_ast_val<'a>(params: &'a [(&str, Value)], name: &str) -> Option<&'a Value> {
+        params.iter().rfind(|(k, _)| {
+            let clean = k.strip_prefix(':').or_else(|| k.strip_prefix('$')).unwrap_or(k);
+            clean == name
+        }).map(|(_, v)| v)
+    }
+
+    fn bind_val(v: &Value, params: &[(&str, Value)]) -> Value {
+        match v {
+            Value::Param(name) => lookup_ast_val(params, name)
+                .cloned()
+                .unwrap_or_else(|| v.clone()),
+            other => other.clone(),
+        }
+    }
+
+    fn bind_pred(pred: &Pred, params: &[(&str, Value)]) -> Pred {
+        match pred {
+            Pred::And(a, b) => Pred::And(
+                Box::new(bind_pred(a, params)),
+                Box::new(bind_pred(b, params)),
+            ),
+            Pred::Or(a, b) => Pred::Or(
+                Box::new(bind_pred(a, params)),
+                Box::new(bind_pred(b, params)),
+            ),
+            Pred::Not(inner) => Pred::Not(Box::new(bind_pred(inner, params))),
+            Pred::Cmp { field, op, value } => Pred::Cmp {
+                field: field.clone(),
+                op: *op,
+                value: bind_val(value, params),
+            },
+            Pred::In { field, values } => Pred::In {
+                field: field.clone(),
+                values: values.iter().map(|v| bind_val(v, params)).collect(),
+            },
+            other => other.clone(),
+        }
+    }
+
+    fn bind_rec(rec: &Record, params: &[(&str, Value)]) -> Record {
+        Record {
+            fields: rec
+                .fields
+                .iter()
+                .map(|(k, v)| (k.clone(), bind_val(v, params)))
+                .collect(),
+        }
+    }
+
+    fn bind_query(q: &Query, params: &[(&str, Value)]) -> Query {
+        Query {
+            explain: q.explain,
+            ignore_filter: q.ignore_filter,
+            source: q.source.clone(),
+            steps: q
+                .steps
+                .iter()
+                .map(|step| match step {
+                    Step::Filter(p) => Step::Filter(bind_pred(p, params)),
+                    Step::Union(rhs) => Step::Union(bind_query(rhs, params)),
+                    other => other.clone(),
+                })
+                .collect(),
+        }
+    }
+
+    match stmt {
+        Stmt::Query(q) => Stmt::Query(bind_query(q, params)),
+        Stmt::IdbSlice { query } => Stmt::IdbSlice {
+            query: bind_query(query, params),
+        },
+        Stmt::Let { name, query } => Stmt::Let {
+            name: name.clone(),
+            query: bind_query(query, params),
+        },
+        Stmt::Insert {
+            collection,
+            records,
+            edges,
+        } => Stmt::Insert {
+            collection: collection.clone(),
+            records: records.iter().map(|r| bind_rec(r, params)).collect(),
+            edges: edges
+                .iter()
+                .map(|e| InsertEdge {
+                    rel: e.rel.clone(),
+                    target: match &e.target {
+                        EdgeTarget::Page(p) => EdgeTarget::Page(p.clone()),
+                        EdgeTarget::Value(v) => EdgeTarget::Value(bind_val(v, params)),
+                    },
+                })
+                .collect(),
+        },
+        Stmt::AppendFacts { records } => Stmt::AppendFacts {
+            records: records.iter().map(|r| bind_rec(r, params)).collect(),
+        },
+        Stmt::AppendEdges { edges } => Stmt::AppendEdges {
+            edges: edges
+                .iter()
+                .map(|e| crate::ast::EdgeLit {
+                    rel: e.rel.clone(),
+                    from: bind_val(&e.from, params),
+                    to: bind_val(&e.to, params),
+                })
+                .collect(),
+        },
+        Stmt::Update {
+            collection,
+            pred,
+            cas,
+            cas_each,
+            record,
+        } => Stmt::Update {
+            collection: collection.clone(),
+            pred: pred.as_ref().map(|p| bind_pred(p, params)),
+            cas: cas.clone(),
+            cas_each: *cas_each,
+            record: bind_rec(record, params),
+        },
+        Stmt::Delete {
+            collection,
+            pred,
+            cas,
+            cas_each,
+        } => Stmt::Delete {
+            collection: collection.clone(),
+            pred: bind_pred(pred, params),
+            cas: cas.clone(),
+            cas_each: *cas_each,
+        },
+        Stmt::DeleteEdge { rel, from, to } => Stmt::DeleteEdge {
+            rel: rel.clone(),
+            from: bind_val(from, params),
+            to: bind_val(to, params),
         },
         other => other.clone(),
     }

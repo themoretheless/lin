@@ -22,6 +22,38 @@ use super::prepared::{ExecPlan, Prepared};
 use super::{Db, Done, Handle, pack_affect_n};
 
 static NEXT_TX_ID: AtomicU64 = AtomicU64::new(1);
+static ACTIVE_TX_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static ACTIVE_TX_DBS: Mutex<smallvec::SmallVec<[usize; 8]>> =
+    Mutex::new(smallvec::SmallVec::new_const());
+
+pub(crate) fn mark_db_tx_open(db: &Db) {
+    let key = std::ptr::from_ref::<Db>(db) as usize;
+    ACTIVE_TX_COUNT.fetch_add(1, Ordering::Relaxed);
+    if let Ok(mut guard) = ACTIVE_TX_DBS.lock() {
+        guard.push(key);
+    }
+}
+
+pub(crate) fn mark_db_tx_closed(db: &Db) {
+    let key = std::ptr::from_ref::<Db>(db) as usize;
+    if let Ok(mut guard) = ACTIVE_TX_DBS.lock()
+        && let Some(pos) = guard.iter().position(|&k| k == key)
+    {
+        guard.swap_remove(pos);
+    }
+    ACTIVE_TX_COUNT.fetch_sub(1, Ordering::Relaxed);
+}
+
+#[inline]
+pub(crate) fn is_db_in_explicit_tx(db: &Db) -> bool {
+    if ACTIVE_TX_COUNT.load(Ordering::Relaxed) == 0 {
+        return false;
+    }
+    let key = std::ptr::from_ref::<Db>(db) as usize;
+    ACTIVE_TX_DBS
+        .lock()
+        .map_or(false, |guard| guard.contains(&key))
+}
 
 const TX_META_SHARDS: usize = 64;
 
@@ -730,6 +762,22 @@ impl<'a> Transaction<'a> {
         if !self.db.catalog.fks.is_empty() {
             self.db.check_row_fks(collection, &row)?;
         }
+        if let Some(col_def) = self.db.catalog.collection(collection)
+            && col_def.has_extended_validation(&self.db.catalog)
+        {
+            let mode = col_def.effective_schema_mode(&self.db.catalog);
+            col_def.validate_row(&row, mode, false)?;
+        }
+        if !self.db.catalog.constraints.is_empty() {
+            crate::constraints::check_write_constraints(
+                self.db,
+                collection,
+                std::slice::from_ref(&row),
+                &[],
+                true,
+                now,
+            )?;
+        }
         if needs_embed {
             self.db
                 .maybe_embed_rows(collection, std::slice::from_mut(&mut row))?;
@@ -904,6 +952,22 @@ impl<'a> Transaction<'a> {
         }
         if !self.db.catalog.fks.is_empty() {
             self.db.check_row_fks(&collection, &row)?;
+        }
+        if let Some(col_def) = self.db.catalog.collection(&collection)
+            && col_def.has_extended_validation(&self.db.catalog)
+        {
+            let mode = col_def.effective_schema_mode(&self.db.catalog);
+            col_def.validate_row(&row, mode, false)?;
+        }
+        if !self.db.catalog.constraints.is_empty() {
+            crate::constraints::check_write_constraints(
+                self.db,
+                &collection,
+                std::slice::from_ref(&row),
+                &[],
+                true,
+                now,
+            )?;
         }
         if needs_embed {
             self.db
@@ -1518,6 +1582,12 @@ impl<'a> Transaction<'a> {
         if take_tx_runtime_state(self.db_key()).is_none() {
             NEXT_TX_ID.fetch_add(1, Ordering::Relaxed);
         }
+        if let Err(e) = crate::constraints::verify_deferred_constraints(self.db) {
+            self.abort_into_rollback();
+            self.committed = true;
+            inc_rollback_commit_err();
+            return Err(e);
+        }
         if let Err(e) = self.db.check_quotas() {
             self.abort_into_rollback();
             self.committed = true;
@@ -1613,6 +1683,7 @@ impl<'a> Transaction<'a> {
 
 impl Drop for Transaction<'_> {
     fn drop(&mut self) {
+        mark_db_tx_closed(self.db);
         if !self.committed {
             let had_stmt_err = match take_tx_runtime_state(self.db_key()) {
                 Some(st) => st.had_stmt_error,

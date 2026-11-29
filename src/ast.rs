@@ -875,6 +875,7 @@ pub enum Decl {
     Col {
         name: String,
         append: bool,
+        strict: bool,
         fields: Vec<(String, TypeExpr)>,
     },
     Rel {
@@ -914,12 +915,61 @@ pub enum Decl {
         name: String,
         fields: Vec<(String, TypeExpr)>,
     },
+    /// Named schema constraint (`UNIQUE`, `CHECK`, `NOT NULL`, `FOREIGN KEY`) (`LIN-0421`).
+    Constraint(crate::constraints::NamedConstraint),
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum TypeExpr {
     Named(String),
     Vec { dim: i64, model: String },
+    /// Scalar union type `t1 | t2 | ...` (`LIN-0494`).
+    Union(Vec<String>),
+    /// Explicit nullability annotation (`type!` -> `nullable: false`, `type?` -> `nullable: true`) (`LIN-0493`).
+    Annotated {
+        inner: Box<TypeExpr>,
+        nullable: bool,
+    },
+}
+
+impl TypeExpr {
+    /// Encode into the compact string form stored inside `Pack::SchemaCol` / `Pack::SchemaOwned`.
+    pub fn to_schema_snap_str(&self) -> String {
+        match self {
+            TypeExpr::Named(t) => t.clone(),
+            TypeExpr::Vec { model, .. } => format!("vec@{model}"),
+            TypeExpr::Union(parts) => parts.join("|"),
+            TypeExpr::Annotated { inner, nullable } => {
+                let suffix = if *nullable { '?' } else { '!' };
+                format!("{}{suffix}", inner.to_schema_snap_str())
+            }
+        }
+    }
+
+    /// Reconstruct a [`TypeExpr`] from a `Pack::SchemaCol` / `ColSnap` type string.
+    pub fn from_schema_snap_str(raw: &str) -> Self {
+        let s = raw.trim();
+        if let Some(base) = s.strip_suffix('!') {
+            return TypeExpr::Annotated {
+                inner: Box::new(Self::from_schema_snap_str(base)),
+                nullable: false,
+            };
+        }
+        if let Some(base) = s.strip_suffix('?') {
+            return TypeExpr::Annotated {
+                inner: Box::new(Self::from_schema_snap_str(base)),
+                nullable: true,
+            };
+        }
+        if s.starts_with("vec@") {
+            return TypeExpr::Named("vec".to_string());
+        }
+        if s.contains('|') {
+            let parts: Vec<String> = s.split('|').map(|p| p.trim().to_string()).collect();
+            return TypeExpr::Union(parts);
+        }
+        TypeExpr::Named(s.to_string())
+    }
 }
 
 impl Stmt {

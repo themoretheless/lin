@@ -955,7 +955,7 @@ impl Store {
         for (name, fields) in &self.extra_owned {
             let fields = fields
                 .iter()
-                .map(|(n, t)| (n.clone(), TypeExpr::Named(t.clone())))
+                .map(|(n, t)| (n.clone(), TypeExpr::from_schema_snap_str(t)))
                 .collect();
             let _ = cat.apply_decl(&Decl::Owned {
                 name: name.clone(),
@@ -966,40 +966,32 @@ impl Store {
             if let Some(existing) = cat.collections.get_mut(&c.name) {
                 for (fname, tname) in &c.fields {
                     if !existing.fields.contains_key(fname) {
-                        let clean_t = if tname.starts_with("vec@") {
-                            "vec"
-                        } else {
-                            tname.as_str()
-                        };
-                        if let Some(ty) = crate::catalog::Type::from_name(clean_t) {
-                            existing.fields.insert(
-                                fname.clone(),
-                                crate::catalog::FieldInfo {
-                                    ty,
-                                    fts: ty == crate::catalog::Type::Text,
-                                    unique: fname == "id" || fname == "uri",
-                                },
-                            );
+                        let expr = TypeExpr::from_schema_snap_str(tname);
+                        if let Ok(finfo) =
+                            crate::catalog::field_info_from_type_expr(fname, &expr)
+                        {
+                            existing.fields.insert(fname.clone(), finfo);
                         }
                     }
                 }
                 continue;
             }
+            let mut strict = false;
             let fields = c
                 .fields
                 .iter()
-                .map(|(n, t)| {
-                    let clean_t = if t.starts_with("vec@") {
-                        "vec".to_string()
-                    } else {
-                        t.clone()
-                    };
-                    (n.clone(), TypeExpr::Named(clean_t))
+                .filter_map(|(n, t)| {
+                    if n == "__lin_strict__" {
+                        strict = true;
+                        return None;
+                    }
+                    Some((n.clone(), TypeExpr::from_schema_snap_str(t)))
                 })
                 .collect();
             let _ = cat.apply_decl(&Decl::Col {
                 name: c.name.clone(),
                 append: c.append_only,
+                strict,
                 fields,
             });
         }

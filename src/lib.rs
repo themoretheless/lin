@@ -75,10 +75,12 @@ mod work_steal;
 
 pub mod cache;
 pub mod cluster;
+pub mod constraints;
 pub mod io_formats;
 pub mod migration;
 pub mod query;
 pub mod row;
+pub mod scalars;
 pub mod security;
 pub mod server;
 pub mod ship;
@@ -125,15 +127,27 @@ pub use embed::{
 pub use embed_ollama::OllamaEmbedder;
 #[cfg(feature = "embed-onnx")]
 pub use embed_onnx::{EmbeddingModel, OnnxEmbedder};
+pub use catalog::{FieldNullability, SchemaMode, UnionType};
+pub use constraints::{
+    CheckConstraint, ConstraintKind, ConstraintValidationMode, ConstraintViolationRecord,
+    NamedConstraint, NullDistinctness, StagedConstraintMigration, StagedConstraintPhase,
+    ValidationProgressReceipt,
+};
 pub use error::Error;
 pub use exec::{
-    Db, Done, Handle, MaterializedViewStats, OpenConfig, OpenOpts, Prepared, Quotas, ReadDb,
-    ReopenPhases, SharedDb, SharedTransaction, Stats, SyncMode, Transaction,
+    BatchExecutionReceipt, BoundNamed, Db, Done, Handle, MaterializedViewStats, OpenConfig,
+    OpenOpts, Prepared, PreparedNamed, Quotas, ReadDb, ReopenPhases, SharedDb, SharedTransaction,
+    StatementExecutionSummary, Stats, SyncMode, Transaction,
 };
 pub use graph::GraphFmt;
 pub use plan::Plan;
 pub use query::{BoundFilter, BoundQueryable, Col, FilterArg, IntoFieldList, MatchPath, Queryable};
 pub use row::{FromCell, FromRow, LinRow, ToCell, cell_get, cell_opt, map_rows};
+pub use scalars::{
+    BinaryPayload, ColType, Decimal128, DurationVal, FieldDescriptor, FieldId, FieldInterner,
+    FieldInternerStats, InternPolicy, InternResult, InternedSymbol, RowVersionMeta,
+    RowVersionTable, ScalarKind, TypedFieldTable, UuidVal, cas_version,
+};
 pub use store::{Cell, InlineStr, Row, RowExt, RowShape, Store};
 
 #[cfg(feature = "async")]
@@ -154,6 +168,10 @@ thread_local! {
 
 pub fn parse(src: &str) -> Result<Stmt, Error> {
     parse::parse(src)
+}
+
+pub fn parse_statement_batch(src: &str) -> Result<Vec<Stmt>, Error> {
+    parse::parse_statement_batch(src)
 }
 
 pub fn parse_pred(src: &str) -> Result<Pred, Error> {

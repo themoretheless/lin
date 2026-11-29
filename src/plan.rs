@@ -1459,6 +1459,7 @@ fn decl_detail(d: &Decl) -> String {
             }
         }
         Decl::Owned { name, .. } => format!("owned {name}"),
+        Decl::Constraint(c) => format!("constraint {} on {}", c.name, c.collection),
         Decl::Index {
             collection,
             unique,
