@@ -2,7 +2,7 @@ name: Refresh native peer benchmarks
 
 on:
   push:
-    branches: [codex/pandas-indexed-wing]
+    branches: [codex/pandas-recordbatch-projection]
 
 permissions:
   contents: read
@@ -43,7 +43,7 @@ jobs:
           mkdir "$RUNNER_TEMP/peer-results"
           lscpu > "$RUNNER_TEMP/peer-results/cpu.txt"
           for size in 1000 10000 100000; do
-            python scripts/bench-peers.py --lin-binary target/release/lin-peer-worker --engines lin pandas --rows "$size" --samples 8 --repeats 3 --output "$RUNNER_TEMP/peer-results/reads-$size"
+            python scripts/bench-peers.py --lin-binary target/release/lin-peer-worker --engines lin pandas --cases materialize --rows "$size" --samples 8 --repeats 3 --output "$RUNNER_TEMP/peer-results/reads-$size"
           done
       - uses: actions/upload-artifact@v4
         if: always()

@@ -834,21 +834,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return Err("empty measurement".into());
             }
             let fields: Vec<String> = serde_json::from_value(request["fields"].clone())?;
-            let before = canonical(&query.run(db)?.rows, &fields);
+            let before = canonical(&query.run_batch(db)?.to_rows(), &fields);
             for _ in 0..3 {
-                black_box(query.run(db)?);
+                black_box(query.run_batch(db)?);
             }
             let mut timings = Vec::with_capacity(samples as usize);
             let mut actual_ops = 0u64;
             for _ in 0..samples {
                 let start = Instant::now();
                 for _ in 0..iterations {
-                    black_box(query.run(db)?);
+                    black_box(query.run_batch(db)?);
                     actual_ops += 1;
                 }
                 timings.push(start.elapsed().as_nanos() as f64 / iterations as f64);
             }
-            let after = canonical(&query.run(db)?.rows, &fields);
+            let after = canonical(&query.run_batch(db)?.to_rows(), &fields);
             if before != after {
                 return Err("result changed during measurement".into());
             }
