@@ -396,6 +396,220 @@ impl<'a> Transaction<'a> {
         self.run(src)?.scalar()
     }
 
+    /// Execute an `insert`, `update`, or `delete` statement within this transaction and
+    /// return exact pre-mutation `old_rows` and post-mutation `new_rows` (`LIN-0275`).
+    pub fn execute_returning(&mut self, src: &str) -> Result<super::ReturningReceipt, Error> {
+        let was_committed = self.committed;
+        let res = self.execute_returning_inner(src);
+        self.track_stmt_result(was_committed, res)
+    }
+
+    fn execute_returning_inner(&mut self, src: &str) -> Result<super::ReturningReceipt, Error> {
+        if self.committed {
+            return Err(Error::runtime("transaction already committed"));
+        }
+        if self.db.read_only {
+            return Err(Error::permission_denied(
+                "database opened in read-only mode",
+            ));
+        }
+        if self.db.follower {
+            return Err(Error::runtime(
+                "follower: read-only — apply_wal for replication, open primary for writes",
+            ));
+        }
+        if src.len() > self.db.quotas.max_query_bytes {
+            return Err(Error::new(format!(
+                "query length {} exceeds max_query_bytes quota {}",
+                src.len(),
+                self.db.quotas.max_query_bytes
+            )));
+        }
+        let stmts = parse::parse_program_with_limits(
+            src,
+            self.db.quotas.max_query_bytes,
+            self.db.quotas.max_ast_depth,
+        )?;
+        let ast_bytes = crate::ast::estimate_ast_bytes(&stmts);
+        if ast_bytes > self.db.quotas.max_ast_bytes {
+            return Err(Error::new(format!(
+                "prepared AST size {} exceeds max_ast_bytes quota {}",
+                ast_bytes, self.db.quotas.max_ast_bytes
+            )));
+        }
+        if stmts.is_empty()
+            || !stmts.iter().all(|s| {
+                matches!(
+                    s,
+                    Stmt::Insert { .. } | Stmt::Update { .. } | Stmt::Delete { .. }
+                )
+            })
+        {
+            return Err(Error::runtime(
+                "execute_returning requires insert, update, or delete statement",
+            ));
+        }
+        check::check_program(&stmts, &self.db.catalog)?;
+        if self.db.store.has_deferred_doc_ops() {
+            self.db.store.flush_fts_deferred_docs();
+        }
+        if stmts_write_disk_collection(&self.db.store, &stmts) {
+            self.ensure_undo_flags(&stmts, false, false);
+            for stmt in &stmts {
+                if let Stmt::Insert { collection, .. }
+                | Stmt::Update { collection, .. }
+                | Stmt::Delete { collection, .. } = stmt
+                    && self.db.store.is_disk_backed(collection)
+                {
+                    self.db.store.promote_disk_col(collection);
+                }
+            }
+        }
+
+        let saved_packs_len = self.packs.len();
+        let saved_mut_cnt = self.mutation_count;
+        let saved_jbytes = self.journal_bytes;
+        let saved_gen = self.db.store.r#gen;
+        let saved_next_id = self.db.store.next_id;
+        let mut call_events: smallvec::SmallVec<[RowUndo; 2]> = smallvec::SmallVec::new();
+        let mut receipt = super::ReturningReceipt::default();
+
+        let rollback_call = |tx: &mut Self, mut evs: smallvec::SmallVec<[RowUndo; 2]>| {
+            tx.db.undo_journal(Undo::Mixed {
+                events: std::mem::take(&mut evs),
+            });
+            tx.packs.truncate(saved_packs_len);
+            tx.mutation_count = saved_mut_cnt;
+            tx.journal_bytes = saved_jbytes;
+            tx.db.store.r#gen = saved_gen;
+            tx.db.store.next_id = saved_next_id;
+        };
+
+        for stmt in &stmts {
+            let is_append = stmt_append_only(stmt);
+            self.ensure_undo_flags(std::slice::from_ref(stmt), is_append, false);
+            match stmt {
+                Stmt::Insert { collection, .. } => {
+                    if collection == "facts" {
+                        self.db.store.ensure_facts_rows();
+                    }
+                    let mark = self.db.store.append_mark();
+                    let start = self.db.store.collection(collection).len();
+                    let mut dummy_undo = Undo::None;
+                    let ((_, _, pack, wrote, affected), _) = match self.db.exec_program_ext(
+                        std::slice::from_ref(stmt),
+                        &mut dummy_undo,
+                        false,
+                        false,
+                    ) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            self.db.store.append_rollback(mark);
+                            rollback_call(self, call_events);
+                            return Err(e);
+                        }
+                    };
+                    call_events.push(RowUndo::Append(mark));
+                    if let Err(e) = self.record_tx_write(affected, pack) {
+                        rollback_call(self, call_events);
+                        return Err(e);
+                    }
+                    if wrote {
+                        if self.db.is_durable() {
+                            self.db.store.r#gen = self.base_gen.saturating_add(1);
+                        } else {
+                            self.db.store.r#gen = self.db.store.r#gen.saturating_add(1);
+                        }
+                    }
+                    let after = self.db.store.collection(collection);
+                    if after.len() >= start {
+                        receipt.new_rows.extend_from_slice(&after[start..]);
+                    }
+                    receipt.affected = receipt.affected.saturating_add(affected);
+                }
+                Stmt::Update { .. } => {
+                    let mut local_undo = Undo::Rows(smallvec::SmallVec::new());
+                    let ((new_rows, _, pack, wrote, affected), _) = match self.db.exec_program_ext(
+                        std::slice::from_ref(stmt),
+                        &mut local_undo,
+                        false,
+                        true,
+                    ) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            self.db.undo_journal(local_undo);
+                            rollback_call(self, call_events);
+                            return Err(e);
+                        }
+                    };
+                    if let Undo::Rows(events) = local_undo {
+                        for ev in &events {
+                            if let RowUndo::Update(_, _, before_row) = ev {
+                                receipt.old_rows.push(before_row.clone());
+                            }
+                        }
+                        call_events.extend(events);
+                    }
+                    if let Err(e) = self.record_tx_write(affected, pack) {
+                        rollback_call(self, call_events);
+                        return Err(e);
+                    }
+                    if wrote {
+                        if self.db.is_durable() {
+                            self.db.store.r#gen = self.base_gen.saturating_add(1);
+                        } else {
+                            self.db.store.r#gen = self.db.store.r#gen.saturating_add(1);
+                        }
+                    }
+                    receipt.new_rows.extend(new_rows);
+                    receipt.affected = receipt.affected.saturating_add(affected);
+                }
+                Stmt::Delete { .. } => {
+                    let mut local_undo = Undo::Rows(smallvec::SmallVec::new());
+                    let ((old_rows, _, pack, wrote, affected), _) = match self.db.exec_program_ext(
+                        std::slice::from_ref(stmt),
+                        &mut local_undo,
+                        false,
+                        true,
+                    ) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            self.db.undo_journal(local_undo);
+                            rollback_call(self, call_events);
+                            return Err(e);
+                        }
+                    };
+                    if let Undo::Rows(events) = local_undo {
+                        call_events.extend(events);
+                    }
+                    if let Err(e) = self.record_tx_write(affected, pack) {
+                        rollback_call(self, call_events);
+                        return Err(e);
+                    }
+                    if wrote {
+                        if self.db.is_durable() {
+                            self.db.store.r#gen = self.base_gen.saturating_add(1);
+                        } else {
+                            self.db.store.r#gen = self.db.store.r#gen.saturating_add(1);
+                        }
+                    }
+                    receipt.old_rows.extend(old_rows);
+                    receipt.affected = receipt.affected.saturating_add(affected);
+                }
+                _ => unreachable!("validated DML statements above"),
+            }
+        }
+
+        if let Undo::Rows(tx_ev) | Undo::Mixed { events: tx_ev } = &mut self.undo {
+            for ev in call_events {
+                if !matches!(ev, RowUndo::Append(_)) {
+                    tx_ev.push(ev);
+                }
+            }
+        }
+        Ok(receipt)
+    }
+
     /// Prepare a query using the database catalog.
     pub fn prepare(&mut self, src: &str) -> Result<Prepared, Error> {
         self.db.prepare(src)
@@ -661,9 +875,9 @@ impl<'a> Transaction<'a> {
                     };
                     self.db.store.collection_append_mut("orders").push(row);
                     if self.db.is_durable() {
-                        self.db.store.r#gen = self.base_gen + 1;
+                        self.db.store.r#gen = self.base_gen.saturating_add(1);
                     } else {
-                        self.db.store.r#gen += 1;
+                        self.db.store.r#gen = self.db.store.r#gen.saturating_add(1);
                     }
                     return Ok(Handle {
                         plan,
@@ -765,9 +979,9 @@ impl<'a> Transaction<'a> {
         self.db.store.collection_append_mut(collection).push(row);
 
         if self.db.is_durable() {
-            self.db.store.r#gen = self.base_gen + 1;
+            self.db.store.r#gen = self.base_gen.saturating_add(1);
         } else {
-            self.db.store.r#gen += 1;
+            self.db.store.r#gen = self.db.store.r#gen.saturating_add(1);
         }
 
         Ok(Handle {
@@ -812,10 +1026,10 @@ impl<'a> Transaction<'a> {
             match res {
                 Ok(Some(mut handle)) => {
                     let pack = if self.db.is_durable() {
-                        self.db.store.r#gen = self.base_gen + 1;
+                        self.db.store.r#gen = self.base_gen.saturating_add(1);
                         staged.pop()
                     } else {
-                        self.db.store.r#gen += 1;
+                        self.db.store.r#gen = self.db.store.r#gen.saturating_add(1);
                         None
                     };
                     handle.done.r#gen = self.db.store.r#gen;
@@ -943,9 +1157,9 @@ impl<'a> Transaction<'a> {
         self.db.store.collection_append_mut(&collection).push(row);
 
         if self.db.is_durable() {
-            self.db.store.r#gen = self.base_gen + 1;
+            self.db.store.r#gen = self.base_gen.saturating_add(1);
         } else {
-            self.db.store.r#gen += 1;
+            self.db.store.r#gen = self.db.store.r#gen.saturating_add(1);
         }
 
         Ok(Handle {
@@ -1266,9 +1480,9 @@ impl<'a> Transaction<'a> {
         };
         if wrote {
             if self.db.is_durable() {
-                self.db.store.r#gen = self.base_gen + 1;
+                self.db.store.r#gen = self.base_gen.saturating_add(1);
             } else {
-                self.db.store.r#gen += 1;
+                self.db.store.r#gen = self.db.store.r#gen.saturating_add(1);
             }
         }
         if writes {
@@ -1403,10 +1617,10 @@ impl<'a> Transaction<'a> {
                     }
                 };
                 let pack = if self.db.is_durable() {
-                    self.db.store.r#gen = self.base_gen + 1;
+                    self.db.store.r#gen = self.base_gen.saturating_add(1);
                     staged.pop()
                 } else {
-                    self.db.store.r#gen += 1;
+                    self.db.store.r#gen = self.db.store.r#gen.saturating_add(1);
                     None
                 };
                 handle.done.r#gen = self.db.store.r#gen;
@@ -1441,10 +1655,10 @@ impl<'a> Transaction<'a> {
                     }
                 };
                 let pack = if self.db.is_durable() {
-                    self.db.store.r#gen = self.base_gen + 1;
+                    self.db.store.r#gen = self.base_gen.saturating_add(1);
                     staged.pop()
                 } else {
-                    self.db.store.r#gen += 1;
+                    self.db.store.r#gen = self.db.store.r#gen.saturating_add(1);
                     None
                 };
                 handle.done.r#gen = self.db.store.r#gen;
@@ -1578,7 +1792,7 @@ impl<'a> Transaction<'a> {
                         inc_rollback_commit_err();
                         return Err(e);
                     }
-                    self.db.store.r#gen = self.base_gen + 1;
+                    self.db.store.r#gen = self.base_gen.saturating_add(1);
                 }
             }
         }
@@ -2040,9 +2254,9 @@ impl Db {
             };
             let ret_rows = if want_rows { out } else { Vec::new() };
             if durable {
-                self.store.r#gen = base_gen + 1;
+                self.store.r#gen = base_gen.saturating_add(1);
             } else {
-                self.store.r#gen += 1;
+                self.store.r#gen = self.store.r#gen.saturating_add(1);
             }
             return Ok((
                 Handle {
@@ -2092,7 +2306,7 @@ impl Db {
                 if let Undo::Rows(events) | Undo::Mixed { events } = undo {
                     events.push(RowUndo::DocsWing(idx, wing_slot, prev_cell));
                 }
-                self.store.r#gen += 1;
+                self.store.r#gen = self.store.r#gen.saturating_add(1);
                 return Ok((
                     Handle {
                         plan: Arc::clone(&prepared.plan),
@@ -2241,9 +2455,9 @@ impl Db {
                 events.push(RowUndo::Update(pu.collection.clone(), idx, before));
             }
             if durable {
-                self.store.r#gen = base_gen + 1;
+                self.store.r#gen = base_gen.saturating_add(1);
             } else {
-                self.store.r#gen += 1;
+                self.store.r#gen = self.store.r#gen.saturating_add(1);
             }
             return Ok((
                 Handle {
@@ -2274,9 +2488,9 @@ impl Db {
         };
         if wrote {
             if self.is_durable() {
-                self.store.r#gen = base_gen + 1;
+                self.store.r#gen = base_gen.saturating_add(1);
             } else {
-                self.store.r#gen += 1;
+                self.store.r#gen = self.store.r#gen.saturating_add(1);
             }
         }
         let handle = Handle {

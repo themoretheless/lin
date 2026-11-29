@@ -128,8 +128,10 @@ pub use embed_onnx::{EmbeddingModel, OnnxEmbedder};
 pub use error::Error;
 pub use exec::{
     Db, Done, Handle, MaterializedViewStats, OpenConfig, OpenOpts, Prepared, Quotas, ReadDb,
-    ReopenPhases, SharedDb, SharedTransaction, Stats, SyncMode, Transaction,
+    ReopenPhases, ReturningReceipt, SharedDb, SharedTransaction, Stats, SyncMode, Transaction,
 };
+pub use fts::FuzzySearchConfig;
+pub use security::{try_alloc_bytes, try_alloc_rows};
 pub use graph::GraphFmt;
 pub use plan::Plan;
 pub use query::{BoundFilter, BoundQueryable, Col, FilterArg, IntoFieldList, MatchPath, Queryable};
@@ -140,7 +142,9 @@ pub use store::{Cell, InlineStr, Row, RowExt, RowShape, Store};
 pub use async_db::{AsyncDb, AsyncReadDb};
 
 #[cfg(feature = "gpu")]
-pub use gpu::{GpuAdapterReport, GpuCompute};
+pub use gpu::{
+    GpuAdapterReport, GpuCancelToken, GpuCompute, GpuReadbackFaultMode, GpuReadbackGuard,
+};
 
 #[cfg(feature = "derive")]
 pub use lin_derive::LinRow;

@@ -46,6 +46,10 @@ pub enum ErrorCode {
 }
 
 impl ErrorCode {
+    /// Alias matching `ResourceLimitExceeded` terminology in resource/OOM boundary specs (`LIN-0357`).
+    #[allow(non_upper_case_globals)]
+    pub const ResourceLimitExceeded: ErrorCode = ErrorCode::ResourceLimit;
+
     pub const ALL: &'static [ErrorCode] = &[
         ErrorCode::ParseSyntax,
         ErrorCode::ParseUnterminatedStr,

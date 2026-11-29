@@ -1,7 +1,7 @@
 //! Columnar, sparse-vector, and dictionary WAL codecs plus background encoder worker pool.
 
 use std::fs::File;
-use std::io::{self, Write};
+use std::io;
 use std::sync::Arc;
 
 use crate::Cell;
@@ -66,9 +66,10 @@ pub(crate) fn append_facts_v2_preencoded(
         if payload_len >= 64 * 1024 {
             reserve_wal_space_at(log, *log_bytes, total_len);
         }
-        log.write_all(buf).map_err(io_err)?;
+        super::fault_fs::write_wal_slice(log, buf, *log_bytes)
+            .map_err(super::wal::io_err_from_os)?;
         if sync == SyncMode::Full {
-            durable_sync(log).map_err(io_err)?;
+            durable_sync(log).map_err(super::wal::io_err_from_os)?;
         }
         *log_bytes += total_len as u64;
         return Ok(());
@@ -87,9 +88,12 @@ pub(crate) fn append_facts_v2_preencoded(
         io::IoSlice::new(encoded_spo),
         io::IoSlice::new(&checksum),
     ];
-    write_all_vectored(log, &slices).map_err(io_err)?;
+    super::fault_fs::write_wal_vectored_checked(log, &slices, *log_bytes, |f, sl| {
+        write_all_vectored(f, sl)
+    })
+    .map_err(super::wal::io_err_from_os)?;
     if sync == SyncMode::Full {
-        durable_sync(log).map_err(io_err)?;
+        durable_sync(log).map_err(super::wal::io_err_from_os)?;
     }
     *log_bytes += 8 + len as u64;
     Ok(())
@@ -1924,13 +1928,18 @@ fn encode_insert_rows_direct_at(
     let fields_meta_bytes: usize = fields.iter().map(|f| 5 + f.len()).sum();
 
     buf.clear();
-    buf.reserve(
-        start_off
-            + 68
-            + collection.len()
-            + fields_meta_bytes
-            + rows.len().saturating_mul(est_per_row.saturating_add(num_fields * 2)),
-    );
+    if let Some(exact_frame_bytes) = exact_dense_v2_wal_frame_size(collection, rows) {
+        let exact_needed = start_off + exact_frame_bytes.saturating_sub(9);
+        buf.reserve_exact(exact_needed);
+    } else {
+        buf.reserve(
+            start_off
+                + 68
+                + collection.len()
+                + fields_meta_bytes
+                + rows.len().saturating_mul(est_per_row.saturating_add(num_fields * 2)),
+        );
+    }
     if start_off > 0 {
         buf.resize(start_off, 0);
     }
@@ -2646,30 +2655,9 @@ pub(super) fn decode_column_record_mode(
                             if allow_dictionary {
                                 dictionary_budget_add(&mut sparse_decoded_bytes, nbytes)?;
                             }
-                            #[cfg(target_endian = "little")]
-                            let emb = {
-                                let mut emb = vec![0.0f32; dim];
-                                // SAFETY: `emb` has `dim * 4 == nbytes` initialized bytes and `buf[i..i+nbytes]` is in bounds.
-                                unsafe {
-                                    std::ptr::copy_nonoverlapping(
-                                        buf.as_ptr().add(i),
-                                        emb.as_mut_ptr() as *mut u8,
-                                        nbytes,
-                                    );
-                                }
-                                i += nbytes;
-                                emb
-                            };
-                            #[cfg(not(target_endian = "little"))]
-                            let emb = {
-                                let mut emb = Vec::with_capacity(dim);
-                                for _ in 0..dim {
-                                    emb.push(f32::from_le_bytes(buf[i..i + 4].try_into().unwrap()));
-                                    i += 4;
-                                }
-                                emb
-                            };
-                            v.push(Some(emb.into()));
+                            let emb_arc = decode_le_f32_arc(&buf[i..i + nbytes], dim);
+                            i += nbytes;
+                            v.push(Some(emb_arc));
                         }
                         ColData::Vec(v)
                     }
@@ -3379,32 +3367,9 @@ pub(super) fn decode_lcol_to_rows(
                         continue;
                     }
                     let nbytes = dim * 4;
-                    #[cfg(target_endian = "little")]
-                    let emb = {
-                        let mut emb = vec![0.0f32; dim];
-                        // SAFETY: bounds checked in Pass 1; `emb` has `nbytes` bytes.
-                        unsafe {
-                            std::ptr::copy_nonoverlapping(
-                                buf.as_ptr().add(col_i),
-                                emb.as_mut_ptr() as *mut u8,
-                                nbytes,
-                            );
-                        }
-                        col_i += nbytes;
-                        emb
-                    };
-                    #[cfg(not(target_endian = "little"))]
-                    let emb = {
-                        let mut emb = Vec::with_capacity(dim);
-                        for _ in 0..dim {
-                            emb.push(f32::from_le_bytes(
-                                buf[col_i..col_i + 4].try_into().unwrap(),
-                            ));
-                            col_i += 4;
-                        }
-                        emb
-                    };
-                    row.cells_mut()[slot] = Cell::vec_arc(emb);
+                    let emb_arc = decode_le_f32_arc(&buf[col_i..col_i + nbytes], dim);
+                    col_i += nbytes;
+                    row.cells_mut()[slot] = Cell::Vec(emb_arc);
                 }
             }
             7 => {
@@ -3528,5 +3493,291 @@ pub fn cols_to_rows(fields: &[String], cols: &[ColData], n: usize) -> Vec<crate:
         rows.push(row);
     }
     rows
+}
+
+/// Decode `dim` little-endian `f32` values directly into a single heap-allocated `Arc<[f32]>`
+/// via `TrustedLen` `Arc::from_iter` without allocating or copying through an intermediate `Vec<f32>`
+/// (`D02`: `LIN-0061`).
+#[inline]
+pub fn decode_le_f32_arc(bytes: &[u8], dim: usize) -> Arc<[f32]> {
+    debug_assert_eq!(bytes.len(), dim * 4);
+    (0..dim)
+        .map(|k| {
+            let off = k * 4;
+            f32::from_le_bytes(bytes[off..off + 4].try_into().unwrap())
+        })
+        .collect::<Arc<[f32]>>()
+}
+
+/// Encode a vector slice directly into `buf` (`u32` LE length + IEEE-754 LE `f32` bytes)
+/// with zero intermediate `Vec<f32>` clones (`D02`: `LIN-0061`).
+#[inline]
+pub fn encode_vec_cell_zero_copy(vec: &[f32], buf: &mut Vec<u8>) {
+    buf.reserve(4 + vec.len().saturating_mul(4));
+    buf.extend_from_slice(&(vec.len() as u32).to_le_bytes());
+    #[cfg(target_endian = "little")]
+    {
+        if !vec.is_empty() {
+            // SAFETY: `[f32]` on little-endian platforms has exact IEEE-754 LE byte layout.
+            let raw = unsafe {
+                std::slice::from_raw_parts(
+                    vec.as_ptr() as *const u8,
+                    vec.len() * std::mem::size_of::<f32>(),
+                )
+            };
+            buf.extend_from_slice(raw);
+        }
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        for &x in vec {
+            buf.extend_from_slice(&x.to_le_bytes());
+        }
+    }
+}
+
+/// Decode a length-prefixed vector payload written by [`encode_vec_cell_zero_copy`] into a
+/// single-allocation `Arc<[f32]>` (`D02`: `LIN-0061`).
+pub fn decode_vec_cell_single_alloc(buf: &[u8]) -> Result<Arc<[f32]>, Error> {
+    if buf.len() < 4 {
+        return Err(io_err("truncated vector cell header"));
+    }
+    let dim = u32::from_le_bytes(buf[0..4].try_into().unwrap()) as usize;
+    let nbytes = dim
+        .checked_mul(4)
+        .ok_or_else(|| io_err("vector cell byte length overflow"))?;
+    if buf.len() != 4 + nbytes {
+        return Err(io_err("vector cell payload length mismatch"));
+    }
+    Ok(decode_le_f32_arc(&buf[4..4 + nbytes], dim))
+}
+
+struct ByteCountWriter(usize);
+
+impl io::Write for ByteCountWriter {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    #[inline]
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[derive(serde::Serialize)]
+struct SingleRowPackRef<'a> {
+    #[serde(rename = "type")]
+    tag: &'static str,
+    collection: &'a str,
+    row: &'a Row,
+    edges: &'a [Edge],
+}
+
+#[derive(serde::Serialize)]
+struct SingleLogRecordRef<'a> {
+    r#gen: u64,
+    next_id: u64,
+    pack: SingleRowPackRef<'a>,
+}
+
+/// Compute the exact `LIN\x06` WAL frame byte size for a single `Row` across all [`Cell`] variants
+/// (`Null`, `Text`, `SmallText`, `Int`, `Float`, `Bool`, `Time`, `Vec`) (`D02`: `LIN-0062`).
+///
+/// Uses closed-form columnar arithmetic when the row is dense-V2-eligible and exact zero-allocation
+/// MessagePack byte counting when the row requires V1 framing (e.g. `Cell::Null` or empty schema).
+pub fn exact_row_wal_encoded_size(
+    rec_gen: u64,
+    next_id: u64,
+    collection: &str,
+    row: &Row,
+) -> usize {
+    if let Some(v2_size) = exact_dense_v2_wal_frame_size(collection, std::slice::from_ref(row)) {
+        return v2_size;
+    }
+    let rec = SingleLogRecordRef {
+        r#gen: rec_gen,
+        next_id,
+        pack: SingleRowPackRef {
+            tag: "insert",
+            collection,
+            row,
+            edges: &[],
+        },
+    };
+    let mut counter = ByteCountWriter(0);
+    rmp_serde::encode::write_named(&mut counter, &rec).expect("in-memory byte count cannot fail");
+    // 9-byte `LIN\x06` header + payload + 4-byte CRC32C trailer
+    9 + counter.0 + 4
+}
+
+/// Compute the exact `LIN\x06` dense-V2 WAL frame byte size for a uniform slice of `rows` when
+/// dense columnar V2 framing applies (`None` if sparse/dictionary or V1 fallback applies) (`LIN-0062`).
+pub fn exact_dense_v2_wal_frame_size(collection: &str, rows: &[Row]) -> Option<usize> {
+    let first = rows.first()?;
+    let num_fields = first.len();
+    if num_fields == 0 {
+        return None;
+    }
+    let first_shape = first.shape_arc()?;
+    for r in &rows[1..] {
+        if r.cells_slice().len() != num_fields
+            || (!r.shape_arc().is_some_and(|s| Arc::ptr_eq(s, first_shape))
+                && !r.keys().eq(first.keys()))
+        {
+            return None;
+        }
+    }
+    // 9 (LIN\x06 hdr) + 1 (V2_INSERT_COLS) + 8 (gen) + 8 (next_id) + (4 + collection.len()) + 4 (n) + 4 (nf)
+    let mut total: usize = 9 + 1 + 8 + 8 + 4 + collection.len() + 4 + 4;
+    for (fi, fname) in first.keys().enumerate() {
+        total = total.checked_add(4 + fname.len() + 1)?;
+        match &first.cells_slice()[fi] {
+            Cell::Text(_) | Cell::SmallText(_) => {
+                for r in rows {
+                    let s = r.cells_slice()[fi].text()?;
+                    total = total.checked_add(4 + s.len())?;
+                }
+            }
+            Cell::Int(_) => {
+                for r in rows {
+                    if !matches!(r.cells_slice()[fi], Cell::Int(_)) {
+                        return None;
+                    }
+                }
+                total = total.checked_add(rows.len().checked_mul(8)?)?;
+            }
+            Cell::Float(_) => {
+                for r in rows {
+                    if !matches!(r.cells_slice()[fi], Cell::Float(_)) {
+                        return None;
+                    }
+                }
+                total = total.checked_add(rows.len().checked_mul(8)?)?;
+            }
+            Cell::Bool(_) => {
+                for r in rows {
+                    if !matches!(r.cells_slice()[fi], Cell::Bool(_)) {
+                        return None;
+                    }
+                }
+                total = total.checked_add(rows.len())?;
+            }
+            Cell::Time(_) => {
+                for r in rows {
+                    if !matches!(r.cells_slice()[fi], Cell::Time(_)) {
+                        return None;
+                    }
+                }
+                total = total.checked_add(rows.len().checked_mul(8)?)?;
+            }
+            Cell::Vec(_) => {
+                let mut col_bytes = 0usize;
+                for r in rows {
+                    match &r.cells_slice()[fi] {
+                        Cell::Vec(emb) if !emb.is_empty() => {
+                            col_bytes =
+                                col_bytes.checked_add(4usize.checked_add(emb.len().checked_mul(4)?)?)?;
+                        }
+                        _ => return None,
+                    }
+                }
+                if col_bytes >= SPARSE_VECTOR_THRESHOLD {
+                    return None;
+                }
+                total = total.checked_add(col_bytes)?;
+            }
+            Cell::Null => return None,
+        }
+    }
+    // + 4-byte CRC32C trailer
+    total.checked_add(4)
+}
+
+/// Encode `row` into a pre-sized `LIN\x06` WAL frame reserved with [`exact_row_wal_encoded_size`],
+/// returning `(framed_bytes, buffer_reallocations)` so qualification tests can assert `0` reallocations
+/// and exact byte-length match across every [`Cell`] variant (`D02`: `LIN-0062`).
+pub fn encode_row_wal_presized(
+    rec_gen: u64,
+    next_id: u64,
+    collection: &str,
+    row: &Row,
+) -> Result<(Vec<u8>, usize), Error> {
+    let expected = exact_row_wal_encoded_size(rec_gen, next_id, collection, row);
+    let mut buf = Vec::new();
+    buf.reserve_exact(expected);
+    let init_ptr = buf.as_ptr();
+    let init_cap = buf.capacity();
+    let mut reallocs = 0usize;
+
+    if exact_dense_v2_wal_frame_size(collection, std::slice::from_ref(row)).is_some() {
+        buf.resize(9, 0);
+        if buf.as_ptr() != init_ptr || buf.capacity() != init_cap {
+            reallocs += 1;
+        }
+        buf.push(V2_INSERT_COLS);
+        buf.extend_from_slice(&rec_gen.to_le_bytes());
+        buf.extend_from_slice(&next_id.to_le_bytes());
+        put_str(&mut buf, collection);
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        buf.extend_from_slice(&(row.len() as u32).to_le_bytes());
+        for (fname, cell) in row.iter() {
+            put_str(&mut buf, fname);
+            match cell {
+                Cell::Text(s) => {
+                    buf.push(1);
+                    put_str(&mut buf, s);
+                }
+                Cell::SmallText(s) => {
+                    buf.push(1);
+                    put_str(&mut buf, s.as_str());
+                }
+                Cell::Int(x) => {
+                    buf.push(2);
+                    buf.extend_from_slice(&x.to_le_bytes());
+                }
+                Cell::Float(x) => {
+                    buf.push(3);
+                    buf.extend_from_slice(&x.to_le_bytes());
+                }
+                Cell::Bool(x) => {
+                    buf.push(4);
+                    buf.push(u8::from(*x));
+                }
+                Cell::Time(x) => {
+                    buf.push(5);
+                    buf.extend_from_slice(&x.to_le_bytes());
+                }
+                Cell::Vec(emb) => {
+                    buf.push(6);
+                    encode_vec_cell_zero_copy(emb, &mut buf);
+                }
+                Cell::Null => unreachable!(),
+            }
+        }
+        finish_in_place_frame_buf(&LOG_MAGIC_V2, &mut buf)?;
+    } else {
+        buf.extend_from_slice(&[0u8; 9]);
+        let rec = SingleLogRecordRef {
+            r#gen: rec_gen,
+            next_id,
+            pack: SingleRowPackRef {
+                tag: "insert",
+                collection,
+                row,
+                edges: &[],
+            },
+        };
+        rmp_serde::encode::write_named(&mut buf, &rec).map_err(io_err)?;
+        finish_in_place_frame_buf(&super::types::LOG_MAGIC_V1, &mut buf)?;
+    }
+
+    if buf.as_ptr() != init_ptr || buf.capacity() != init_cap {
+        reallocs += 1;
+    }
+    debug_assert_eq!(buf.len(), expected);
+    Ok((buf, reallocs))
 }
 

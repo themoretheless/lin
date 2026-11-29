@@ -12,6 +12,7 @@ import json
 import math
 import os
 import platform
+import random
 import statistics
 import subprocess
 import sys
@@ -61,6 +62,15 @@ def validate(got, want, engine, case):
     # Row order is not a query contract; duplicates, columns and values are.
     if sorted(map(tuple, got)) != sorted(map(tuple, want)):
         raise AssertionError(f"{engine}/{case}: result mismatch ({len(got)} vs {len(want)} rows)")
+
+
+def shuffle_cases(cases, seed, repetition=0):
+    ordered = list(cases)
+    if seed is None or len(ordered) <= 1:
+        return ordered
+    rng = random.Random((int(seed) & 0xFFFFFFFFFFFFFFFF) + int(repetition))
+    rng.shuffle(ordered)
+    return ordered
 
 
 def measure(fn, samples, target_ms):
@@ -755,6 +765,7 @@ def main():
     parser.add_argument("--sample-ms", type=float, default=5)
     parser.add_argument("--lin-binary", default=str(ROOT / "target/release/examples/peer_bench"))
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--shuffle-seed", type=int, default=None, help="deterministic seed to shuffle case execution order")
     parser.add_argument("--require-wins", action="store_true", help="fail if any measured peer beats Lin")
     args = parser.parse_args()
     if args.rows <= 20 or min(args.samples, args.repeats, args.sample_ms) <= 0:
@@ -783,6 +794,7 @@ def main():
 
     run = {"rows": args.rows, "repeats": args.repeats, "samples": args.samples,
            "host": platform.platform(), "engines": args.engines, "cases": args.cases,
+           "shuffle_seed": args.shuffle_seed, "case_execution_order": {},
            "observations": [], "errors": [], "versions": {}, "medians_ns": {},
            "python": sys.version, "clients": client_versions(),
            "lin_binary_info": lin_binary_info,
@@ -796,6 +808,8 @@ def main():
                        "--cases", *args.cases, "--rows", str(args.rows), "--samples", str(args.samples),
                        "--sample-ms", str(args.sample_ms), "--repeats", "1",
                        "--lin-binary", args.lin_binary, "--output", str(child_out)]
+            if args.shuffle_seed is not None:
+                command.extend(["--shuffle-seed", str(args.shuffle_seed + repetition)])
             print(f"Independent process {repetition+1}/{args.repeats}", flush=True)
             completed = subprocess.run(command, check=False)
             child_json = child_out / "run.json"
@@ -803,6 +817,8 @@ def main():
                 run["errors"].append({"repetition": repetition, "reason": "worker failed before report"})
                 continue
             child = json.loads(child_json.read_text())
+            if child.get("case_execution_order"):
+                run["case_execution_order"][f"rep_{repetition}"] = child["case_execution_order"].get("rep_0", list(args.cases))
             for observation in child["observations"]:
                 run["observations"].append({**observation, "repetition": repetition})
             for error in child["errors"]:
@@ -817,6 +833,8 @@ def main():
     for repetition in range(args.repeats):
         # Rotate engine order across independent worker/connection repetitions.
         order = args.engines[repetition % len(args.engines):] + args.engines[:repetition % len(args.engines)]
+        case_order = shuffle_cases(args.cases, args.shuffle_seed, repetition)
+        run["case_execution_order"][f"rep_{repetition}"] = case_order
         for engine in order:
             peer = None
             try:
@@ -831,7 +849,7 @@ def main():
                 else:
                     peer = {"pandas": Pandas, "mongo": Mongo, "kusto": Kusto}[engine](data, args, prefix)
                 run["versions"][engine] = peer.version
-                for case in args.cases:
+                for case in case_order:
                     want = peer.want if case == "insert_native" else expected(data, case)
                     if case == "insert_native":
                         values, iterations, got = peer.measure_insert(args.samples)

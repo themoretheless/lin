@@ -1474,7 +1474,7 @@ pub fn apply_migration(
         db.store.rebuild_row_maps();
         db.store.rebuild_fts(&db.catalog);
         db.store.refresh_col_counts();
-        db.store.r#gen += 1;
+        db.store.r#gen = db.store.r#gen.saturating_add(1);
         db.clear_plan_cache();
         db.reader_cache = None;
 

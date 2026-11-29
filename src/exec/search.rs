@@ -1060,7 +1060,7 @@ impl Db {
                     rows: updated_rows,
                 };
                 self.store.durable_commit(p, pack)?;
-                self.store.r#gen += 1;
+                self.store.r#gen = self.store.r#gen.saturating_add(1);
             }
             crate::persist::write_head(
                 &p.dir,
@@ -1108,7 +1108,11 @@ impl Db {
         {
             return Ok(());
         }
-        embed_rows_slice_with(emb.as_ref(), rows);
+        if emb.is_strict_remote() {
+            embed_rows_slice_strict(emb.as_ref(), rows)?;
+        } else {
+            embed_rows_slice_with(emb.as_ref(), rows);
+        }
         if self.strict_embed_dim {
             let expected = emb.dim();
             let mut emb_slot = FieldSlot::new("embedding");
@@ -1191,6 +1195,45 @@ fn embed_rows_slice_with(emb: &dyn embed::Embedder, rows: &mut [Row]) {
             rows[i].insert("embedding", Cell::Vec(vector));
         }
     }
+}
+
+fn embed_rows_slice_strict(emb: &dyn embed::Embedder, rows: &mut [Row]) -> Result<(), Error> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let mut emb_slot = FieldSlot::new("embedding");
+    let mut title_slot = FieldSlot::new("title");
+    let mut body_slot = FieldSlot::new("body");
+    let mut snippet_slot = FieldSlot::new("snippet");
+
+    let mut row_idxs = Vec::new();
+    let mut texts = Vec::new();
+    for (i, r) in rows.iter().enumerate() {
+        let needs = emb_slot.get(r).and_then(Cell::as_vec).is_none()
+            && title_slot
+                .get(r)
+                .or_else(|| body_slot.get(r))
+                .or_else(|| snippet_slot.get(r))
+                .and_then(Cell::text)
+                .is_some_and(|s| !s.is_empty());
+        if needs {
+            row_idxs.push(i);
+            texts.push(embed::row_embed_text(r));
+        }
+    }
+    if row_idxs.is_empty() {
+        return Ok(());
+    }
+    let refs: Vec<&str> = texts.iter().map(|t| t.as_ref()).collect();
+    let vectors = emb.try_embed_batch_strict(&refs)?;
+    for (i, vector) in row_idxs.into_iter().zip(vectors) {
+        if let Some(cell) = rows[i].get_mut("embedding") {
+            *cell = Cell::Vec(vector);
+        } else {
+            rows[i].insert("embedding", Cell::Vec(vector));
+        }
+    }
+    Ok(())
 }
 
 /// Field-boosted BM25-style lexical score explanation with matched terms and highlight spans
