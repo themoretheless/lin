@@ -3682,7 +3682,7 @@ fn partition_into(
             });
         }
 
-        if left_len >= 65_536 && max_needed.is_none_or(|lim| lim >= 4096) {
+        if left_len >= 32_768 && max_needed.is_none_or(|lim| lim >= 4096) {
             let threads = std::thread::available_parallelism()
                 .map(|p| p.get())
                 .unwrap_or(1)
@@ -3702,8 +3702,14 @@ fn partition_into(
                         let names_ref = &names;
                         let names_arc_clone = names_arc.clone();
                         handles.push(scope.spawn(move || {
-                            let mut local_batch =
-                                RecordBatch::with_capacity(names_arc_clone, c_end - c_start);
+                            // With an exact selection the first chunk becomes the final
+                            // output buffer when the partial columns are concatenated.
+                            let capacity = if c_start == 0 && !need_filter {
+                                left_len
+                            } else {
+                                c_end - c_start
+                            };
+                            let mut local_batch = RecordBatch::with_capacity(names_arc_clone, capacity);
                             let mut slots = filter.map(super::eval::PredSlots::new);
                             let mut proj_slots: Vec<crate::store::row::FieldSlot<'_>> = names_ref
                                 .iter()
@@ -3747,6 +3753,25 @@ fn partition_into(
                 finish_batch(&mut batch, skip_n, explicit_take);
                 return Some(batch);
             }
+        }
+
+        if !need_filter
+            && let JoinLeftSource::Idxs(indices) = &source
+            && let [first, second] = names.as_slice()
+        {
+            let mut first_slot = crate::store::row::FieldSlot::new(first);
+            let mut second_slot = crate::store::row::FieldSlot::new(second);
+            let selected = &indices[skip_n.min(left_len)..left_len];
+            let mut first_col = Column::with_capacity(selected.len());
+            let mut second_col = Column::with_capacity(selected.len());
+            for &index in selected {
+                let Some(row) = col_rows.get(index) else { return None };
+                first_col.push(first_slot.get(row).map(Cell::clone_for_borrow).unwrap_or(Cell::Null));
+                second_col.push(second_slot.get(row).map(Cell::clone_for_borrow).unwrap_or(Cell::Null));
+            }
+            let mut batch = RecordBatch { names: names_arc, cols: vec![first_col, second_col] };
+            finish_batch(&mut batch, 0, explicit_take);
+            return Some(batch);
         }
 
         let init_cap = max_needed.map_or(left_len, |lim| lim.min(left_len));

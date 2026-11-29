@@ -2441,10 +2441,8 @@ pub(crate) fn build_batch_insert_rows(
         batch.cols[ci].text_at(row_i)
     };
 
-    let keep_prefix = cfg!(target_arch = "aarch64") && n <= 1024;
-    let build_range = |start: usize, end: usize| -> Vec<Row> {
-        let capacity = if keep_prefix && start == 0 { n } else { end - start };
-        let mut out = Vec::with_capacity(capacity);
+    let build_range = |start: usize, end: usize, mut shape_refs: Vec<Arc<crate::store::RowShape>>| -> Vec<Row> {
+        let mut out = Vec::with_capacity(end - start);
         let mut fill_with = |mut embed_batch: Option<&mut crate::embed::HashingBatch<'_>>| {
             for i in start..end {
                 let mut emb_vec = embed_batch.as_deref_mut().map(|eb| {
@@ -2464,19 +2462,20 @@ pub(crate) fn build_batch_insert_rows(
                         BatchSlot::Embed => Cell::Vec(emb_vec.take().unwrap()),
                     }
                 };
+                let row_shape = shape_refs.pop().unwrap_or_else(|| Arc::clone(&shape));
                 if width <= 8 {
                     let mut cells: smallvec::SmallVec<[Cell; 8]> =
                         smallvec::SmallVec::with_capacity(width);
                     for &slot in &slots {
                         cells.push(eval_slot(slot, &mut emb_vec));
                     }
-                    out.push(Row::from_parts(Arc::clone(&shape), cells));
+                    out.push(Row::from_parts(row_shape, cells));
                 } else {
                     let mut cells = Vec::with_capacity(width);
                     for &slot in &slots {
                         cells.push(eval_slot(slot, &mut emb_vec));
                     }
-                    out.push(Row::from_vec_parts(Arc::clone(&shape), cells));
+                    out.push(Row::from_vec_parts(row_shape, cells));
                 }
             }
         };
@@ -2508,51 +2507,39 @@ pub(crate) fn build_batch_insert_rows(
                         break;
                     }
                     let end = (start + chunk_size).min(n);
-                    handles.push(scope.spawn(move || build_range(start, end)));
+                    handles.push(scope.spawn(move || build_range(start, end, Vec::new())));
                 }
                 handles.into_iter().map(|h| h.join().unwrap()).collect()
             });
             #[cfg(target_arch = "aarch64")]
             let chunks: Vec<Vec<Row>> = std::thread::scope(|scope| {
                 let worker_chunk = n / (threads + 1);
-                if keep_prefix {
-                    let first_end = n - worker_chunk * (threads - 1);
-                    let handles: Vec<_> = (first_end..n)
-                        .step_by(worker_chunk)
-                        .map(|start| scope.spawn(move || build_range(start, start + worker_chunk)))
-                        .collect();
-                    let mut rows = build_range(0, first_end);
-                    for worker in handles {
-                        rows.extend(worker.join().unwrap());
-                    }
-                    return vec![rows];
-                }
                 let last_start = worker_chunk * (threads - 1);
                 let mut handles = Vec::with_capacity(threads - 1);
+                let stage_refs = |count| {
+                    if n <= 1024 { vec![Arc::clone(&shape); count] } else { Vec::new() }
+                };
                 for start in (0..last_start).step_by(worker_chunk) {
-                    handles.push(scope.spawn(move || build_range(start, start + worker_chunk)));
+                    let refs = stage_refs(worker_chunk);
+                    handles.push(scope.spawn(move || build_range(start, start + worker_chunk, refs)));
                 }
-                let last = build_range(last_start, n);
+                let last = build_range(last_start, n, Vec::new());
                 handles
                     .into_iter()
                     .map(|h| h.join().unwrap())
                     .chain(std::iter::once(last))
                     .collect()
             });
-            if keep_prefix {
-                chunks.into_iter().next().unwrap()
-            } else {
-                let mut out = Vec::with_capacity(n);
-                for chunk in chunks {
-                    out.extend(chunk);
-                }
-                out
+            let mut out = Vec::with_capacity(n);
+            for chunk in chunks {
+                out.extend(chunk);
             }
+            out
         } else {
-            build_range(0, n)
+            build_range(0, n, Vec::new())
         }
     } else {
-        build_range(0, n)
+        build_range(0, n, Vec::new())
     };
 
     Some((

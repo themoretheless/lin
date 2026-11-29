@@ -2,7 +2,7 @@ name: Compare native embedded Rust clients
 
 on:
   push:
-    branches: [codex/arm-small-prefix]
+    branches: [codex/arm-stage-shape-refs]
 
 permissions:
   contents: read
@@ -15,7 +15,7 @@ jobs:
   peers:
     strategy:
       matrix:
-        runner: [ubuntu-24.04-arm]
+        runner: [ubuntu-24.04-arm, ubuntu-24.04]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     env:
@@ -38,8 +38,8 @@ jobs:
           fi
           cargo rustc --no-default-features --locked --release -p lin-peer-worker --bin embedded-native -- "${link[@]}"
           cp target/release/embedded-native "$RUNNER_TEMP/candidate"
-          git restore --source=dabf2381e -- src/exec/dml.rs
-          cargo rustc --no-default-features --locked --release -p lin-peer-worker --bin embedded-native
+          git restore --source=e6300f75e -- src/exec/dml.rs
+          cargo rustc --no-default-features --locked --release -p lin-peer-worker --bin embedded-native -- "${link[@]}"
           cp target/release/embedded-native "$RUNNER_TEMP/baseline"
           export LIN_EXTRA_DIR="$RUNNER_TEMP"
           export LIN_BENCH_DICT=1
