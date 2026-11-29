@@ -2441,7 +2441,7 @@ pub(crate) fn build_batch_insert_rows(
         batch.cols[ci].text_at(row_i)
     };
 
-    let build_range = |start: usize, end: usize, mut shape_refs: Vec<Arc<crate::store::RowShape>>| -> Vec<Row> {
+    let build_range = |start: usize, end: usize| -> Vec<Row> {
         let mut out = Vec::with_capacity(end - start);
         let mut fill_with = |mut embed_batch: Option<&mut crate::embed::HashingBatch<'_>>| {
             for i in start..end {
@@ -2462,20 +2462,19 @@ pub(crate) fn build_batch_insert_rows(
                         BatchSlot::Embed => Cell::Vec(emb_vec.take().unwrap()),
                     }
                 };
-                let row_shape = shape_refs.pop().unwrap_or_else(|| Arc::clone(&shape));
                 if width <= 8 {
                     let mut cells: smallvec::SmallVec<[Cell; 8]> =
                         smallvec::SmallVec::with_capacity(width);
                     for &slot in &slots {
                         cells.push(eval_slot(slot, &mut emb_vec));
                     }
-                    out.push(Row::from_parts(row_shape, cells));
+                    out.push(Row::from_parts(Arc::clone(&shape), cells));
                 } else {
                     let mut cells = Vec::with_capacity(width);
                     for &slot in &slots {
                         cells.push(eval_slot(slot, &mut emb_vec));
                     }
-                    out.push(Row::from_vec_parts(row_shape, cells));
+                    out.push(Row::from_vec_parts(Arc::clone(&shape), cells));
                 }
             }
         };
@@ -2494,7 +2493,25 @@ pub(crate) fn build_batch_insert_rows(
             .unwrap_or(1)
             .min(8)
             .min((n + min_chunk - 1) / min_chunk);
-        if threads > 1 {
+        if cfg!(target_arch = "x86_64") && threads == 4 && n <= 1024 {
+            let chunk = n.div_ceil(4);
+            let (mut rows, second, (third, fourth)) = crate::work_steal::steal3(
+                crate::work_steal::StealLane::MaintFts, true,
+                || build_range(0, chunk),
+                crate::work_steal::StealLane::MaintIdx,
+                || build_range(chunk, 2 * chunk),
+                || std::thread::scope(|scope| {
+                    let third = scope.spawn(|| build_range(2 * chunk, 3 * chunk));
+                    let fourth = build_range(3 * chunk, n);
+                    (third.join().unwrap(), fourth)
+                }),
+            );
+            rows.reserve(n - rows.len());
+            rows.extend(second);
+            rows.extend(third);
+            rows.extend(fourth);
+            rows
+        } else if threads > 1 {
             #[cfg(not(target_arch = "aarch64"))]
             let chunk_size = (n + threads - 1) / threads;
             let build_range = &build_range;
@@ -2507,7 +2524,7 @@ pub(crate) fn build_batch_insert_rows(
                         break;
                     }
                     let end = (start + chunk_size).min(n);
-                    handles.push(scope.spawn(move || build_range(start, end, Vec::new())));
+                    handles.push(scope.spawn(move || build_range(start, end)));
                 }
                 handles.into_iter().map(|h| h.join().unwrap()).collect()
             });
@@ -2516,14 +2533,10 @@ pub(crate) fn build_batch_insert_rows(
                 let worker_chunk = n / (threads + 1);
                 let last_start = worker_chunk * (threads - 1);
                 let mut handles = Vec::with_capacity(threads - 1);
-                let stage_refs = |count| {
-                    if n <= 1024 { vec![Arc::clone(&shape); count] } else { Vec::new() }
-                };
                 for start in (0..last_start).step_by(worker_chunk) {
-                    let refs = stage_refs(worker_chunk);
-                    handles.push(scope.spawn(move || build_range(start, start + worker_chunk, refs)));
+                    handles.push(scope.spawn(move || build_range(start, start + worker_chunk)));
                 }
-                let last = build_range(last_start, n, Vec::new());
+                let last = build_range(last_start, n);
                 handles
                     .into_iter()
                     .map(|h| h.join().unwrap())
@@ -2536,10 +2549,10 @@ pub(crate) fn build_batch_insert_rows(
             }
             out
         } else {
-            build_range(0, n, Vec::new())
+            build_range(0, n)
         }
     } else {
-        build_range(0, n, Vec::new())
+        build_range(0, n)
     };
 
     Some((
