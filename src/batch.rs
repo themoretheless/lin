@@ -352,28 +352,33 @@ impl Column {
         match self { Self::TaggedText(t) => &t.packed, other => other }
     }
 
+    pub(crate) fn tagged_text(capacity: usize) -> Self {
+        Self::TaggedText(Box::new(TaggedText {
+            packed: Self::new_text_with_capacity(capacity, capacity.saturating_mul(12)),
+            arc_tags: Vec::with_capacity(capacity),
+        }))
+    }
+
+    pub(crate) fn push_tagged_text(&mut self, cell: Option<&Cell>) -> Option<()> {
+        let Self::TaggedText(t) = self else { return None };
+        let Self::Text { offsets, data, valid } = &mut t.packed else { return None };
+        let text = match cell {
+            Some(Cell::Text(s)) => Some(s.as_ref()),
+            Some(Cell::SmallText(s)) => Some(s.as_str()),
+            None | Some(Cell::Null) => None,
+            _ => return None,
+        };
+        t.arc_tags.push(matches!(cell, Some(Cell::Text(_))));
+        valid.push(text.is_some());
+        if let Some(text) = text { data.extend_from_slice(text.as_bytes()); }
+        offsets.push(u32::try_from(data.len()).ok()?);
+        Some(())
+    }
+
     pub(crate) fn project_text<'a>(cells: impl ExactSizeIterator<Item = Option<&'a Cell>>) -> Option<Self> {
-        let n = cells.len();
-        let mut offsets = Vec::with_capacity(n + 1);
-        let mut data = Vec::with_capacity(n.saturating_mul(12));
-        let mut valid = Validity::default();
-        let mut arc_tags = Vec::with_capacity(n);
-        offsets.push(0);
-        for cell in cells {
-            let text = match cell {
-                Some(Cell::Text(s)) => Some(s.as_ref()),
-                Some(Cell::SmallText(s)) => Some(s.as_str()),
-                None | Some(Cell::Null) => None,
-                _ => return None,
-            };
-            arc_tags.push(matches!(cell, Some(Cell::Text(_))));
-            valid.push(text.is_some());
-            if let Some(text) = text { data.extend_from_slice(text.as_bytes()); }
-            offsets.push(u32::try_from(data.len()).ok()?);
-        }
-        Some(Self::TaggedText(Box::new(TaggedText {
-            packed: Self::Text { offsets, data, valid }, arc_tags,
-        })))
+        let mut column = Self::tagged_text(cells.len());
+        for cell in cells { column.push_tagged_text(cell)?; }
+        Some(column)
     }
 
     pub fn new() -> Self {
@@ -1154,6 +1159,11 @@ impl Column {
             return;
         }
         match (&mut *self, other) {
+            (Column::TaggedText(a), Column::TaggedText(b))
+                if a.packed.as_text().unwrap().1.len().checked_add(b.packed.as_text().unwrap().1.len()).is_some_and(|len| u32::try_from(len).is_ok()) => {
+                a.arc_tags.extend(b.arc_tags);
+                a.packed.extend(b.packed);
+            }
             (Column::Cells(a), Column::Cells(b)) => a.extend(b),
             (Column::Int { vals: a, valid: va }, Column::Int { vals: b, valid: vb })
             | (Column::Time { vals: a, valid: va }, Column::Time { vals: b, valid: vb }) => {
@@ -4588,6 +4598,23 @@ mod tests {
 
     fn cells(col: &Column) -> Vec<Cell> {
         col.iter().collect()
+    }
+
+    #[test]
+    fn projected_text_retains_tags_and_owns_the_result() {
+        let source = [Cell::Text(Arc::from("a")), Cell::from_text("a"), Cell::Null,
+            Cell::Text(Arc::from("")), Cell::from_text(""), Cell::Text(Arc::from("long text exceeding inline capacity"))];
+        let expected = serde_json::to_value(&source).unwrap();
+        let column = Column::project_text(source.iter().map(Some)).unwrap();
+        for cell in &source {
+            if let Cell::Text(s) = cell { assert_eq!(Arc::strong_count(s), 1); }
+        }
+        drop(source);
+        assert_eq!(serde_json::to_value(column.iter().collect::<Vec<_>>()).unwrap(), expected);
+        let batch = RecordBatch { names: vec!["title".to_string()].into(), cols: vec![column] };
+        let reference = batch.to_rows();
+        let consumed = batch.into_rows();
+        assert_eq!(serde_json::to_value(consumed).unwrap(), serde_json::to_value(reference).unwrap());
     }
 
     #[test]

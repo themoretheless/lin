@@ -3683,7 +3683,7 @@ fn partition_into(
             });
         }
 
-        if name == "docs" && !need_filter && left_len >= 4096
+        if name == "docs" && !need_filter && (4096..32_768).contains(&left_len)
             && names.as_slice() == ["id", "title"]
             && let JoinLeftSource::Idxs(indices) = &source
         {
@@ -3745,6 +3745,21 @@ fn partition_into(
                                 // Write into its final representation for the whole chunk.
                                 let mut first_slot = crate::store::row::FieldSlot::new(first);
                                 let mut second_slot = crate::store::row::FieldSlot::new(second);
+                                if name == "docs" && first == "id" && second == "title" {
+                                    let mut ids = Column::tagged_text(capacity);
+                                    let mut titles = Column::tagged_text(capacity);
+                                    let packed = indices[c_start..c_end].iter().all(|&index| {
+                                        let Some(row) = col_rows.get(index) else { return false };
+                                        ids.push_tagged_text(first_slot.get(row)).is_some()
+                                            && titles.push_tagged_text(second_slot.get(row)).is_some()
+                                    });
+                                    if packed {
+                                        return RecordBatch {
+                                            names: names_arc_clone,
+                                            cols: vec![ids, titles],
+                                        };
+                                    }
+                                }
                                 let mut first_cells = Vec::with_capacity(capacity);
                                 let mut second_cells = Vec::with_capacity(capacity);
                                 for &index in &indices[c_start..c_end] {
