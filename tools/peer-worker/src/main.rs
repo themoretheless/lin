@@ -834,7 +834,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return Err("empty measurement".into());
             }
             let fields: Vec<String> = serde_json::from_value(request["fields"].clone())?;
-            let before = canonical(&query.run_batch(db)?.to_rows(), &fields);
+            if samples >= 8 && std::env::var_os("LIN_PROJECTION_POSTWRITE").is_some() {
+                db.run(r#"update docs[id == "d-0"] cas each { title:"postwrite marker" }"#)?;
+                let primed = query.run_batch(db)?;
+                assert_eq!(primed.cols[1].text_at(0), Some("postwrite marker"));
+                drop(primed);
+                db.run(r#"update docs[id == "d-0"] cas each { title:"doc 0 wal note" }"#)?;
+            }
+            let first_start = Instant::now();
+            let initial = query.run_batch(db)?;
+            let first_ns = first_start.elapsed().as_nanos();
+            if let Some(path) = std::env::var_os("LIN_PROJECTION_FIRST") {
+                use std::io::Write;
+                let mut f = std::fs::OpenOptions::new().append(true).create(true).open(path)?;
+                writeln!(f, "{first_ns}")?;
+            }
+            let initial_rows = initial.n();
+            if samples >= 8 && std::env::var_os("LIN_PROJECTION_POSTWRITE").is_some() {
+                assert_eq!(initial.cols[1].text_at(0), Some("doc 0 wal note"));
+            }
+            drop(initial);
+            let second_start = Instant::now();
+            let second = query.run_batch(db)?;
+            let second_ns = second_start.elapsed().as_nanos();
+            assert_eq!(initial_rows, second.n());
+            let before = canonical(&second.to_rows(), &fields);
+            drop(second);
             for _ in 0..3 {
                 black_box(query.run_batch(db)?);
             }
@@ -863,7 +888,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 use std::io::Write as _;
                 let mut profile = std::fs::OpenOptions::new().append(true).create(true)
                     .open(std::env::var("LIN_COLUMN_PROFILE")?)?;
-                writeln!(profile, "{}", json!({"rows": before.as_array().ok_or("expected canonical row array")?.len(), "build_ns": builds, "drop_ns": drops}))?;
+                writeln!(profile, "{}", json!({"rows": before.as_array().ok_or("expected canonical row array")?.len(), "initial_request_ns": first_ns, "second_request_ns": second_ns, "build_ns": builds, "drop_ns": drops}))?;
             }
             let after = canonical(&query.run_batch(db)?.to_rows(), &fields);
             if before != after {

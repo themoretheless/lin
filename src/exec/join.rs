@@ -19,6 +19,18 @@ pub(crate) enum JoinFieldPlan {
     Right { out: String, idx: usize },
 }
 
+#[derive(Debug)]
+pub(crate) struct DocsProjection {
+    epoch: u64,
+    groups: std::collections::BTreeMap<u8, WingGroup>,
+}
+
+#[derive(Debug)]
+struct WingGroup {
+    positions: Vec<usize>,
+    batch: RecordBatch,
+}
+
 enum JoinLeftSource {
     Idxs(Vec<usize>),
     Scan { len: usize },
@@ -3683,6 +3695,30 @@ fn partition_into(
             });
         }
 
+        let mut pending_group = None;
+        if name == "docs" && !need_filter && left_len >= 32_768
+            && names.as_slice() == ["id", "title"] && skip_n == 0
+            && explicit_take == Some(None)
+            && !self.store.is_disk_backed(name) && !self.store.has_deferred_doc_ops()
+            && let Some(crate::ast::Pred::Cmp { field, op: crate::ast::CmpOp::Eq, .. }) = filter
+            && field.leaf() == Some("wing")
+            && let JoinLeftSource::Idxs(indices) = &source
+            && let Some((codes, _)) = self.store.docs_wing.as_indices()
+            && codes.len() == col_rows.len()
+            && let Some(&code) = indices.first().and_then(|&i| codes.get(i))
+        {
+            let epoch = self.store.collections.epoch();
+            let cache = self.docs_projection.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(group) = cache.as_ref()
+                .filter(|m| m.epoch == epoch)
+                .and_then(|m| m.groups.get(&code))
+                .filter(|g| g.positions == *indices)
+            {
+                return Some(group.batch.clone());
+            }
+            pending_group = Some((epoch, code));
+        }
+
         if name == "docs" && !need_filter && (4096..32_768).contains(&left_len)
             && names.as_slice() == ["id", "title"]
             && let JoinLeftSource::Idxs(indices) = &source
@@ -3817,6 +3853,16 @@ fn partition_into(
                     for (col_i, col) in thread_batch.cols.drain(..).enumerate() {
                         batch.cols[col_i].extend(col);
                     }
+                }
+                if let Some((epoch, code)) = pending_group
+                    && let JoinLeftSource::Idxs(positions) = source
+                    && batch.n() == positions.len()
+                {
+                    let mut cache = self.docs_projection.write().unwrap_or_else(|e| e.into_inner());
+                    if cache.as_ref().is_none_or(|m| m.epoch != epoch) {
+                        *cache = Some(DocsProjection { epoch, groups: Default::default() });
+                    }
+                    cache.as_mut().unwrap().groups.insert(code, WingGroup { positions, batch: batch.clone() });
                 }
                 finish_batch(&mut batch, skip_n, explicit_take);
                 return Some(batch);
