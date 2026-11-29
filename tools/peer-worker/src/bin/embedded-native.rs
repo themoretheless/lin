@@ -53,6 +53,7 @@ fn main() -> Result<()> {
                 };
                 db.set_wal_dictionary(Some(std::env::var_os("LIN_BENCH_DICT").is_some()));
                 db.run("index docs [wing, ts]")?;
+                eprintln!("LIN_TRACE_BEGIN");
                 start = Instant::now();
                 let names = ["id", "uri", "wing", "title", "ts", "body", "layer"].map(String::from);
                 let mut batch = RecordBatch::with_capacity(names.to_vec(), n);
@@ -70,6 +71,7 @@ fn main() -> Result<()> {
                 let prepared = start.elapsed();
                 let done = db.insert_batch("docs", &batch)?;
                 elapsed = start.elapsed();
+                eprintln!("LIN_TRACE_END");
                 eprintln!("lin {} {}", prepared.as_nanos(), (elapsed - prepared).as_nanos());
                 assert_eq!(done.n, n);
                 if durable {
@@ -136,6 +138,7 @@ fn main() -> Result<()> {
             "duckdb" => {
                 let mut db = duckdb::Connection::open_in_memory()?;
                 db.execute_batch(DDL)?;
+                eprintln!("LIN_TRACE_BEGIN");
                 start = Instant::now();
                 let tx = db.transaction()?;
                 {
@@ -147,6 +150,7 @@ fn main() -> Result<()> {
                 }
                 tx.commit()?;
                 elapsed = start.elapsed();
+                eprintln!("LIN_TRACE_END");
                 let got = db
                     .prepare(READ)?
                     .query_map([], |r| {
@@ -191,6 +195,7 @@ fn main() -> Result<()> {
                     db.execute_batch("CREATE VIRTUAL TABLE docs_fts USING fts5(title,body,content='docs',content_rowid='rowid',detail=none,columnsize=0)")?;
                 }
                 db.prepare_cached("INSERT INTO docs VALUES(?,?,?,?,?,?,?,?,?)")?;
+                eprintln!("LIN_TRACE_BEGIN");
                 start = Instant::now();
                 let tx = db.transaction()?;
                 {
@@ -205,6 +210,7 @@ fn main() -> Result<()> {
                 let inserted = start.elapsed();
                 tx.commit()?;
                 elapsed = start.elapsed();
+                eprintln!("LIN_TRACE_END");
                 eprintln!("sqlite {} {}", inserted.as_nanos(), (elapsed - inserted).as_nanos());
                 if durable {
                     drop(db);
