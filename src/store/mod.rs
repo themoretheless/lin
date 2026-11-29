@@ -4145,96 +4145,103 @@ impl Store {
             let docs_wing = &mut self.docs_wing;
 
             let has_fts = fts_opt.is_some();
+            let maintain_fts = move || {
+                if let Some(fts) = fts_opt {
+                    fts.append_slab(start, built);
+                }
+            };
+            let maintain_indexes = move || -> Result<(), Error> {
+                for idx in indexes.values_mut() {
+                    if idx.def.collection == collection
+                        && let Err(e) = idx.insert_slab_batch_no_reverse(start, built)
+                    {
+                        return Err(Error::runtime(e));
+                    }
+                }
+                Ok(())
+            };
+            let maintain_maps = move || {
+                if let Some(hnsw) = hnsw_opt {
+                    for (i, row) in built.iter().enumerate() {
+                        if let Some(Cell::Vec(v)) = row.get_str("embedding") {
+                            hnsw.insert(start + i, v.clone());
+                        }
+                    }
+                }
+
+                let keep_uri = !docs_by_uri.is_empty() || built.len() < 512;
+                let first = &built[0];
+                let same_shape = first.shape_arc().is_some_and(|fs| {
+                    built[1..]
+                        .iter()
+                        .all(|r| r.shape_arc().is_some_and(|s| Arc::ptr_eq(s, fs)))
+                });
+                if same_shape {
+                    let fshape = first.shape_arc().unwrap();
+                    let id_pos = fshape.position("id");
+                    let uri_pos = if keep_uri { fshape.position("uri") } else { None };
+                    let title_pos = fshape.position("title");
+                    let layer_pos = fshape.position("layer");
+                    let wing_pos = fshape.position("wing");
+                    for (i, row) in built.iter().enumerate() {
+                        let idx = start + i;
+                        let cells = row.cells_slice();
+                        let id_arc = cell_arc_or_empty(id_pos.map(|p| &cells[p]));
+                        let uri_arc = uri_pos.and_then(|p| cells[p].text_shared());
+                        let title_arc = cell_arc_or_empty(title_pos.map(|p| &cells[p]));
+
+                        if !id_arc.is_empty() {
+                            by_id.insert(Arc::clone(&id_arc), idx);
+                        }
+                        if let Some(uri) = uri_arc {
+                            docs_by_uri.insert(uri, idx);
+                        }
+                        docs_id.push(id_arc);
+                        docs_title.push(title_arc);
+                        docs_layer.push_cell(layer_pos.map(|p| &cells[p]));
+                        docs_wing.push_cell(wing_pos.map(|p| &cells[p]));
+                    }
+                } else {
+                    for (i, row) in built.iter().enumerate() {
+                        let idx = start + i;
+                        let mut found: [Option<&Cell>; 5] = [None; 5];
+                        for (field, value) in row {
+                            let slot = match field.as_str() {
+                                "id" => 0,
+                                "uri" if keep_uri => 1,
+                                "title" => 2,
+                                "layer" => 3,
+                                "wing" => 4,
+                                _ => continue,
+                            };
+                            found[slot] = Some(value);
+                        }
+                        if let Some(id) = found[0].and_then(Cell::text_shared) {
+                            by_id.insert(Arc::clone(&id), idx);
+                            docs_id.push(id);
+                        } else {
+                            docs_id.push(empty_arc_str());
+                        }
+                        if let Some(uri) = found[1].and_then(Cell::text_shared) {
+                            docs_by_uri.insert(uri, idx);
+                        }
+                        docs_title.push(cell_arc_or_empty(found[2]));
+                        docs_layer.push_cell(found[3]);
+                        docs_wing.push_cell(found[4]);
+                    }
+                }
+            };
+            #[cfg(target_arch = "aarch64")]
+            let (background, foreground) = (maintain_maps, maintain_fts);
+            #[cfg(not(target_arch = "aarch64"))]
+            let (background, foreground) = (maintain_fts, maintain_maps);
             let ((), idx_res, ()) = crate::work_steal::steal3(
                 crate::work_steal::StealLane::MaintFts,
                 has_fts,
-                move || {
-                    if let Some(fts) = fts_opt {
-                        fts.append_slab(start, built);
-                    }
-                },
+                background,
                 crate::work_steal::StealLane::MaintIdx,
-                move || -> Result<(), Error> {
-                    for idx in indexes.values_mut() {
-                        if idx.def.collection == collection
-                            && let Err(e) = idx.insert_slab_batch_no_reverse(start, built)
-                        {
-                            return Err(Error::runtime(e));
-                        }
-                    }
-                    Ok(())
-                },
-                move || {
-                    if let Some(hnsw) = hnsw_opt {
-                        for (i, row) in built.iter().enumerate() {
-                            if let Some(Cell::Vec(v)) = row.get_str("embedding") {
-                                hnsw.insert(start + i, v.clone());
-                            }
-                        }
-                    }
-
-                    let keep_uri = !docs_by_uri.is_empty() || built.len() < 512;
-                    let first = &built[0];
-                    let same_shape = first.shape_arc().is_some_and(|fs| {
-                        built[1..]
-                            .iter()
-                            .all(|r| r.shape_arc().is_some_and(|s| Arc::ptr_eq(s, fs)))
-                    });
-                    if same_shape {
-                        let fshape = first.shape_arc().unwrap();
-                        let id_pos = fshape.position("id");
-                        let uri_pos = if keep_uri { fshape.position("uri") } else { None };
-                        let title_pos = fshape.position("title");
-                        let layer_pos = fshape.position("layer");
-                        let wing_pos = fshape.position("wing");
-                        for (i, row) in built.iter().enumerate() {
-                            let idx = start + i;
-                            let cells = row.cells_slice();
-                            let id_arc = cell_arc_or_empty(id_pos.map(|p| &cells[p]));
-                            let uri_arc = uri_pos.and_then(|p| cells[p].text_shared());
-                            let title_arc = cell_arc_or_empty(title_pos.map(|p| &cells[p]));
-
-                            if !id_arc.is_empty() {
-                                by_id.insert(Arc::clone(&id_arc), idx);
-                            }
-                            if let Some(uri) = uri_arc {
-                                docs_by_uri.insert(uri, idx);
-                            }
-                            docs_id.push(id_arc);
-                            docs_title.push(title_arc);
-                            docs_layer.push_cell(layer_pos.map(|p| &cells[p]));
-                            docs_wing.push_cell(wing_pos.map(|p| &cells[p]));
-                        }
-                    } else {
-                        for (i, row) in built.iter().enumerate() {
-                            let idx = start + i;
-                            let mut found: [Option<&Cell>; 5] = [None; 5];
-                            for (field, value) in row {
-                                let slot = match field.as_str() {
-                                    "id" => 0,
-                                    "uri" if keep_uri => 1,
-                                    "title" => 2,
-                                    "layer" => 3,
-                                    "wing" => 4,
-                                    _ => continue,
-                                };
-                                found[slot] = Some(value);
-                            }
-                            if let Some(id) = found[0].and_then(Cell::text_shared) {
-                                by_id.insert(Arc::clone(&id), idx);
-                                docs_id.push(id);
-                            } else {
-                                docs_id.push(empty_arc_str());
-                            }
-                            if let Some(uri) = found[1].and_then(Cell::text_shared) {
-                                docs_by_uri.insert(uri, idx);
-                            }
-                            docs_title.push(cell_arc_or_empty(found[2]));
-                            docs_layer.push_cell(found[3]);
-                            docs_wing.push_cell(found[4]);
-                        }
-                    }
-                },
+                maintain_indexes,
+                foreground,
             );
             return idx_res;
         }
