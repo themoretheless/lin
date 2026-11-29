@@ -3692,6 +3692,7 @@ fn partition_into(
                 let chunk_size = left_len.div_ceil(threads);
                 let thread_batches: Vec<RecordBatch> = std::thread::scope(|scope| {
                     let mut handles = Vec::with_capacity(threads);
+                    let mut caller_batch = None;
                     for chunk_idx in 0..threads {
                         let c_start = chunk_idx * chunk_size;
                         if c_start >= left_len {
@@ -3701,7 +3702,7 @@ fn partition_into(
                         let source_ref = &source;
                         let names_ref = &names;
                         let names_arc_clone = names_arc.clone();
-                        handles.push(scope.spawn(move || {
+                        let build_chunk = move || {
                             // With an exact selection the first chunk becomes the final
                             // output buffer when the partial columns are concatenated.
                             let capacity = if c_start == 0 && !need_filter {
@@ -3759,9 +3760,14 @@ fn partition_into(
                                 );
                             }
                             local_batch
-                        }));
+                        };
+                        if c_end == left_len {
+                            caller_batch = Some(build_chunk());
+                        } else {
+                            handles.push(scope.spawn(build_chunk));
+                        }
                     }
-                    handles.into_iter().map(|h| h.join().unwrap()).collect()
+                    handles.into_iter().map(|h| h.join().unwrap()).chain(caller_batch).collect()
                 });
                 let mut batch = RecordBatch::empty(names_arc);
                 let total_rows: usize = thread_batches.iter().map(|b| b.n()).sum();
