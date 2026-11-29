@@ -280,7 +280,38 @@ struct EmbedInPlaceJob {
 
 struct EmbedPool {
     workers: Vec<std::sync::mpsc::SyncSender<EmbedInPlaceJob>>,
-    done_rx: std::sync::mpsc::Receiver<()>,
+    /// One message per finished job: whether it ran to the end.
+    done_rx: std::sync::mpsc::Receiver<bool>,
+}
+
+/// Waits for every dispatched job before the caller's rows can go away, including when
+/// the caller unwinds: workers hold raw pointers into that slice.
+struct EmbedDrain<'a> {
+    done_rx: &'a std::sync::mpsc::Receiver<bool>,
+    pending: usize,
+    all_ok: bool,
+}
+
+impl EmbedDrain<'_> {
+    fn wait(&mut self) {
+        while self.pending > 0 {
+            self.pending -= 1;
+            match self.done_rx.recv() {
+                Ok(ok) => self.all_ok &= ok,
+                // Every worker is gone, so nothing still touches the rows.
+                Err(_) => {
+                    self.all_ok = false;
+                    self.pending = 0;
+                }
+            }
+        }
+    }
+}
+
+impl Drop for EmbedDrain<'_> {
+    fn drop(&mut self) {
+        self.wait();
+    }
 }
 
 fn embed_rows_in_place_pooled(dim: usize, rows: &mut [crate::store::Row]) -> bool {
@@ -294,7 +325,7 @@ fn embed_rows_in_place_pooled(dim: usize, rows: &mut [crate::store::Row]) -> boo
             return std::sync::Mutex::new(None);
         }
         let num_workers = threads - 1;
-        let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(num_workers);
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<bool>(num_workers);
         let mut workers = Vec::with_capacity(num_workers);
         for idx in 0..num_workers {
             let (tx, rx) = std::sync::mpsc::sync_channel::<EmbedInPlaceJob>(1);
@@ -314,8 +345,13 @@ fn embed_rows_in_place_pooled(dim: usize, rows: &mut [crate::store::Row]) -> boo
                                 job.len,
                             )
                         };
-                        dummy.embed_rows_slice_in_place(slice);
-                        let _ = done.send(());
+                        // A panic must still be reported: the caller blocks until every
+                        // job answers, and the worker stays usable for the next one.
+                        let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            dummy.embed_rows_slice_in_place(slice);
+                        }))
+                        .is_ok();
+                        let _ = done.send(ok);
                     }
                 })
                 .is_ok()
@@ -343,7 +379,11 @@ fn embed_rows_in_place_pooled(dim: usize, rows: &mut [crate::store::Row]) -> boo
     let Some(first_chunk) = chunks.next() else {
         return true;
     };
-    let mut dispatched = 0usize;
+    let mut drain = EmbedDrain {
+        done_rx: &pool.done_rx,
+        pending: 0,
+        all_ok: true,
+    };
     for (worker, chunk) in pool.workers.iter().zip(chunks) {
         let job = EmbedInPlaceJob {
             dim,
@@ -351,7 +391,10 @@ fn embed_rows_in_place_pooled(dim: usize, rows: &mut [crate::store::Row]) -> boo
             len: chunk.len(),
         };
         if worker.send(job).is_ok() {
-            dispatched += 1;
+            drain.pending += 1;
+        } else {
+            // Dead worker: its chunk was not embedded.
+            drain.all_ok = false;
         }
     }
     let dummy = HashingEmbedder {
@@ -359,10 +402,9 @@ fn embed_rows_in_place_pooled(dim: usize, rows: &mut [crate::store::Row]) -> boo
         dim,
     };
     dummy.embed_rows_slice_in_place(first_chunk);
-    for _ in 0..dispatched {
-        let _ = pool.done_rx.recv();
-    }
-    true
+    drain.wait();
+    // On any failure the caller embeds all rows again serially.
+    drain.all_ok
 }
 
 impl HashingEmbedder {
