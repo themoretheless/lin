@@ -4145,16 +4145,20 @@ impl Store {
             let docs_wing = &mut self.docs_wing;
 
             let has_fts = fts_opt.is_some();
-            let ((), idx_res, ()) = crate::work_steal::steal3(
+            let epoch = std::time::Instant::now();
+            let (fts_time, idx_res, map_time) = crate::work_steal::steal3(
                 crate::work_steal::StealLane::MaintFts,
                 has_fts,
                 move || {
+                    let begin = epoch.elapsed();
                     if let Some(fts) = fts_opt {
                         fts.append_slab(start, built);
                     }
+                    (begin, epoch.elapsed())
                 },
                 crate::work_steal::StealLane::MaintIdx,
-                move || -> Result<(), Error> {
+                move || {
+                    let begin = epoch.elapsed();
                     for idx in indexes.values_mut() {
                         if idx.def.collection == collection
                             && let Err(e) = idx.insert_slab_batch_no_reverse(start, built)
@@ -4162,9 +4166,10 @@ impl Store {
                             return Err(Error::runtime(e));
                         }
                     }
-                    Ok(())
+                    Ok((begin, epoch.elapsed()))
                 },
                 move || {
+                    let begin = epoch.elapsed();
                     if let Some(hnsw) = hnsw_opt {
                         for (i, row) in built.iter().enumerate() {
                             if let Some(Cell::Vec(v)) = row.get_str("embedding") {
@@ -4234,9 +4239,12 @@ impl Store {
                             docs_wing.push_cell(found[4]);
                         }
                     }
+                    (begin, epoch.elapsed())
                 },
             );
-            return idx_res;
+            let index_time = idx_res?;
+            eprintln!("lanes {} {} {} {} {} {} {}", fts_time.0.as_nanos(), fts_time.1.as_nanos(), index_time.0.as_nanos(), index_time.1.as_nanos(), map_time.0.as_nanos(), map_time.1.as_nanos(), epoch.elapsed().as_nanos());
+            return Ok(());
         }
         self.index_insert_slab(collection, start, built)?;
         self.fts_insert_slab(collection, start, built);
