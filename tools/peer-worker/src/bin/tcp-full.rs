@@ -1,3 +1,5 @@
+#[path = "common/fixture.rs"]
+mod fixture;
 use lin::{Cell, ClientOpts, Db, LinServer, OpenOpts, RecordBatch, ServerClient, ServerConfig, SyncMode};
 use std::{path::PathBuf, time::Instant};
 
@@ -12,31 +14,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let client = ServerClient::connect(server.local_addr().to_string(), ClientOpts::default())?;
     client.execute("index docs [wing, ts]")?;
     let names = ["id", "uri", "wing", "title", "ts", "body", "layer"].map(String::from);
-    let mut cols = vec![Vec::with_capacity(n); names.len()];
-    for i in 0..n {
-        let text = if i % 10 == 0 { "wal note" } else { "plain" };
-        let cells = [Cell::text_arc(format!("d-{i}")), Cell::text_arc(format!("bench://{i}")),
-            Cell::text_arc(if i % 2 == 0 { "rag" } else { "sys" }), Cell::text_arc(format!("doc {i} {text}")),
-            Cell::Time(123456), Cell::text_arc(format!("body {i}")), Cell::text_arc("wiki")];
-        for (col, cell) in cols.iter_mut().zip(cells) { col.push(cell); }
-    }
-    let batch = RecordBatch::from_columns(names.to_vec(), cols);
-    let source = batch.to_rows();
-    let batches: Vec<_> = source.chunks(10000).map(RecordBatch::from_rows).collect();
+    let rows = fixture::fixture(n);
     let start = Instant::now();
     let mut affected = 0;
-    for part in &batches {
-        affected += client.insert_batch("docs", part)?.affected;
+    for chunk in rows.chunks(10000) {
+        let mut batch = RecordBatch::with_capacity(names.to_vec(), chunk.len());
+        for (id, uri, wing, title, ts, body, layer) in chunk {
+            batch.push_cells([
+                Cell::from(id.as_str()), Cell::from(uri.as_str()), Cell::from(wing.as_str()),
+                Cell::from(title.as_str()), Cell::Time(*ts), Cell::from(body.as_str()), Cell::from(layer.as_str()),
+            ]);
+        }
+        affected += client.insert_batch("docs", &batch)?.affected;
     }
     let elapsed = start.elapsed().as_nanos();
     assert_eq!(affected, n);
     drop(client);
     drop(server.shutdown()?);
     let db = Db::open(&dir)?;
-    let rows = db.store.collection("docs");
-    assert_eq!(rows.len(), n);
-    for (stored, source) in rows.iter().zip(batch.to_rows()) {
-        for key in &names { assert_eq!(stored.get(key), source.get(key)); }
+    let stored = db.store.collection("docs");
+    assert_eq!(stored.len(), n);
+    for (row, (id, uri, wing, title, ts, body, layer)) in stored.iter().zip(&rows) {
+        for (field, expected) in [("id", id), ("uri", uri), ("wing", wing), ("title", title), ("body", body), ("layer", layer)] {
+            assert_eq!(row.get(field).and_then(Cell::text), Some(expected.as_str()));
+        }
+        assert_eq!(row.get("ts"), Some(&Cell::Time(*ts)));
     }
     println!("{elapsed}");
     Ok(())
