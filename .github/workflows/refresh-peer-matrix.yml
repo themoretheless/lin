@@ -2,7 +2,7 @@ name: Refresh native peer benchmarks
 
 on:
   push:
-    branches: [codex/pandas-indexed-wing]
+    branches: [codex/dense-wing-projection]
 
 permissions:
   contents: read
@@ -19,6 +19,8 @@ jobs:
       CARGO_BUILD_JOBS: 2
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.96.0"
@@ -42,8 +44,16 @@ jobs:
         run: |
           mkdir "$RUNNER_TEMP/peer-results"
           lscpu > "$RUNNER_TEMP/peer-results/cpu.txt"
+          cp target/release/lin-peer-worker "$RUNNER_TEMP/candidate"
+          git restore --source=99e53fd89 -- src/exec/mod.rs
+          export LIN_TCMALLOC_ARCHIVE="$RUNNER_TEMP/perftools/usr/lib/x86_64-linux-gnu/libtcmalloc_minimal.a"
+          scripts/build-linux-release.sh
           for size in 1000 10000 100000; do
-            python scripts/bench-peers.py --lin-binary target/release/lin-peer-worker --engines lin pandas --rows "$size" --samples 8 --repeats 3 --output "$RUNNER_TEMP/peer-results/reads-$size"
+            for variant in baseline candidate; do
+              worker=target/release/lin-peer-worker
+              if [[ "$variant" == candidate ]]; then worker="$RUNNER_TEMP/candidate"; fi
+              python scripts/bench-peers.py --lin-binary "$worker" --engines lin pandas --cases materialize --rows "$size" --samples 8 --repeats 3 --output "$RUNNER_TEMP/peer-results/$variant-$size"
+            done
           done
       - uses: actions/upload-artifact@v4
         if: always()
