@@ -2340,12 +2340,23 @@ pub(crate) fn build_batch_insert_rows(
     let snippet_idx = find_col("snippet");
     let has_embedding = find_col("embedding").is_some();
 
+    // At most 30 input columns reach this path. Reuse positive text checks
+    // when deciding which fields to synthesize and whether WAL is lossless.
+    let text_columns = std::cell::Cell::new(0u32);
     let col_all_text = |idx: usize| -> bool {
-        match &batch.cols[idx] {
+        let bit = 1u32 << idx;
+        if text_columns.get() & bit != 0 {
+            return true;
+        }
+        let all_text = match &batch.cols[idx] {
             Column::Text { valid, .. } | Column::Dict { valid, .. } => valid.null_count() == 0,
             Column::Cells(cs) => cs.iter().all(|c| c.text().is_some()),
             _ => false,
+        };
+        if all_text {
+            text_columns.set(text_columns.get() | bit);
         }
+        all_text
     };
     let col_all_nonempty_text = |idx: usize| -> bool {
         match &batch.cols[idx] {
@@ -2422,7 +2433,8 @@ pub(crate) fn build_batch_insert_rows(
         }
     }
 
-    let lossless_cols = batch.cols.iter().all(|col| match col {
+    let lossless_cols = batch.cols.iter().enumerate().all(|(idx, col)| match col {
+        _ if text_columns.get() & (1u32 << idx) != 0 => true,
         Column::Nulls { .. } => false,
         Column::Int { valid, .. }
         | Column::Float { valid, .. }
