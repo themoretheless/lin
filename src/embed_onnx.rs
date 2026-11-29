@@ -30,15 +30,19 @@ impl std::fmt::Debug for OnnxEmbedder {
 }
 
 impl OnnxEmbedder {
-    /// Load a named fastembed model. `embed_id` should be `name/dim` matching catalog.
+    /// Load a named fastembed model. `embed_id` is `name/dim` as in the catalog; the
+    /// `/dim` suffix may be left out, and when present it must equal the model's own
+    /// output dimension.
     pub fn try_new(model: EmbeddingModel, embed_id: impl Into<String>) -> Result<Self, Error> {
         let id = embed_id.into();
-        let dim = id
-            .rsplit('/')
-            .next()
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(model_dim_hint(&model))
-            .max(8);
+        let dim = Self::model_dim(&model)?;
+        if let Some(declared) = id.rsplit_once('/').and_then(|(_, d)| d.parse::<usize>().ok())
+            && declared != dim
+        {
+            return Err(Error::runtime(format!(
+                "onnx embedder: embed_id `{id}` declares {declared} dimensions, the model outputs {dim}"
+            )));
+        }
         let inner =
             TextEmbedding::try_new(InitOptions::new(model).with_show_download_progress(false))
                 .map_err(|e| Error::runtime(format!("onnx embedder: {e}")))?;
@@ -49,6 +53,13 @@ impl OnnxEmbedder {
             inner: Mutex::new(inner),
             zero_vec,
         })
+    }
+
+    /// Output dimension of `model`, from fastembed's model metadata.
+    pub fn model_dim(model: &EmbeddingModel) -> Result<usize, Error> {
+        TextEmbedding::get_model_info(model)
+            .map(|info| info.dim)
+            .map_err(|e| Error::runtime(format!("onnx embedder: {e}")))
     }
 
     /// Convenience: All-MiniLM-L6-v2 (384-d) under embed_id `all-minilm-l6-v2/384`.
@@ -137,23 +148,3 @@ fn normalize_onnx_dim(v: Vec<f32>, dim: usize) -> Arc<[f32]> {
     }
 }
 
-fn model_dim_hint(model: &EmbeddingModel) -> usize {
-    // Best-effort; catalog embed_id `/dim` wins when present.
-    match model {
-        EmbeddingModel::BGELargeENV15
-        | EmbeddingModel::BGELargeENV15Q
-        | EmbeddingModel::BGELargeZHV15
-        | EmbeddingModel::MxbaiEmbedLargeV1
-        | EmbeddingModel::MxbaiEmbedLargeV1Q
-        | EmbeddingModel::MultilingualE5Large
-        | EmbeddingModel::GTEBaseENV15 => 1024,
-        EmbeddingModel::BGEBaseENV15
-        | EmbeddingModel::BGEBaseENV15Q
-        | EmbeddingModel::NomicEmbedTextV1
-        | EmbeddingModel::NomicEmbedTextV15
-        | EmbeddingModel::NomicEmbedTextV15Q
-        | EmbeddingModel::ParaphraseMLMpnetBaseV2
-        | EmbeddingModel::MultilingualE5Base => 768,
-        _ => 384,
-    }
-}

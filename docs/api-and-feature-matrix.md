@@ -31,7 +31,7 @@ This document specifies the stability tiers, Cargo feature flags, memory ownersh
 | `parallel` | No | `rayon` | Enables multi-core chunked OLAP scans/aggregations (`>= 65,536` rows), parallel HNSW/embedding batches, and index bloom filters. Numerical sums match single-threaded chunked `ExactSum` bit-for-bit. |
 | `gpu` | No | `wgpu`, `bytemuck`, `pollster` + physical Metal / Vulkan / DX12 adapter | Hardware WGSL compute kernels for scalar filters, UTF-8/regex matching, exact binary64 sums, joins, stable sort, cosine/RRF search, and BFS/DFS graph walks. Refuses software fallback adapters; see [compute-support.md](compute-support.md). |
 | `embed-ollama` | No | `ureq` + reachable Ollama HTTP endpoint | Enables `OllamaEmbedder` (`ollama:<model>@<dim>`). Keep disabled or pair with `security::CapabilityPolicy` in air-gapped deployments. |
-| `embed-onnx` | No | `ort` (ONNX Runtime) + `ndarray` + local `.onnx` / `tokenizer.json` files | Enables local neural `OnnxEmbedder` without network egress. |
+| `embed-onnx` | No | `fastembed` (ONNX Runtime); the build downloads ORT binaries and first use downloads the named model's weights | Enables the neural `OnnxEmbedder` for fastembed models; vectors are computed locally, the dimension comes from the model and a mismatched `embed_id` dimension is refused. |
 | `compress-zstd` | No | `zstd` (note: core `lin` also links `zstd` for cold text blocks & `LIN\x07` snapshots) | Enables Zstd frame support on optional compressed paths. |
 | `compress-lz4` | No | `lz4_flex` (pure Rust) | Enables LZ4 WAL/snapshot frame codec support. |
 | `compress-flate` | No | `flate2` | Enables Deflate compression codec support. |
