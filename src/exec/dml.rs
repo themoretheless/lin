@@ -2472,10 +2472,9 @@ pub(crate) fn build_batch_insert_rows(
                     }
                     out.push(Row::from_parts(Arc::clone(&shape), cells));
                 } else {
-                    let mut cells = Vec::with_capacity(width);
-                    for &slot in &slots {
-                        cells.push(eval_slot(slot, &mut emb_vec));
-                    }
+                    let cells = slots.iter()
+                        .map(|&slot| eval_slot(slot, &mut emb_vec))
+                        .collect();
                     out.push(Row::from_vec_parts(Arc::clone(&shape), cells));
                 }
             }
