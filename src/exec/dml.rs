@@ -2387,24 +2387,30 @@ pub(crate) fn build_batch_insert_rows(
                 handles.into_iter().map(|h| h.join().unwrap()).collect()
             });
             #[cfg(target_arch = "aarch64")]
-            let chunks: Vec<Vec<Row>> = std::thread::scope(|scope| {
+            let (chunks, spawn, caller, join): (Vec<Vec<Row>>, _, _, _) = std::thread::scope(|scope| {
                 let last_start = (n - 1) / chunk_size * chunk_size;
                 let mut handles = Vec::with_capacity(threads - 1);
+                let begin = std::time::Instant::now();
                 for start in (0..last_start).step_by(chunk_size) {
                     handles.push(scope.spawn(move || build_range(start, start + chunk_size)));
                 }
+                let spawn = begin.elapsed();
                 let last = build_range(last_start, n);
-                handles
+                let built = begin.elapsed();
+                let chunks = handles
                     .into_iter()
                     .map(|h| h.join().unwrap())
                     .chain(std::iter::once(last))
-                    .collect()
+                    .collect();
+                (chunks, spawn, built - spawn, begin.elapsed() - built)
             });
             let gather_start = std::time::Instant::now();
             let mut out = Vec::with_capacity(n);
             for chunk in chunks {
                 out.extend(chunk);
             }
+            #[cfg(target_arch = "aarch64")]
+            eprintln!("workers {} {} {}", spawn.as_nanos(), caller.as_nanos(), join.as_nanos());
             eprintln!("gather {} {}", gather_start.elapsed().as_nanos(), std::mem::size_of::<Row>());
             out
         } else {

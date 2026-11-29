@@ -32,6 +32,9 @@ for pair in range(24):
                 tag, gather, row_bytes = lines.pop().split()
                 assert tag == "gather"
                 times[mode].update(gather=int(gather), row_bytes=int(row_bytes))
+                tag, spawn, caller, join = lines.pop().split()
+                assert tag == "workers"
+                times[mode].update(spawn=int(spawn), caller=int(caller), join=int(join))
             assert not lines
         results.append(dict(pair=pair, size=size, order=order, ns=times))
 Path("paired-boundaries.json").write_text(json.dumps(results))
