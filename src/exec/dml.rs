@@ -2441,8 +2441,9 @@ pub(crate) fn build_batch_insert_rows(
         batch.cols[ci].text_at(row_i)
     };
 
+    let keep_prefix = cfg!(target_arch = "aarch64") && n <= 1024;
     let build_range = |start: usize, end: usize| -> Vec<Row> {
-        let capacity = if cfg!(target_arch = "aarch64") && start == 0 { n } else { end - start };
+        let capacity = if keep_prefix && start == 0 { n } else { end - start };
         let mut out = Vec::with_capacity(capacity);
         let mut fill_with = |mut embed_batch: Option<&mut crate::embed::HashingBatch<'_>>| {
             for i in start..end {
@@ -2512,23 +2513,35 @@ pub(crate) fn build_batch_insert_rows(
                 handles.into_iter().map(|h| h.join().unwrap()).collect()
             });
             #[cfg(target_arch = "aarch64")]
-            {
-                std::thread::scope(|scope| {
-                    let worker_chunk = n / (threads + 1);
+            let chunks: Vec<Vec<Row>> = std::thread::scope(|scope| {
+                let worker_chunk = n / (threads + 1);
+                if keep_prefix {
                     let first_end = n - worker_chunk * (threads - 1);
-                    let mut handles = Vec::with_capacity(threads - 1);
-                    for start in (first_end..n).step_by(worker_chunk) {
-                        handles.push(scope.spawn(move || build_range(start, start + worker_chunk)));
-                    }
+                    let handles: Vec<_> = (first_end..n)
+                        .step_by(worker_chunk)
+                        .map(|start| scope.spawn(move || build_range(start, start + worker_chunk)))
+                        .collect();
                     let mut rows = build_range(0, first_end);
                     for worker in handles {
                         rows.extend(worker.join().unwrap());
                     }
-                    rows
-                })
-            }
-            #[cfg(not(target_arch = "aarch64"))]
-            {
+                    return vec![rows];
+                }
+                let last_start = worker_chunk * (threads - 1);
+                let mut handles = Vec::with_capacity(threads - 1);
+                for start in (0..last_start).step_by(worker_chunk) {
+                    handles.push(scope.spawn(move || build_range(start, start + worker_chunk)));
+                }
+                let last = build_range(last_start, n);
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap())
+                    .chain(std::iter::once(last))
+                    .collect()
+            });
+            if keep_prefix {
+                chunks.into_iter().next().unwrap()
+            } else {
                 let mut out = Vec::with_capacity(n);
                 for chunk in chunks {
                     out.extend(chunk);
