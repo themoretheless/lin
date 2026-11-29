@@ -46,6 +46,10 @@ pub enum ErrorCode {
 }
 
 impl ErrorCode {
+    /// Alias matching roadmap resource-budget specifications (`LIN-1066`).
+    #[allow(non_upper_case_globals)]
+    pub const ResourceLimitExceeded: ErrorCode = ErrorCode::ResourceLimit;
+
     pub const ALL: &'static [ErrorCode] = &[
         ErrorCode::ParseSyntax,
         ErrorCode::ParseUnterminatedStr,
