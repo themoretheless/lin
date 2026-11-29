@@ -834,6 +834,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return Err("empty measurement".into());
             }
             let fields: Vec<String> = serde_json::from_value(request["fields"].clone())?;
+            if let Ok(path) = std::env::var("LIN_INSPECT_CELLS") {
+                use std::io::Write as _;
+                let batch = query.run_batch(db)?;
+                let mut f = std::fs::OpenOptions::new().append(true).create(true).open(path)?;
+                for (name, col) in batch.names.iter().zip(&batch.cols) {
+                    if let lin::batch::Column::Cells(cells) = col {
+                        let shared = cells.iter().filter(|c| matches!(c, lin::Cell::Text(_))).count();
+                        let inline = cells.iter().filter(|c| matches!(c, lin::Cell::SmallText(_))).count();
+                        writeln!(f, "{name} {} {shared} {inline}", cells.len())?;
+                    }
+                }
+            }
             let before = canonical(&query.run_batch(db)?.to_rows(), &fields);
             for _ in 0..3 {
                 black_box(query.run_batch(db)?);
