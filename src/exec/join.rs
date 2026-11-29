@@ -22,58 +22,13 @@ pub(crate) enum JoinFieldPlan {
 #[derive(Debug)]
 pub(crate) struct DocsProjection {
     epoch: u64,
-    groups: Vec<Option<WingGroup>>,
+    groups: std::collections::BTreeMap<u8, WingGroup>,
 }
 
 #[derive(Debug)]
 struct WingGroup {
     positions: Vec<usize>,
-    ids: Column,
-    titles: Column,
-}
-
-/// Diagnostic replay of the row gather. Each worker stages borrowed cells in
-/// 256-row blocks so the read and copy intervals do not overlap in that worker.
-fn profile_projection_rows(rows: &[crate::store::Row], indices: &[usize], path: &std::ffi::OsStr) {
-    use std::io::Write;
-    use std::time::Instant;
-    let workers = std::thread::available_parallelism().map_or(1, |p| p.get()).min(8);
-    let wall = Instant::now();
-    let phases = std::thread::scope(|scope| {
-        let build = |part: &[usize]| {
-            let mut id = crate::store::row::FieldSlot::new("id");
-            let mut title = crate::store::row::FieldSlot::new("title");
-            let mut ids = Column::tagged_text(part.len());
-            let mut titles = Column::tagged_text(part.len());
-            let mut refs = Vec::with_capacity(256);
-            let (mut read, mut copy) = (0, 0);
-            for block in part.chunks(256) {
-                let start = Instant::now();
-                refs.clear();
-                for &i in block {
-                    let row = &rows[i];
-                    refs.push((id.get(row), title.get(row)));
-                }
-                let ready = Instant::now();
-                for &(a,b) in &refs {
-                    assert!(ids.push_tagged_text(a).is_some());
-                    assert!(titles.push_tagged_text(b).is_some());
-                }
-                read += (ready-start).as_nanos();
-                copy += ready.elapsed().as_nanos();
-            }
-            std::hint::black_box((ids, titles));
-            (read, copy)
-        };
-        let mut parts = indices.chunks(indices.len().div_ceil(workers));
-        let tail = parts.next_back().unwrap();
-        let handles: Vec<_> = parts.map(|part| scope.spawn(move || build(part))).collect();
-        let last = build(tail);
-        handles.into_iter().map(|h| h.join().unwrap()).chain(Some(last)).collect::<Vec<_>>()
-    });
-    let elapsed = wall.elapsed().as_nanos();
-    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
-    writeln!(f, "{}", serde_json::json!({"rows":indices.len(),"ns":phases,"wall_ns":elapsed})).unwrap();
+    batch: RecordBatch,
 }
 
 enum JoinLeftSource {
@@ -3740,8 +3695,10 @@ fn partition_into(
             });
         }
 
+        let mut pending_group = None;
         if name == "docs" && !need_filter && left_len >= 32_768
             && names.as_slice() == ["id", "title"] && skip_n == 0
+            && explicit_take == Some(None)
             && !self.store.is_disk_backed(name) && !self.store.has_deferred_doc_ops()
             && let Some(crate::ast::Pred::Cmp { field, op: crate::ast::CmpOp::Eq, .. }) = filter
             && field.leaf() == Some("wing")
@@ -3751,53 +3708,15 @@ fn partition_into(
             && let Some(&code) = indices.first().and_then(|&i| codes.get(i))
         {
             let epoch = self.store.collections.epoch();
-            let cached = self.docs_projection.read().unwrap_or_else(|e| e.into_inner())
-                .as_ref().filter(|m| m.epoch == epoch).cloned();
-            let mirror = cached.or_else(|| {
-                let mut lock = self.docs_projection.write().unwrap_or_else(|e| e.into_inner());
-                if let Some(m) = lock.as_ref().filter(|m| m.epoch == epoch) { return Some(m.clone()); }
-                if let Some(path) = std::env::var_os("LIN_PROJECTION_DIAG") {
-                    for _ in 0..8 { profile_projection_rows(col_rows, &indices[..left_len], &path); }
-                }
-                let init = std::time::Instant::now();
-                let mut counts = [0usize; 256];
-                for &wing in codes { counts[usize::from(wing)] += 1; }
-                let mut groups: Vec<_> = counts.into_iter().map(|n| (n >= 32_768).then(|| WingGroup {
-                    positions: Vec::with_capacity(n),
-                    ids: Column::tagged_text(n),
-                    titles: Column::tagged_text(n),
-                })).collect();
-                let mut id_slot = crate::store::row::FieldSlot::new("id");
-                let mut title_slot = crate::store::row::FieldSlot::new("title");
-                for (i, (&wing, row)) in codes.iter().zip(col_rows).enumerate() {
-                    if let Some(group) = &mut groups[usize::from(wing)] {
-                        group.ids.push_tagged_text(id_slot.get(row))?;
-                        group.titles.push_tagged_text(title_slot.get(row))?;
-                        group.positions.push(i);
-                    }
-                }
-                let m = Arc::new(DocsProjection { epoch, groups });
-                let init_ns = init.elapsed().as_nanos();
-                if let Some(path) = std::env::var_os("LIN_PROJECTION_INIT") {
-                    use std::io::Write;
-                    let bytes = m.groups.capacity() * std::mem::size_of::<Option<WingGroup>>() +
-                        m.groups.iter().flatten().map(|g| g.positions.capacity() * std::mem::size_of::<usize>() +
-                            g.ids.heap_bytes() + g.titles.heap_bytes()).sum::<usize>();
-                    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
-                    writeln!(f, "{} {} {}", col_rows.len(), init_ns, bytes).unwrap();
-                }
-                *lock = Some(m.clone());
-                Some(m)
-            });
-            if let Some(group) = mirror.as_ref().and_then(|m| m.groups[usize::from(code)].as_ref())
-                && group.positions.as_slice() == &indices[..left_len]
+            let cache = self.docs_projection.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(group) = cache.as_ref()
+                .filter(|m| m.epoch == epoch)
+                .and_then(|m| m.groups.get(&code))
+                .filter(|g| g.positions == *indices)
             {
-                // The index supplied the identical ordered selection. Clone the column
-                // buffers so callers retain a fully independent, materialized result.
-                let mut batch = RecordBatch { names: names_arc, cols: vec![group.ids.clone(), group.titles.clone()] };
-                finish_batch(&mut batch, skip_n, explicit_take);
-                return Some(batch);
+                return Some(group.batch.clone());
             }
+            pending_group = Some((epoch, code));
         }
 
         if name == "docs" && !need_filter && (4096..32_768).contains(&left_len)
@@ -3934,6 +3853,16 @@ fn partition_into(
                     for (col_i, col) in thread_batch.cols.drain(..).enumerate() {
                         batch.cols[col_i].extend(col);
                     }
+                }
+                if let Some((epoch, code)) = pending_group
+                    && let JoinLeftSource::Idxs(positions) = source
+                    && batch.n() == positions.len()
+                {
+                    let mut cache = self.docs_projection.write().unwrap_or_else(|e| e.into_inner());
+                    if cache.as_ref().is_none_or(|m| m.epoch != epoch) {
+                        *cache = Some(DocsProjection { epoch, groups: Default::default() });
+                    }
+                    cache.as_mut().unwrap().groups.insert(code, WingGroup { positions, batch: batch.clone() });
                 }
                 finish_batch(&mut batch, skip_n, explicit_take);
                 return Some(batch);

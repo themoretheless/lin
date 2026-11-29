@@ -256,7 +256,7 @@ pub struct Db {
     /// When enabled, reject vectors returned by a custom [`Embedder`] whose length != `dim()`.
     pub(crate) strict_embed_dim: bool,
     /// Lazily built mirrors of the declared fields, keyed by collection.
-    pub(crate) docs_projection: std::sync::RwLock<Option<Arc<join::DocsProjection>>>,
+    pub(crate) docs_projection: std::sync::RwLock<Option<join::DocsProjection>>,
     pub(crate) col_mirrors: std::sync::RwLock<FxHashMap<String, Arc<mirror::ColMirror>>>,
     /// Lazily built flat SQ8+f32 vector search matrices, keyed by `collection -> (len, docs_epoch, col_epoch, matrix)`.
     #[allow(clippy::type_complexity)]
