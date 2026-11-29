@@ -6,7 +6,7 @@
 
 | Движок | Сценарий | Результат Lin |
 |---|---|---|
-| SQLite WAL/FULL | INSERT docs, 1k и 10k, три порядка ключей | На Neoverse-N2 при 1k main уступил на 30,8 мкс при упорядоченных ключах и на 54,8 мкс при перестановке последних двух. На 10k и на EPYC 9V45 при обоих размерах Lin выиграл по всем медианам. [Замеры](https://github.com/themoretheless/lin/actions/runs/46236268310) |
+| SQLite WAL/FULL | INSERT docs, 1k и 10k, три порядка ключей | На Neoverse-N2 при 1k main уступил на 99,5 мкс по порядку, 82,3 мкс при перестановке последних двух и 22,4 мкс при перемешивании. На 10k и на EPYC 7763 при обоих размерах main быстрее по всем медианам. [Замеры](https://github.com/themoretheless/lin/actions/runs/46242112115) |
 | pandas | Фильтр по wing, выдача id/title как RecordBatch, Xeon 6973P-C | Для возвращённого в main алгоритма на 1k Lin быстрее: 19,185 против 211,337 мкс. На 10k Lin уступает: 220,992 против 193,073 мкс, на 100k — 1 654,481 против 196,051 мкс. [Парные замеры](https://github.com/themoretheless/lin/actions/runs/46240219956) |
 | DuckDB Appender | INSERT в памяти, 10k и 100k, EPYC 9V74 и Neoverse-N2 | Lin выиграл 96/96 сравнений первой вставки и агрегированных повторов. [Замеры](https://github.com/themoretheless/lin/actions/runs/46235728621) |
 | PostgreSQL 16.16 | TCP INSERT из общих Rust-кортежей, 1k/10k/100k | 36/36 побед Lin. Минимальный разрыв по медианам — 0,644 мс на 1k. [Замеры](https://github.com/themoretheless/lin/actions/runs/46235842186) |
