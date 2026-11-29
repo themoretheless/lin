@@ -1496,29 +1496,23 @@ pub(crate) fn is_ascii_unicode_ws(b: u8) -> bool {
 /// Split `s` on Unicode whitespace, using a fast byte loop when `s` is ASCII.
 #[inline]
 pub(crate) fn for_each_word<'a>(s: &'a str, mut f: impl FnMut(&'a str)) {
-    if s.is_ascii() {
-        let bytes = s.as_bytes();
-        let len = bytes.len();
-        let mut i = 0;
-        while i < len {
-            while i < len && is_ascii_unicode_ws(bytes[i]) {
-                i += 1;
-            }
-            if i >= len {
-                break;
-            }
-            let start = i;
-            i += 1;
-            while i < len && !is_ascii_unicode_ws(bytes[i]) {
-                i += 1;
-            }
-            // SAFETY: `s` is ASCII, so every byte offset is a valid UTF-8 boundary.
-            f(unsafe { std::str::from_utf8_unchecked(&bytes[start..i]) });
+    let mut start = 0;
+    for (i, &byte) in s.as_bytes().iter().enumerate() {
+        if !byte.is_ascii() {
+            // start follows an ASCII separator (or is zero), so even a word
+            // with a mixed ASCII/Unicode prefix is handed off intact.
+            s[start..].split_whitespace().for_each(f);
+            return;
         }
-    } else {
-        for tok in s.split_whitespace() {
-            f(tok);
+        if is_ascii_unicode_ws(byte) {
+            if start < i {
+                f(&s[start..i]);
+            }
+            start = i + 1;
         }
+    }
+    if start < s.len() {
+        f(&s[start..]);
     }
 }
 

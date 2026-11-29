@@ -2,7 +2,7 @@ name: Compare native embedded Rust clients
 
 on:
   push:
-    branches: [codex/retain-ordered-prefix]
+    branches: [codex/fts-scan-words-once]
 
 permissions:
   contents: read
@@ -36,10 +36,10 @@ jobs:
             dpkg-deb -x "$RUNNER_TEMP"/libgoogle-perftools-dev_*.deb "$RUNNER_TEMP/perftools"
             link=(-C link-arg=-Wl,-u,tc_malloc -C "link-arg=$RUNNER_TEMP/perftools/usr/lib/x86_64-linux-gnu/libtcmalloc_minimal.a" -C link-arg=-lstdc++)
           fi
-          git restore --source=d9b1ccf35 -- src/exec/dml.rs
+          git restore --source=929cfffa9 -- src/fts.rs
           cargo rustc --no-default-features --locked --release -p lin-peer-worker --bin embedded-native -- "${link[@]}"
           cp target/release/embedded-native target/release/control
-          git restore src/exec/dml.rs
+          git restore src/fts.rs
           cargo rustc --no-default-features --locked --release -p lin-peer-worker --bin embedded-native -- "${link[@]}"
           export LIN_EXTRA_DIR="$RUNNER_TEMP"
           export LIN_BENCH_DICT=1
