@@ -2,7 +2,7 @@ name: Refresh native peer benchmarks
 
 on:
   push:
-    branches: [codex/dense-wing-projection]
+    branches: [codex/dense-projection-paired]
 
 permissions:
   contents: read
@@ -48,11 +48,19 @@ jobs:
           git restore --source=99e53fd89 -- src/exec/mod.rs
           export LIN_TCMALLOC_ARCHIVE="$RUNNER_TEMP/perftools/usr/lib/x86_64-linux-gnu/libtcmalloc_minimal.a"
           scripts/build-linux-release.sh
-          for size in 1000 10000 100000; do
-            for variant in baseline candidate; do
-              worker=target/release/lin-peer-worker
-              if [[ "$variant" == candidate ]]; then worker="$RUNNER_TEMP/candidate"; fi
-              python scripts/bench-peers.py --lin-binary "$worker" --engines lin pandas --cases materialize --rows "$size" --samples 8 --repeats 3 --output "$RUNNER_TEMP/peer-results/$variant-$size"
+          for rep in {1..6}; do
+            variants=(baseline candidate)
+            sizes=(1000 10000 100000)
+            if (( rep % 2 == 0 )); then
+              variants=(candidate baseline)
+              sizes=(100000 10000 1000)
+            fi
+            for size in "${sizes[@]}"; do
+              for variant in "${variants[@]}"; do
+                worker=target/release/lin-peer-worker
+                if [[ "$variant" == candidate ]]; then worker="$RUNNER_TEMP/candidate"; fi
+                python scripts/bench-peers.py --lin-binary "$worker" --engines lin pandas --cases materialize --rows "$size" --samples 8 --repeats 1 --output "$RUNNER_TEMP/peer-results/$rep-$variant-$size"
+              done
             done
           done
       - uses: actions/upload-artifact@v4
