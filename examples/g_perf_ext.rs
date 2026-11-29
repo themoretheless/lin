@@ -6,6 +6,34 @@
 //!   cargo run --release --all-features --example g_perf_ext -- --list
 //!   cargo run --release --all-features --example g_perf_ext -- --arm candidate --samples 5
 
+#[cfg(not(all(
+    feature = "derive",
+    feature = "async",
+    feature = "compress-zstd",
+    feature = "gpu"
+)))]
+fn main() {
+    eprintln!("build with --all-features: cargo run --release --all-features --example g_perf_ext");
+    std::process::exit(2);
+}
+
+#[cfg(all(
+    feature = "derive",
+    feature = "async",
+    feature = "compress-zstd",
+    feature = "gpu"
+))]
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    inner::run()
+}
+
+#[cfg(all(
+    feature = "derive",
+    feature = "async",
+    feature = "compress-zstd",
+    feature = "gpu"
+))]
+mod inner {
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -6226,7 +6254,7 @@ impl ReadDbBenchExt for ReadDb {
     }
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args = parse_cli().map_err(|e| Error::runtime(e))?;
 
     if args.list {
@@ -6304,4 +6332,5 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("{}", serde_json::to_string(&report)?);
     Ok(())
+}
 }

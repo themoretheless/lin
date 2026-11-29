@@ -197,6 +197,9 @@ def normalize_worker_payload(raw: dict[str, Any], worker_name: str, arm: str, se
         samples_clean = [float(x) for x in samples_ns]
         med = float(entry.get("median_ns", statistics.median(samples_clean) if samples_clean else 0.0))
         oracle_ok = bool(entry.get("oracle_verified", True))
+        aux_obj = entry.get("metric_aux") or entry.get("aux") or {}
+        if not aux_obj and entry.get("aux_metric_name"):
+            aux_obj = {str(entry["aux_metric_name"]): entry.get("aux_metric_value")}
         norm_items.append(
             {
                 "id": entry["id"],
@@ -208,13 +211,13 @@ def normalize_worker_payload(raw: dict[str, Any], worker_name: str, arm: str, se
                 "median_ns": med,
                 "iqr_ns": float(entry.get("iqr_ns", 0.0)),
                 "ops_per_sample": int(entry.get("ops_per_sample", 1)),
-                "metric_aux": entry.get("metric_aux") or entry.get("aux") or {},
+                "metric_aux": aux_obj,
             }
         )
 
     return {
         "worker": raw.get("worker", worker_name),
-        "pid": int(raw.get("pid", 0)),
+        "pid": int(raw.get("pid") or raw.get("process_pid") or 0),
         "arm": raw.get("arm", arm),
         "series": int(raw.get("series", series)),
         "pair": int(raw.get("pair", pair)),
@@ -240,7 +243,7 @@ def collect_host_and_toolchain_metadata(binaries: dict[str, Path]) -> dict[str, 
     thermal_info = None
     try:
         git_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
-        git_status = subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT, text=True).strip()
+        git_status = subprocess.check_output(["git", "status", "--porcelain", "-uno"], cwd=ROOT, text=True).strip()
     except Exception:
         pass
     try:
@@ -281,7 +284,29 @@ def collect_host_and_toolchain_metadata(binaries: dict[str, Path]) -> dict[str, 
     }
 
 
+def peer_python_exe() -> str:
+    venv_py = ROOT / ".bench-venv/bin/python"
+    if venv_py.is_file() and os.access(venv_py, os.X_OK):
+        return str(venv_py)
+    return sys.executable
+
+
 def detect_local_peer_engines() -> list[str]:
+    py = peer_python_exe()
+    if py != sys.executable:
+        try:
+            out = subprocess.check_output(
+                [
+                    py,
+                    "-c",
+                    "import importlib.util, json; print(json.dumps([m for m in ('duckdb','pandas') if importlib.util.find_spec(m)]))",
+                ],
+                text=True,
+            ).strip()
+            found = json.loads(out)
+            return ["lin", "sqlite", *found]
+        except Exception:
+            pass
     engines = ["lin", "sqlite"]
     if importlib.util.find_spec("duckdb") is not None:
         engines.append("duckdb")
@@ -381,25 +406,26 @@ def run_10k_write_guards(peer_bench_bin: Path, series_count: int) -> dict[str, A
 
     lin_cli = ROOT / "target/release/lin"
     if lin_cli.is_file():
-        for rows, key in [(1000, "durable_1k_ns"), (10000, "durable_10k_ns")]:
-            recs = ",".join(
-                f'{{id:"g-{i}",uri:"g://{i}",title:"doc {i}",wing:"{"rag" if i % 2 == 0 else "sys"}",body:"body {i}"}}'
-                for i in range(rows)
-            )
-            query = f"index docs [wing]; insert docs [{recs}]"
-            with tempfile.TemporaryDirectory(prefix=f"lin_guard_{rows}_") as tmpd:
-                db_dir = Path(tmpd) / "db"
-                t0 = time.perf_counter_ns()
-                cp = subprocess.run(
-                    [str(lin_cli), "--data", str(db_dir), query],
-                    cwd=ROOT,
-                    capture_output=True,
-                    text=True,
-                    check=False,
+        for _s in range(series_count):
+            for rows, key in [(1000, "durable_1k_ns"), (10000, "durable_10k_ns")]:
+                recs = ",".join(
+                    f'{{id:"g-{i}",uri:"g://{i}",title:"doc {i}",wing:"{"rag" if i % 2 == 0 else "sys"}",body:"body {i}"}}'
+                    for i in range(rows)
                 )
-                dt = time.perf_counter_ns() - t0
-                if cp.returncode == 0:
-                    guards[key].append(dt)
+                query = f"index docs [wing]\ninsert docs [{recs}]"
+                with tempfile.TemporaryDirectory(prefix=f"lin_guard_{rows}_") as tmpd:
+                    db_dir = Path(tmpd) / "db"
+                    t0 = time.perf_counter_ns()
+                    cp = subprocess.run(
+                        [str(lin_cli), "--data", str(db_dir), "run", query],
+                        cwd=ROOT,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    dt = time.perf_counter_ns() - t0
+                    if cp.returncode == 0:
+                        guards[key].append(dt)
     return {
         k: {
             "samples_ns": v,
@@ -433,8 +459,9 @@ def run_d01_study(
         for s in range(1, series_count + 1):
             check_no_stray_compilers(wait_seconds=2.0, ignore=ignore_compilers)
             read_out = d01_root / f"read-series-{s}"
+            py_exe = peer_python_exe()
             cmd_read = [
-                sys.executable,
+                py_exe,
                 str(ROOT / "scripts/bench-peers.py"),
                 "--engines",
                 *engines,
@@ -461,7 +488,7 @@ def run_d01_study(
             ins_engines = [e for e in engines if e != "pandas"]
             ins_out = d01_root / f"insert-series-{s}"
             cmd_ins = [
-                sys.executable,
+                py_exe,
                 str(ROOT / "scripts/bench-peers.py"),
                 "--engines",
                 *ins_engines,
