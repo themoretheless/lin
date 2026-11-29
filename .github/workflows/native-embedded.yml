@@ -2,7 +2,7 @@ name: Compare native embedded Rust clients
 
 on:
   push:
-    branches: [codex/arm-wal-syscall-profile]
+    branches: [codex/first-insert-thread-profile]
 
 permissions:
   contents: read
@@ -15,7 +15,7 @@ jobs:
   peers:
     strategy:
       matrix:
-        runner: [ubuntu-24.04-arm]
+        runner: [ubuntu-24.04-arm, ubuntu-24.04]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     env:
@@ -31,22 +31,36 @@ jobs:
         run: |
           link=()
           if [[ "$(uname -m)" = x86_64 ]]; then
-            sudo apt-get update -qq
-            (cd "$RUNNER_TEMP" && apt-get download libgoogle-perftools-dev)
+            package=libgoogle-perftools-dev
+            version=2.15-3build1
+            filename=$(apt-cache show "$package=$version" | awk '/^Filename:/ {print $2; exit}')
+            sha=$(apt-cache show "$package=$version" | awk '/^SHA256:/ {print $2; exit}')
+            [[ -n "$filename" && "$sha" =~ ^[[:xdigit:]]{64}$ ]]
+            archive="$RUNNER_TEMP/${filename##*/}"
+            for mirror in https://mirrors.edge.kernel.org/ubuntu https://mirrors.mit.edu/ubuntu; do
+              if curl -fsSL --max-time 40 "$mirror/$filename" -o "$archive" && echo "$sha  $archive" | sha256sum -c -; then
+                break
+              fi
+            done
+            echo "$sha  $archive" | sha256sum -c -
             dpkg-deb -x "$RUNNER_TEMP"/libgoogle-perftools-dev_*.deb "$RUNNER_TEMP/perftools"
             link=(-C link-arg=-Wl,-u,tc_malloc -C "link-arg=$RUNNER_TEMP/perftools/usr/lib/x86_64-linux-gnu/libtcmalloc_minimal.a" -C link-arg=-lstdc++)
           fi
           cargo rustc --no-default-features --locked --release -p lin-peer-worker --bin embedded-native -- "${link[@]}"
+          if [[ "$(uname -m)" = x86_64 ]]; then
+            nm --defined-only target/release/embedded-native > "$RUNNER_TEMP/worker-symbols"
+            grep -Eq ' [TW] tc_malloc$' "$RUNNER_TEMP/worker-symbols"
+          fi
           command -v strace || sudo apt-get install -y strace
           mkdir wal-trace
           lscpu > wal-trace/cpu.txt
           export LIN_BENCH_DICT=1
           export LIN_EXTRA_DIR="$RUNNER_TEMP"
           worker=target/release/embedded-native
-          for n in 1000 10000; do
+          for n in 1000; do
             LIN_EXPORT_EXTRA="$RUNNER_TEMP/$n.json" "$worker" lin-wal "$n" 1 "$(mktemp -d)"
             for mode in lin-wal sqlite; do
-              strace -f -qq -ttt -T -yy -s 32 -e trace=write,writev,pwrite64,pwritev,fdatasync,fsync,ftruncate,openat,rename,unlink -o "wal-trace/$mode-$n.log" "$worker" "$mode" "$n" 1 "$(mktemp -d)"
+              strace -f -qq -ttt -T -yy -s 32 -e trace=clone,clone3,prctl,write,fsync,fdatasync -o "wal-trace/$mode-$n.log" "$worker" "$mode" "$n" 3 "$(mktemp -d)"
             done
           done
       - uses: actions/upload-artifact@v4
