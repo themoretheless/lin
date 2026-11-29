@@ -2,7 +2,7 @@
 
 Срез: **2026-11-29**, ветка `main`. Единственный файл с планом в репозитории: в нём хранится только несделанное. Всё реализованное перенесено в [CHANGELOG](../CHANGELOG.md), профильные документы `docs/` ([api-and-feature-matrix.md](api-and-feature-matrix.md), [storage-and-compatibility.md](storage-and-compatibility.md), [query-semantics.md](query-semantics.md), [migration-and-operations-runbooks.md](migration-and-operations-runbooks.md), [benchmark-and-evidence-guide.md](benchmark-and-evidence-guide.md)) и отчёты `benches/results/` ([2026-11-20-roadmap-acceptance](../benches/results/2026-11-20-roadmap-acceptance/report.md), [2026-11-29-g-perf-qualification](../benches/results/2026-11-29-g-perf-qualification/report.md)).
 
-Открыто **7** пунктов общего backlog (часть II: исключительно проверки, требующие внешнего endpoint Kusto, нативных ОС Linux/Windows, физических GPU Vulkan/DX12, сетевой ФС или живых весов ONNX; закрыто **1991 из 2000** пунктов) и **1** платформенно-зависимый замер части I (`P4.2` на физическом Linux `ext4` / `xfs`).
+Открыто **6** пунктов общего backlog (часть II: исключительно проверки, требующие внешнего endpoint Kusto, нативных ОС Linux/Windows, физических GPU Vulkan/DX12, сетевой ФС или живых весов ONNX; закрыто **1991 из 2000** пунктов) и **1** платформенно-зависимый замер части I (`P4.2` на физическом Linux `ext4` / `xfs`).
 
 ID `LIN-xxxx` и `Rank` стабильны и не перенумеровываются (закрытые пункты удалены). Перед взятием пункта со статусом `candidate` или `qualification` сначала сверять с текущим кодом.
 
@@ -116,7 +116,6 @@ ID `LIN-xxxx` и `Rank` стабильны и не перенумеровыва�
 | 1635 | LIN-1155 | [D29](#d29) | Проверить DX12 backend conformance | CORRECTNESS | qualification | S | G-CORRECT |
 | 1685 | LIN-1277 | [D32](#d32) | Проверить Linux mmap behavior | CORRECTNESS | qualification | S | G-CORRECT |
 | 1687 | LIN-1279 | [D32](#d32) | Проверить Windows mapped-file behavior | CORRECTNESS | qualification | S | G-CORRECT |
-| 1795 | LIN-1555 | [D39](#d39) | Проверить Windows path arguments | CORRECTNESS | qualification | S | G-CORRECT |
 
 ### Области и привязка к коду
 
@@ -276,7 +275,7 @@ ID `LIN-xxxx` и `Rank` стабильны и не перенумеровыва�
 
 <a id="d39"></a>
 
-**D39. CLI и интерактивность** — открыто 1 из 40. Модули: [src/main.rs](../src/main.rs), [src/explain.rs](../src/explain.rs), [tests/compute_cli.rs](../tests/compute_cli.rs). Контекст: [D37](#d37).
+**D39. CLI и интерактивность** — открыто 0 из 40. Модули: [src/main.rs](../src/main.rs), [src/explain.rs](../src/explain.rs), [tests/compute_cli.rs](../tests/compute_cli.rs). Контекст: [D37](#d37).
 
 <a id="d40"></a>
 
