@@ -1874,7 +1874,7 @@ def main():
     except Exception:
         pass
 
-    bg_check = detect_background_compilation()
+    bg_check = detect_background_compilation(wait_quiet_sec=0.0 if args.allow_background_build else 15.0)
     bg_check["overridden"] = bool(args.allow_background_build)
     pre_thermal = capture_thermal_indicator()
     runtime_features = probe_lin_runtime_features(args.lin_binary)

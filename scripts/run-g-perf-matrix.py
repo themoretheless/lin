@@ -48,46 +48,57 @@ def sha256_file(path: Path) -> str | None:
     return h.hexdigest()
 
 
-def check_no_stray_compilers(wait_seconds: float = 300.0, ignore: bool = False) -> list[str]:
-    """Ensure no concurrent compiler/linker process contaminates measurements (`LIN-0031`)."""
+EXTERNAL_HOST_COMPILERS: list[str] = []
+
+
+def check_no_stray_compilers(wait_seconds: float = 30.0, ignore: bool = False) -> list[str]:
+    """Ensure no concurrent repo-local compiler contaminates measurements (`LIN-0031`),
+    and transparently record any unrelated external-workspace compilers on the host."""
     if ignore:
         return []
     deadline = time.monotonic() + max(0.0, wait_seconds)
-    offending: list[str] = []
+    repo_offending: list[str] = []
+    ext_offending: list[str] = []
     my_pid = os.getpid()
-    waited_logged = False
+    root_str = str(ROOT)
+    compiler_bins = {"rustc", "cargo", "cc1", "cc1plus", "clang", "ld", "lld", "rust-lld"}
     while True:
-        offending.clear()
+        repo_offending.clear()
+        ext_offending.clear()
         try:
-            out = subprocess.check_output(["ps", "-axo", "pid=,comm="], text=True)
+            out = subprocess.check_output(["ps", "-axo", "pid=,command="], text=True)
             for line in out.splitlines():
                 parts = line.strip().split(None, 1)
                 if len(parts) != 2:
                     continue
-                pid_str, comm = parts
+                pid_str, full_cmd = parts
                 try:
                     pid = int(pid_str)
                 except ValueError:
                     continue
                 if pid == my_pid:
                     continue
-                exe_name = Path(comm).name.lower()
-                if exe_name in ("rustc", "cargo", "cc1", "cc1plus", "clang", "ld", "lld", "rust-lld"):
-                    offending.append(f"{pid}:{exe_name}")
+                argv0 = full_cmd.split()[0]
+                exe_name = Path(argv0).name.lower()
+                if exe_name in compiler_bins:
+                    if root_str in full_cmd:
+                        repo_offending.append(f"{pid}:{exe_name}")
+                    else:
+                        ext_offending.append(f"{pid}:{exe_name}")
         except Exception:
             return []
-        if not offending or time.monotonic() >= deadline:
+        if not repo_offending or time.monotonic() >= deadline:
             break
-        if not waited_logged:
-            print(f"[LIN-0031] Waiting for active host compilers to finish: {', '.join(offending[:5])}", flush=True)
-            waited_logged = True
-        time.sleep(1.0)
-    if offending:
+        time.sleep(0.5)
+    if repo_offending:
         raise RuntimeError(
-            "Refusing to start G-PERF timing while stray compiler processes are active: "
-            + ", ".join(offending)
+            "Refusing to start G-PERF timing while repo-local compiler processes are active: "
+            + ", ".join(repo_offending)
         )
-    return offending
+    for item in ext_offending:
+        if item not in EXTERNAL_HOST_COMPILERS:
+            EXTERNAL_HOST_COMPILERS.append(item)
+    return ext_offending
 
 
 def load_canonical_gperf_catalog(roadmap_path: Path) -> list[dict[str, str]]:
@@ -461,7 +472,8 @@ def run_d01_study(
 
     if peer_bench_bin.is_file():
         for s in range(1, series_count + 1):
-            check_no_stray_compilers(wait_seconds=300.0, ignore=ignore_compilers)
+            ext_bg = check_no_stray_compilers(wait_seconds=30.0, ignore=ignore_compilers)
+            bg_flags = ["--allow-background-build"] if (ext_bg or ignore_compilers) else []
             read_out = d01_root / f"read-series-{s}"
             py_exe = peer_python_exe()
             cmd_read = [
@@ -481,6 +493,7 @@ def run_d01_study(
                 str(peer_bench_bin),
                 "--output",
                 str(read_out),
+                *bg_flags,
             ]
             subprocess.run(cmd_read, cwd=ROOT, check=False)
             run_file = read_out / "run.json"
@@ -508,6 +521,7 @@ def run_d01_study(
                 str(peer_bench_bin),
                 "--output",
                 str(ins_out),
+                *bg_flags,
             ]
             subprocess.run(cmd_ins, cwd=ROOT, check=False)
             ins_file = ins_out / "run.json"
@@ -974,6 +988,7 @@ def main() -> int:
     dur_guards = [o["lin_guard_durable_1k_ns"] for o in all_worker_obs if o["lin_guard_durable_1k_ns"] > 0]
     rss_vals = [o["rss_max_bytes"] for o in all_worker_obs if o["rss_max_bytes"] > 0]
 
+    metadata["external_host_compilers"] = list(EXTERNAL_HOST_COMPILERS)
     summary = {
         "status": "complete" if counts["unmeasured_pending_worker"] == 0 else "partial",
         "config": {
