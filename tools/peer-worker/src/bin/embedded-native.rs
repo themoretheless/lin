@@ -162,9 +162,10 @@ fn main() -> Result<()> {
                     .collect::<std::result::Result<Vec<Doc>, _>>()?;
                 assert_eq!(got, expected);
             }
-            "sqlite" | "sqlite-memory" => {
+            "sqlite" | "sqlite-fts" | "sqlite-memory" => {
                 let path = std::path::Path::new(&args[4]).join(format!("db-{sample}"));
-                let durable = args[1] == "sqlite";
+                let full_text = args[1] == "sqlite-fts";
+                let durable = args[1] != "sqlite-memory";
                 let mut db = if durable {
                     let db = rusqlite::Connection::open(&path)?;
                     db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")?;
@@ -186,6 +187,9 @@ fn main() -> Result<()> {
                 for (doc, fields) in rows.iter().zip(&extra) { assert_eq!(doc.0, fields.0); }
                 db.execute_batch(DDL)?;
                 db.execute_batch("ALTER TABLE docs ADD layer TEXT; ALTER TABLE docs ADD hash TEXT; ALTER TABLE docs ADD embedding BLOB")?;
+                if full_text {
+                    db.execute_batch("CREATE VIRTUAL TABLE docs_fts USING fts5(title,body,content='docs',content_rowid='rowid',detail=none,columnsize=0)")?;
+                }
                 db.prepare_cached("INSERT INTO docs VALUES(?,?,?,?,?,?,?,?,?)")?;
                 start = Instant::now();
                 let tx = db.transaction()?;
@@ -194,6 +198,9 @@ fn main() -> Result<()> {
                     for ((id, uri, wing, title, ts, body), (_,layer,hash,embedding)) in rows.iter().zip(&extra) {
                         ins.execute(rusqlite::params![id, uri, wing, title, ts, body,layer,hash,embedding])?;
                     }
+                }
+                if full_text {
+                    tx.execute_batch("INSERT INTO docs_fts(rowid,title,body) SELECT rowid,title,body FROM docs")?;
                 }
                 let inserted = start.elapsed();
                 tx.commit()?;
@@ -217,6 +224,11 @@ fn main() -> Result<()> {
                     })?
                     .collect::<std::result::Result<Vec<Doc>, _>>()?;
                 assert_eq!(got, expected);
+                if full_text {
+                    db.execute_batch("INSERT INTO docs_fts(docs_fts,rank) VALUES('integrity-check',1)")?;
+                    let hits: usize = db.query_row("SELECT count(*) FROM docs_fts WHERE docs_fts MATCH 'wal'", [], |r| r.get(0))?;
+                    assert_eq!(hits, n.div_ceil(10));
+                }
                 let mut verify = db.prepare("SELECT layer, hash, embedding FROM docs WHERE id=?")?;
                 for (id, layer, hash, blob) in &extra {
                     let got: (String,String,Vec<u8>) = verify.query_row([id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
