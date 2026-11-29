@@ -3690,6 +3690,39 @@ fn partition_into(
                 .min(left_len.div_ceil(2048));
             if threads > 1 {
                 let chunk_size = left_len.div_ceil(threads);
+                if !need_filter
+                    && let JoinLeftSource::Idxs(indices) = &source
+                    && let [first, second] = names.as_slice()
+                    && let Some(row) = col_rows.get(indices[0])
+                    && row.get(first.as_str()).and_then(Cell::text).is_some()
+                    && row.get(second.as_str()).and_then(Cell::text).is_some()
+                    && indices[..left_len].iter().all(|&idx| idx < col_rows.len())
+                {
+                    let mut first_cells = vec![Cell::Null; left_len];
+                    let mut second_cells = vec![Cell::Null; left_len];
+                    std::thread::scope(|scope| {
+                        for ((indices, left), right) in indices[..left_len].chunks(chunk_size)
+                            .zip(first_cells.chunks_mut(chunk_size))
+                            .zip(second_cells.chunks_mut(chunk_size))
+                        {
+                            scope.spawn(move || {
+                                let mut first_slot = crate::store::row::FieldSlot::new(first);
+                                let mut second_slot = crate::store::row::FieldSlot::new(second);
+                                for ((&idx, a), b) in indices.iter().zip(left).zip(right) {
+                                    let row = &col_rows[idx];
+                                    *a = first_slot.get(row).map(Cell::clone_for_borrow).unwrap_or(Cell::Null);
+                                    *b = second_slot.get(row).map(Cell::clone_for_borrow).unwrap_or(Cell::Null);
+                                }
+                            });
+                        }
+                    });
+                    let mut batch = RecordBatch {
+                        names: names_arc,
+                        cols: vec![Column::Cells(first_cells), Column::Cells(second_cells)],
+                    };
+                    finish_batch(&mut batch, skip_n, explicit_take);
+                    return Some(batch);
+                }
                 let thread_batches: Vec<RecordBatch> = std::thread::scope(|scope| {
                     let mut handles = Vec::with_capacity(threads);
                     for chunk_idx in 0..threads {
@@ -3720,16 +3753,16 @@ fn partition_into(
                                 // Write into its final representation for the whole chunk.
                                 let mut first_slot = crate::store::row::FieldSlot::new(first);
                                 let mut second_slot = crate::store::row::FieldSlot::new(second);
-                                let mut a = Vec::with_capacity(capacity);
-                                let mut b = Vec::with_capacity(capacity);
+                                let mut first_cells = Vec::with_capacity(capacity);
+                                let mut second_cells = Vec::with_capacity(capacity);
                                 for &index in &indices[c_start..c_end] {
                                     let Some(row) = col_rows.get(index) else { continue };
-                                    a.push(first_slot.get(row).map(Cell::clone_for_borrow).unwrap_or(Cell::Null));
-                                    b.push(second_slot.get(row).map(Cell::clone_for_borrow).unwrap_or(Cell::Null));
+                                    first_cells.push(first_slot.get(row).map(Cell::clone_for_borrow).unwrap_or(Cell::Null));
+                                    second_cells.push(second_slot.get(row).map(Cell::clone_for_borrow).unwrap_or(Cell::Null));
                                 }
                                 return RecordBatch {
                                     names: names_arc_clone,
-                                    cols: vec![Column::Cells(a), Column::Cells(b)],
+                                    cols: vec![Column::Cells(first_cells), Column::Cells(second_cells)],
                                 };
                             }
                             let mut local_batch = RecordBatch::with_capacity(names_arc_clone, capacity);
