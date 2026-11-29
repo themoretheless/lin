@@ -6,7 +6,7 @@ const READ: &str = "SELECT id,uri,wing,title,ts,body FROM docs ORDER BY id";
 fn main() -> Result<()> {
     let args: Vec<_> = env::args().collect();
     let n = args[2].parse::<usize>()?;
-    let rows: Vec<Doc> = (0..n)
+    let mut rows: Vec<Doc> = (0..n)
         .map(|i| {
             (
                 format!("d-{i}"),
@@ -18,6 +18,17 @@ fn main() -> Result<()> {
             )
         })
         .collect();
+    match env::var("LIN_BENCH_KEY_ORDER").as_deref() {
+        Ok("late") => rows.swap(n - 2, n - 1),
+        Ok("shuffled") => {
+            let mut state = 19u64;
+            for i in (1..n).rev() {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                rows.swap(i, ((state >> 32) as usize) % (i + 1));
+            }
+        }
+        _ => {}
+    }
     let mut expected = rows.clone();
     expected.sort_unstable();
     let mut times = Vec::new();
