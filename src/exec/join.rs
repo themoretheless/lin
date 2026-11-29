@@ -3682,7 +3682,7 @@ fn partition_into(
             });
         }
 
-        if left_len >= 65_536 && max_needed.is_none_or(|lim| lim >= 4096) {
+        if left_len >= 32_768 && max_needed.is_none_or(|lim| lim >= 4096) {
             let threads = std::thread::available_parallelism()
                 .map(|p| p.get())
                 .unwrap_or(1)
