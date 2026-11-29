@@ -2219,6 +2219,38 @@ fn check_batch_unique_rows(
     docs_by_uri: &FxHashMap<Arc<str>, usize>,
     col_len: usize,
 ) -> Result<bool, Error> {
+    // Strict ordering proves uniqueness without constructing temporary hash sets.
+    // Comparing lengths first also handles identifiers with variable-width suffixes.
+    if col_len == 0 && existing_ids.is_none() {
+        let mut previous_id = None;
+        let mut previous_uri = None;
+        let ordered = 'scan: {
+            for row in rows {
+            let cells = row.cells_slice();
+            let text = |slot| cells.get(slot).and_then(Cell::text);
+            let Some(id) = text(id_slot) else { break 'scan false };
+            let key = (id.len(), id);
+            if id.is_empty() || previous_id.is_some_and(|prev| prev >= key)
+                || hash_slot_opt.is_some_and(|slot| text(slot).is_none())
+            {
+                break 'scan false;
+            }
+            previous_id = Some(key);
+            if let Some(slot) = uri_slot_opt {
+                let Some(uri) = text(slot) else { break 'scan false };
+                let key = (uri.len(), uri);
+                if previous_uri.is_some_and(|prev| prev >= key) {
+                    break 'scan false;
+                }
+                previous_uri = Some(key);
+            }
+            }
+            true
+        };
+        if ordered {
+            return Ok(true);
+        }
+    }
     BATCH_DEDUP_SETS.with(|cell| {
         let mut clear_guard = DedupSetsClearGuard {
             guard: cell.borrow_mut(),
