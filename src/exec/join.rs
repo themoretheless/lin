@@ -3702,8 +3702,14 @@ fn partition_into(
                         let names_ref = &names;
                         let names_arc_clone = names_arc.clone();
                         handles.push(scope.spawn(move || {
-                            let mut local_batch =
-                                RecordBatch::with_capacity(names_arc_clone, c_end - c_start);
+                            // With an exact selection the first chunk becomes the final
+                            // output buffer when the partial columns are concatenated.
+                            let capacity = if c_start == 0 && !need_filter {
+                                left_len
+                            } else {
+                                c_end - c_start
+                            };
+                            let mut local_batch = RecordBatch::with_capacity(names_arc_clone, capacity);
                             let mut slots = filter.map(super::eval::PredSlots::new);
                             let mut proj_slots: Vec<crate::store::row::FieldSlot<'_>> = names_ref
                                 .iter()
