@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::ast::{Decl, EdgeTarget, InsertEdge, Pred, Record, Stmt, TypeExpr, Value};
+use crate::ast::{Decl, EdgeTarget, InsertEdge, Pred, Record, Stmt, Value};
 use crate::error::Error;
 use crate::persist::Pack;
 use crate::store::{
@@ -492,7 +492,7 @@ impl Db {
                             persist.wal_dictionary,
                             || {
                                 crate::persist::encode_insert_rows_direct(
-                                    self.store.r#gen.wrapping_add(1),
+                                    self.store.r#gen.saturating_add(1),
                                     self.store.next_id,
                                     collection,
                                     inserted,
@@ -502,7 +502,7 @@ impl Db {
                         )
                     {
                         let n = inserted.len() as u32;
-                        let generation = self.store.r#gen.wrapping_add(1);
+                        let generation = self.store.r#gen.saturating_add(1);
                         let next_id = self.store.next_id;
                         ctx.prepared_encoding = Some(crate::persist::PreparedEncoding::Direct {
                             generation,
@@ -1149,6 +1149,22 @@ impl Db {
             if !self.catalog.fks.is_empty() {
                 self.check_row_fks(collection, &row)?;
             }
+            if let Some(col_def) = self.catalog.collection(collection)
+                && col_def.has_extended_validation(&self.catalog)
+            {
+                let mode = col_def.effective_schema_mode(&self.catalog);
+                col_def.validate_row(&row, mode, false)?;
+            }
+            if !self.catalog.constraints.is_empty() {
+                crate::constraints::check_write_constraints(
+                    self,
+                    collection,
+                    std::slice::from_ref(&row),
+                    &[],
+                    super::tx::is_db_in_explicit_tx(self),
+                    now,
+                )?;
+            }
             if needs_embed {
                 self.maybe_embed_rows(collection, std::slice::from_mut(&mut row))?;
             }
@@ -1260,6 +1276,11 @@ impl Db {
         let col_len = self.store.collection(collection).len();
         let store_empty = col_len == 0;
         let has_fks = self.catalog.fks.iter().any(|fk| fk.from_col == collection);
+        let has_ext_checks = !self.catalog.constraints.is_empty()
+            || self
+                .catalog
+                .collection(collection)
+                .is_some_and(|c| c.has_extended_validation(&self.catalog));
         let is_docs = collection == "docs";
         let first_record = records.and_then(|r| r.first());
         let id_rec_pos = first_record.and_then(|r| r.fields.iter().position(|(k, _)| k == "id"));
@@ -1273,6 +1294,7 @@ impl Db {
             && all_uniform
             && !needs_id
             && !has_fks
+            && !has_ext_checks
             && id_rec_pos.is_some()
             && (!is_docs
                 || (uri_rec_pos.is_some()
@@ -1300,6 +1322,7 @@ impl Db {
             && all_uniform
             && !needs_id
             && !has_fks
+            && !has_ext_checks
             && let Some(row_shape) = built.first().and_then(Row::shape_arc)
             && let Some(id_slot) = row_shape.names().iter().position(|k| k == "id")
             && (!row_shape.names().iter().any(|k| k == "body")
@@ -1379,6 +1402,24 @@ impl Db {
                     self.check_row_fks_dedup(collection, row, &mut fk_watchers)?;
                 }
             }
+            if let Some(col_def) = self.catalog.collection(collection)
+                && col_def.has_extended_validation(&self.catalog)
+            {
+                let mode = col_def.effective_schema_mode(&self.catalog);
+                for row in &built {
+                    col_def.validate_row(row, mode, false)?;
+                }
+            }
+            if !self.catalog.constraints.is_empty() {
+                crate::constraints::check_write_constraints(
+                    self,
+                    collection,
+                    &built,
+                    &[],
+                    super::tx::is_db_in_explicit_tx(self),
+                    now,
+                )?;
+            }
         }
         if !all_embedded {
             self.maybe_embed_rows(collection, &mut built)?;
@@ -1440,7 +1481,7 @@ impl Db {
                 };
                 (minimum..=16 * 1024 * 1024).contains(&floats)
             } {
-            let generation = self.store.r#gen.wrapping_add(1);
+            let generation = self.store.r#gen.saturating_add(1);
             let next_id = self.store.next_id;
             let bytes = self
                 .persist
@@ -1490,7 +1531,7 @@ impl Db {
             maintenance?;
             Some(staged)
         } else if allow_preencode && n >= 512 && edges.is_empty() && self.persist.is_some() {
-            let generation = self.store.r#gen.wrapping_add(1);
+            let generation = self.store.r#gen.saturating_add(1);
             let next_id = self.store.next_id;
             let wal_dict = self.persist.as_ref().and_then(|p| p.wal_dictionary);
             let mut encode_buf = self
@@ -1704,6 +1745,48 @@ impl Db {
             Vec::new()
         };
 
+        let has_ext_checks = !self.catalog.constraints.is_empty()
+            || self
+                .catalog
+                .collection(collection)
+                .is_some_and(|c| c.has_extended_validation(&self.catalog));
+        if has_ext_checks {
+            let mut candidates = Vec::with_capacity(idxs.len());
+            for &i in &idxs {
+                let before_ref = &self.store.collection(collection)[i];
+                if has_guards {
+                    self.check_row_update_guards(collection, before_ref, &record.fields, now)?;
+                }
+                let cand = self.patch_updated_row(
+                    collection,
+                    before_ref.clone(),
+                    &record.fields,
+                    now,
+                    has_body,
+                    reembed,
+                )?;
+                candidates.push(cand);
+            }
+            if let Some(col_def) = self.catalog.collection(collection)
+                && col_def.has_extended_validation(&self.catalog)
+            {
+                let mode = col_def.effective_schema_mode(&self.catalog);
+                for cand in &candidates {
+                    col_def.validate_row(cand, mode, false)?;
+                }
+            }
+            if !self.catalog.constraints.is_empty() {
+                crate::constraints::check_write_constraints(
+                    self,
+                    collection,
+                    &candidates,
+                    &idxs,
+                    super::tx::is_db_in_explicit_tx(self),
+                    now,
+                )?;
+            }
+        }
+
         for i in idxs {
             let updated = {
                 let before_ref = &self.store.collection(collection)[i];
@@ -1862,6 +1945,14 @@ impl Db {
         if self.catalog.fks.iter().any(|fk| fk.to_col == collection) {
             self.ensure_not_referenced_idxs(collection, rows, &idxs)?;
         }
+        if !self.catalog.constraints.is_empty() {
+            crate::constraints::check_delete_constraints(
+                self,
+                collection,
+                &idxs,
+                super::tx::is_db_in_explicit_tx(self),
+            )?;
+        }
         let mut out = self.store.delete_rows_at(collection, &idxs);
         let affected = out.len();
         mark_written(ctx, collection, &out);
@@ -1882,12 +1973,23 @@ impl Db {
     }
 
     fn exec_decl(&mut self, d: &Decl) -> Result<StmtExecOut, Error> {
+        if let Decl::Constraint(c) = d {
+            self.add_constraint(c.clone())?;
+            return Ok((
+                Vec::new(),
+                Some(format!("constraint {}", c.name)),
+                None,
+                false,
+                0,
+            ));
+        }
         let durable = self.is_durable();
         self.catalog.apply_decl(d)?;
         match d {
             Decl::Col {
                 name,
                 append,
+                strict: _,
                 fields,
             } => {
                 self.store.collection_mut(name);
@@ -1896,15 +1998,7 @@ impl Db {
                     append: *append,
                     fields: fields
                         .iter()
-                        .map(|(n, ty)| {
-                            (
-                                n.clone(),
-                                match ty {
-                                    TypeExpr::Named(t) => t.clone(),
-                                    TypeExpr::Vec { model, .. } => format!("vec@{model}"),
-                                },
-                            )
-                        })
+                        .map(|(n, ty)| (n.clone(), ty.to_schema_snap_str()))
                         .collect(),
                 };
                 self.store.apply_pack(&pack);
@@ -2017,15 +2111,7 @@ impl Db {
                     name: name.clone(),
                     fields: fields
                         .iter()
-                        .map(|(n, ty)| {
-                            (
-                                n.clone(),
-                                match ty {
-                                    TypeExpr::Named(t) => t.clone(),
-                                    TypeExpr::Vec { model, .. } => format!("vec@{model}"),
-                                },
-                            )
-                        })
+                        .map(|(n, ty)| (n.clone(), ty.to_schema_snap_str()))
                         .collect(),
                 };
                 self.store.apply_pack(&pack);
@@ -2038,6 +2124,7 @@ impl Db {
                     0,
                 ))
             }
+            Decl::Constraint(_) => unreachable!("handled above"),
         }
     }
 }
