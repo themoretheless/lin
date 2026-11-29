@@ -2,7 +2,7 @@ name: Compare native embedded Rust clients
 
 on:
   push:
-    branches: [codex/arm-short-staggered-ranges]
+    branches: [codex/arm-build-into-output]
 
 permissions:
   contents: read
@@ -38,7 +38,7 @@ jobs:
           fi
           cargo rustc --no-default-features --locked --release -p lin-peer-worker --bin embedded-native -- "${link[@]}"
           cp target/release/embedded-native "$RUNNER_TEMP/candidate"
-          git restore --source=245954b3625ae52c2850dc0d022eeea68b71a56b -- src/exec/dml.rs
+          git restore --source=95017c5b3 -- src/exec/dml.rs
           cargo rustc --no-default-features --locked --release -p lin-peer-worker --bin embedded-native
           cp target/release/embedded-native "$RUNNER_TEMP/baseline"
           export LIN_EXTRA_DIR="$RUNNER_TEMP"
