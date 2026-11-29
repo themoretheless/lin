@@ -2441,8 +2441,9 @@ pub(crate) fn build_batch_insert_rows(
         batch.cols[ci].text_at(row_i)
     };
 
-    let fill_range = |start: usize, end: usize, mut target: Option<&mut [Row]>| -> Vec<Row> {
-        let mut out = if target.is_some() { Vec::new() } else { Vec::with_capacity(end - start) };
+    let build_range = |start: usize, end: usize| -> Vec<Row> {
+        let capacity = if cfg!(target_arch = "aarch64") && start == 0 { n } else { end - start };
+        let mut out = Vec::with_capacity(capacity);
         let mut fill_with = |mut embed_batch: Option<&mut crate::embed::HashingBatch<'_>>| {
             for i in start..end {
                 let mut emb_vec = embed_batch.as_deref_mut().map(|eb| {
@@ -2462,24 +2463,19 @@ pub(crate) fn build_batch_insert_rows(
                         BatchSlot::Embed => Cell::Vec(emb_vec.take().unwrap()),
                     }
                 };
-                let row = if width <= 8 {
+                if width <= 8 {
                     let mut cells: smallvec::SmallVec<[Cell; 8]> =
                         smallvec::SmallVec::with_capacity(width);
                     for &slot in &slots {
                         cells.push(eval_slot(slot, &mut emb_vec));
                     }
-                    Row::from_parts(Arc::clone(&shape), cells)
+                    out.push(Row::from_parts(Arc::clone(&shape), cells));
                 } else {
                     let mut cells = Vec::with_capacity(width);
                     for &slot in &slots {
                         cells.push(eval_slot(slot, &mut emb_vec));
                     }
-                    Row::from_vec_parts(Arc::clone(&shape), cells)
-                };
-                if let Some(slots) = target.as_deref_mut() {
-                    slots[i - start] = row;
-                } else {
-                    out.push(row);
+                    out.push(Row::from_vec_parts(Arc::clone(&shape), cells));
                 }
             }
         };
@@ -2491,7 +2487,6 @@ pub(crate) fn build_batch_insert_rows(
         out
     };
 
-    let build_range = |start, end| fill_range(start, end, None);
     let rows = if n >= 256 && (can_inline_embed || needs_hash || n >= 4096) {
         let min_chunk = if can_inline_embed { 128 } else { 1024 };
         let threads = std::thread::available_parallelism()
@@ -2518,20 +2513,19 @@ pub(crate) fn build_batch_insert_rows(
             });
             #[cfg(target_arch = "aarch64")]
             {
-                let mut out = Vec::with_capacity(n);
-                out.resize_with(n, Row::new);
-                let worker_chunk = n / (threads + 1);
-                let last_start = worker_chunk * (threads - 1);
-                let (workers, caller) = out.split_at_mut(last_start);
                 std::thread::scope(|scope| {
-                    let fill = &fill_range;
-                    for (chunk, slots) in workers.chunks_mut(worker_chunk).enumerate() {
-                        let start = chunk * worker_chunk;
-                        scope.spawn(move || fill(start, start + slots.len(), Some(slots)));
+                    let worker_chunk = n / (threads + 1);
+                    let first_end = n - worker_chunk * (threads - 1);
+                    let mut handles = Vec::with_capacity(threads - 1);
+                    for start in (first_end..n).step_by(worker_chunk) {
+                        handles.push(scope.spawn(move || build_range(start, start + worker_chunk)));
                     }
-                    fill(last_start, n, Some(caller));
-                });
-                out
+                    let mut rows = build_range(0, first_end);
+                    for worker in handles {
+                        rows.extend(worker.join().unwrap());
+                    }
+                    rows
+                })
             }
             #[cfg(not(target_arch = "aarch64"))]
             {

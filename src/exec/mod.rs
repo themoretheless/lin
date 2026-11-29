@@ -7939,6 +7939,37 @@ impl Db {
                 Vec::with_capacity(limit.unwrap_or(codes.len() / 2 + 16).min(codes.len()))
             };
             let reuse_len = rows.len();
+            if limit.is_none() && reuse_len >= 32_768 {
+                // Validate both halves before returning a recycled result: callers may
+                // have changed its rows, and the buffer may originate from another Db.
+                let mid = codes.len() / 2;
+                let split = memchr::memchr_iter(code, &codes[..mid]).count();
+                if split <= reuse_len {
+                    let matches = |base: usize, keys: &[u8], cached: &[Row]| {
+                        let mut cached = cached.iter();
+                        for (offset, &key) in keys.iter().enumerate() {
+                            if key != code { continue; }
+                            let Some(row) = cached.next() else { return false };
+                            let i = base + offset;
+                            if !row.shape_arc().is_some_and(|s| Arc::ptr_eq(s, shape))
+                                || !matches!(row.cells_slice(), [Cell::Text(id), Cell::Text(title)]
+                                    if Arc::ptr_eq(id, &docs_id[i]) && Arc::ptr_eq(title, &docs_title[i]))
+                            {
+                                return false;
+                            }
+                        }
+                        cached.next().is_none()
+                    };
+                    let (first, last) = rows.split_at(split);
+                    if std::thread::scope(|scope| {
+                        let worker = scope.spawn(|| matches(0, &codes[..mid], first));
+                        let tail_ok = matches(mid, &codes[mid..], last);
+                        worker.join().unwrap() && tail_ok
+                    }) {
+                        return Some(rows);
+                    }
+                }
+            }
             let mut emitted = 0usize;
             let mut emit = |i: usize| {
                 write_or_push_id_title(&mut rows, emitted, reuse_len, shape, &docs_id[i], &docs_title[i]);
