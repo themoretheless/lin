@@ -20,6 +20,9 @@ fn projection_keeps_every_selected_value_in_order_across_worker_boundaries() {
             assert_eq!(batch.n(), limit.min(35000 - skip));
             for i in 0..batch.n() {
                 let source = 2 * (i + skip);
+                // Short titles inserted in docs are Arc-backed Text. Its serde
+                // tag must also survive parallel projection and chunk merging.
+                assert!(matches!(batch.cols[0].get(i), lin::Cell::Text(_)));
                 assert_eq!(
                     batch.cols[0].get(i).text(),
                     Some(format!("Document {source}").as_str())
