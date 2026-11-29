@@ -370,6 +370,24 @@ impl Column {
     }
 
     #[inline]
+    pub(crate) fn push_projected(&mut self, cell: &Cell) {
+        if let Column::Nulls { n: 0, cap } = self
+            && let Some(text) = cell.text()
+        {
+            *self = Column::new_text_with_capacity(*cap, cap.saturating_mul(text.len().min(64)));
+        }
+        if let Column::Text { offsets, data, valid } = self
+            && let Some(text) = cell.text()
+            && let Some(end) = data.len().checked_add(text.len()).and_then(|n| u32::try_from(n).ok())
+        {
+            data.extend_from_slice(text.as_bytes());
+            offsets.push(end);
+            valid.push(true);
+            return;
+        }
+        self.push(cell.clone_for_borrow());
+    }
+
     pub fn push(&mut self, cell: Cell) {
         if let Column::Cells(c) = self {
             c.push(cell);
@@ -4534,6 +4552,25 @@ mod tests {
 
     fn cells(col: &Column) -> Vec<Cell> {
         col.iter().collect()
+    }
+
+    #[test]
+    fn projected_text_chunks_preserve_nulls_and_mixed_values() {
+        let mut chunks = Vec::new();
+        let mut expected = Vec::new();
+        for last in [Cell::from_text(""), Cell::Int(42), Cell::Null] {
+            let mut column = Column::with_capacity(3);
+            for item in [Cell::from_text("длинный текст с пробелами"), Cell::Null, last] {
+                column.push_projected(&item);
+                expected.push(item);
+            }
+            chunks.push(column);
+        }
+        let mut result = Column::new();
+        for chunk in chunks {
+            result.extend(chunk);
+        }
+        assert_eq!(result.into_cells(), expected);
     }
 
     #[test]

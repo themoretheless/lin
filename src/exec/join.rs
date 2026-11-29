@@ -3729,11 +3729,9 @@ fn partition_into(
                                 {
                                     continue;
                                 }
-                                push_project_batch_row_slots(
-                                    &mut local_batch,
-                                    row,
-                                    &mut proj_slots,
-                                );
+                                for (column, slot) in local_batch.cols.iter_mut().zip(&mut proj_slots) {
+                                    column.push_projected(slot.get(row).unwrap_or(&Cell::Null));
+                                }
                             }
                             local_batch
                         }));
