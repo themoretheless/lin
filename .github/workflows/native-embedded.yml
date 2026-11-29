@@ -2,7 +2,7 @@ name: Compare native embedded Rust clients
 
 on:
   push:
-    branches: [codex/qualify-wave4-main-sqlite]
+    branches: [codex/wave4-native-duckdb]
 
 permissions:
   contents: read
@@ -22,11 +22,10 @@ jobs:
       CARGO_BUILD_JOBS: 2
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.96.0"
+      - uses: Swatinem/rust-cache@v2
       - name: Build frozen Lin peer worker
         run: |
           link=()
@@ -36,21 +35,13 @@ jobs:
             dpkg-deb -x "$RUNNER_TEMP"/libgoogle-perftools-dev_*.deb "$RUNNER_TEMP/perftools"
             link=(-C link-arg=-Wl,-u,tc_malloc -C "link-arg=$RUNNER_TEMP/perftools/usr/lib/x86_64-linux-gnu/libtcmalloc_minimal.a" -C link-arg=-lstdc++)
           fi
-          cargo rustc --no-default-features --locked --release -p lin-peer-worker --bin embedded-native -- "${link[@]}"
-          export LIN_EXTRA_DIR="$RUNNER_TEMP"
-          export LIN_BENCH_DICT=1
+          cargo rustc --locked --release -p lin-peer-worker --features duckdb-client --bin embedded-native -- "${link[@]}"
           lscpu > cpu.txt
-          for order in ordered late shuffled; do
-            mkdir -p "$RUNNER_TEMP/$order"
-            for n in 1000 10000; do
-              LIN_BENCH_KEY_ORDER="$order" LIN_EXPORT_EXTRA="$RUNNER_TEMP/$order/$n.json" target/release/embedded-native lin-wal "$n" 1 "$(mktemp -d)"
-            done
-          done
-          python3 scripts/interleaved-orders.py
+          python scripts/native-embedded-pairs.py
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: native-embedded-${{ matrix.runner }}
           path: |
             cpu.txt
-            interleaved-orders.json
+            embedded-results.json
