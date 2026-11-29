@@ -1,0 +1,367 @@
+{
+  "rows": 1000,
+  "repeats": 1,
+  "samples": 2,
+  "workload_profile": "standard",
+  "embed_dim": 768,
+  "host": "macOS-27.3-arm64-arm-64bit-Mach-O",
+  "engines": [
+    "lin",
+    "sqlite",
+    "duckdb"
+  ],
+  "cases": [
+    "insert_native"
+  ],
+  "shuffle_seed": null,
+  "case_execution_order": {
+    "rep_0": [
+      "insert_native"
+    ]
+  },
+  "observations": [
+    {
+      "case": "insert_native/lin",
+      "repetition": 0,
+      "iterations": 1,
+      "samples_ns": [
+        916875.0,
+        340291.0
+      ],
+      "execute_samples_ns": [
+        916875.0,
+        340291.0
+      ],
+      "prepare_ns": 421104.5,
+      "cpu_exec_ns": 628583.0,
+      "wall_rpc_ns": 4096708.5,
+      "ipc_or_rpc_overhead_ns": 3468125.5,
+      "expected_ops": 2,
+      "actual_ops": 2,
+      "cold_open_ns": 5521.0,
+      "cold_start_ns": 7135000.0,
+      "steady_rss_bytes": 16777216,
+      "peak_rss_bytes": 16777216,
+      "cpu_time_ns": 9684000,
+      "aggregation_kind": "single_operation_latency",
+      "distribution": {
+        "count": 2,
+        "min": 340291.0,
+        "p10": 397949.4,
+        "p25": 484437.0,
+        "p50": 628583.0,
+        "p75": 772729.0,
+        "p90": 859216.6,
+        "p99": 911109.16,
+        "max": 916875.0,
+        "iqr": 288292.0,
+        "mad": 288292.0,
+        "rel_iqr": 0.4586379205291903
+      },
+      "validated_rows": 1000
+    },
+    {
+      "case": "insert_native/sqlite",
+      "repetition": 0,
+      "iterations": 1,
+      "samples_ns": [
+        1052666,
+        1058417
+      ],
+      "execute_samples_ns": [
+        1052666,
+        1058417
+      ],
+      "prepare_ns": 6791.5,
+      "cpu_exec_ns": 1054333.0,
+      "wall_rpc_ns": 1055541.5,
+      "ipc_or_rpc_overhead_ns": 1208.5,
+      "expected_ops": 2,
+      "actual_ops": 2,
+      "cold_open_ns": 1924417.0,
+      "cold_start_ns": 1924417.0,
+      "steady_rss_bytes": 55115776,
+      "peak_rss_bytes": 55115776,
+      "cpu_time_ns": 7679000,
+      "aggregation_kind": "single_operation_latency",
+      "distribution": {
+        "count": 2,
+        "min": 1052666.0,
+        "p10": 1053241.1,
+        "p25": 1054103.75,
+        "p50": 1055541.5,
+        "p75": 1056979.25,
+        "p90": 1057841.9,
+        "p99": 1058359.49,
+        "max": 1058417.0,
+        "iqr": 2875.5,
+        "mad": 2875.5,
+        "rel_iqr": 0.002724194169532889
+      },
+      "validated_rows": 1000
+    },
+    {
+      "case": "insert_native/duckdb",
+      "repetition": 0,
+      "iterations": 1,
+      "samples_ns": [
+        1380167,
+        1083291
+      ],
+      "execute_samples_ns": [
+        1380167,
+        1083291
+      ],
+      "prepare_ns": 1140479.0,
+      "cpu_exec_ns": 1231729.0,
+      "wall_rpc_ns": 1231729.0,
+      "ipc_or_rpc_overhead_ns": 0.0,
+      "expected_ops": 2,
+      "actual_ops": 2,
+      "cold_open_ns": 230571959.0,
+      "cold_start_ns": 230571959.0,
+      "steady_rss_bytes": 139083776,
+      "peak_rss_bytes": 140509184,
+      "cpu_time_ns": 246243000,
+      "aggregation_kind": "single_operation_latency",
+      "distribution": {
+        "count": 2,
+        "min": 1083291.0,
+        "p10": 1112978.6,
+        "p25": 1157510.0,
+        "p50": 1231729.0,
+        "p75": 1305948.0,
+        "p90": 1350479.4,
+        "p99": 1377198.24,
+        "max": 1380167.0,
+        "iqr": 148438.0,
+        "mad": 148438.0,
+        "rel_iqr": 0.120511898315295
+      },
+      "validated_rows": 1000
+    }
+  ],
+  "errors": [],
+  "versions": {
+    "lin": "0.7.1",
+    "sqlite": "3.54.1",
+    "duckdb": "2.0.0"
+  },
+  "medians_ns": {
+    "insert_native/lin": 628583.0,
+    "insert_native/sqlite": 1055541.5,
+    "insert_native/duckdb": 1231729.0
+  },
+  "distributions_ns": {
+    "insert_native/lin": {
+      "count": 2,
+      "min": 340291.0,
+      "p10": 397949.4,
+      "p25": 484437.0,
+      "p50": 628583.0,
+      "p75": 772729.0,
+      "p90": 859216.6,
+      "p99": 911109.16,
+      "max": 916875.0,
+      "iqr": 288292.0,
+      "mad": 288292.0,
+      "rel_iqr": 0.4586379205291903
+    },
+    "insert_native/sqlite": {
+      "count": 2,
+      "min": 1052666.0,
+      "p10": 1053241.1,
+      "p25": 1054103.75,
+      "p50": 1055541.5,
+      "p75": 1056979.25,
+      "p90": 1057841.9,
+      "p99": 1058359.49,
+      "max": 1058417.0,
+      "iqr": 2875.5,
+      "mad": 2875.5,
+      "rel_iqr": 0.002724194169532889
+    },
+    "insert_native/duckdb": {
+      "count": 2,
+      "min": 1083291.0,
+      "p10": 1112978.6,
+      "p25": 1157510.0,
+      "p50": 1231729.0,
+      "p75": 1305948.0,
+      "p90": 1350479.4,
+      "p99": 1377198.24,
+      "max": 1380167.0,
+      "iqr": 148438.0,
+      "mad": 148438.0,
+      "rel_iqr": 0.120511898315295
+    }
+  },
+  "aggregation_kinds": {
+    "insert_native/lin": "single_operation_latency",
+    "insert_native/sqlite": "single_operation_latency",
+    "insert_native/duckdb": "single_operation_latency"
+  },
+  "process_independence": {
+    "insert_native/lin": {
+      "repetitions": 1,
+      "rep_medians_ns": [
+        628583.0
+      ],
+      "lag1_autocorr": 0.0,
+      "order_drift_slope_ns": 0.0,
+      "rel_order_drift": 0.0,
+      "independent": true
+    },
+    "insert_native/sqlite": {
+      "repetitions": 1,
+      "rep_medians_ns": [
+        1055541.5
+      ],
+      "lag1_autocorr": 0.0,
+      "order_drift_slope_ns": 0.0,
+      "rel_order_drift": 0.0,
+      "independent": true
+    },
+    "insert_native/duckdb": {
+      "repetitions": 1,
+      "rep_medians_ns": [
+        1231729.0
+      ],
+      "lag1_autocorr": 0.0,
+      "order_drift_slope_ns": 0.0,
+      "rel_order_drift": 0.0,
+      "independent": true
+    }
+  },
+  "resource_summary": {
+    "lin": {
+      "steady_rss_bytes": 16777216,
+      "peak_rss_bytes": 16777216,
+      "cpu_time_ns": 9684000,
+      "cold_open_ns": 5521.0,
+      "cold_start_ns": 7135000.0
+    },
+    "sqlite": {
+      "steady_rss_bytes": 55115776,
+      "peak_rss_bytes": 55115776,
+      "cpu_time_ns": 7679000,
+      "cold_open_ns": 1924417.0,
+      "cold_start_ns": 1924417.0
+    },
+    "duckdb": {
+      "steady_rss_bytes": 139083776,
+      "peak_rss_bytes": 140509184,
+      "cpu_time_ns": 246243000,
+      "cold_open_ns": 230571959.0,
+      "cold_start_ns": 230571959.0
+    }
+  },
+  "runtime_features": {
+    "async": true,
+    "compress-flate": true,
+    "compress-lz4": true,
+    "compress-wal": true,
+    "compress-zstd": true,
+    "derive": true,
+    "embed-ollama": true,
+    "embed-onnx": true,
+    "gpu": true,
+    "parallel": true
+  },
+  "background_compilation": {
+    "detected": true,
+    "processes": [
+      "cargo"
+    ],
+    "overridden": true
+  },
+  "background_compilation_detected": true,
+  "thermal_telemetry": {
+    "pre_run": {
+      "platform": "darwin",
+      "canary_ns": 1606416,
+      "thermal_warning": false,
+      "cpu_speed_limit_pct": null,
+      "temperature_celsius": null,
+      "raw_indicator": "Note: No thermal warning level has been recorded\nNote: No performance warning level has been recorded\nNote: No CPU power status has been recorded"
+    },
+    "post_run": {
+      "platform": "darwin",
+      "canary_ns": 1471083,
+      "thermal_warning": false,
+      "cpu_speed_limit_pct": null,
+      "temperature_celsius": null,
+      "raw_indicator": "Note: No thermal warning level has been recorded\nNote: No performance warning level has been recorded\nNote: No CPU power status has been recorded"
+    },
+    "canary_drift_ratio": 0.9158,
+    "throttling_suspected": false
+  },
+  "python": "3.14.10 (main, Oct 25 2026, 17:12:00) [Clang 21.0.0 (clang-2100.3.34.2)]",
+  "clients": {
+    "pandas": "3.0.6",
+    "duckdb": "2.0.0",
+    "pymongo": "4.18.2",
+    "psycopg": "3.3.6",
+    "PyMySQL": "1.2.3",
+    "python-tds": "1.17.1"
+  },
+  "lin_binary_info": {
+    "path": "/Users/themoretheless/Documents/Sources/lin/target/release/examples/peer_bench",
+    "size_bytes": 12518992,
+    "mtime": 1795916569.628568,
+    "sha256": "f7f9fb307339952cc777b4750a19425be06aa7325cea6741cc2e0d00b1a51e40"
+  },
+  "git_commit": "70dab4ea8935657c85351c23834d84f965ee4ae1",
+  "git_status_before": "?? benches/results/2026-11-29-g-perf-qualification/\n?? clones.txt\n?? contention.txt\n?? loops.txt\n?? row_vecs.txt\n?? vecs.txt",
+  "native_contracts": {
+    "lin": {
+      "schema": "id/uri/wing/title/ts/body; unique id and uri; wing+ts index",
+      "fixture": "fresh per sample; schema/index/prepare/validation/drop excluded",
+      "durability": "native memory API comparison; no disk durability equivalence",
+      "setup_equalized": true,
+      "input_construct_ns": 520208.0,
+      "prepare_ns": 421104.5,
+      "api": "Rust prepared run; default embedding and FTS",
+      "storage": "Db::empty",
+      "statement_rows_limit": 10000,
+      "statements": 1,
+      "execution_path": "prepared run"
+    },
+    "sqlite": {
+      "schema": "id/uri/wing/title/ts/body; unique id and uri; wing+ts index",
+      "fixture": "fresh per sample; schema/index/prepare/validation/drop excluded",
+      "durability": "native memory API comparison; no disk durability equivalence",
+      "setup_equalized": true,
+      "input_construct_ns": 122334.0,
+      "prepare_ns": 6791.5,
+      "api": "Python sqlite3 executemany over pre-constructed tuples plus transaction commit",
+      "storage": ":memory:",
+      "atomicity": "one transaction per sample"
+    },
+    "duckdb": {
+      "schema": "id/uri/wing/title/ts/body; unique id and uri; wing+ts index",
+      "fixture": "fresh per sample; schema/index/prepare/validation/drop excluded",
+      "durability": "native memory API comparison; no disk durability equivalence",
+      "setup_equalized": true,
+      "input_construct_ns": 600166.0,
+      "prepare_ns": 1140479.0,
+      "api": "DuckDB prepared INSERT SELECT from pre-constructed pandas DataFrame plus commit",
+      "storage": ":memory:",
+      "atomicity": "one transaction per sample"
+    }
+  },
+  "uncertainty_budget": {
+    "max_rel_iqr": 0.25,
+    "flagged_cases": [
+      {
+        "case": "insert_native/lin",
+        "rel_iqr": 0.458638,
+        "budget": 0.25
+      }
+    ],
+    "within_budget": false
+  },
+  "status": "complete",
+  "git_status_after": "?? benches/results/2026-11-29-g-perf-qualification/\n?? clones.txt\n?? contention.txt\n?? loops.txt\n?? row_vecs.txt\n?? vecs.txt",
+  "source_drift": false
+}

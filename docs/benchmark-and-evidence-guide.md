@@ -21,7 +21,7 @@ Every peer case in [`benches/compare.rs`](../benches/compare.rs) and [`scripts/b
 
 ### 1.3 Raw Artifact Navigation & Current Frontier (`LIN-1975`, `LIN-1976`)
 - **CI Gate Output:** `./scripts/ci-bench.sh` writes `bench-report.md` and `.airbug-bench/ci/run.json` (schema-validated JSON containing `environment`, `provenance`, `cases`, and raw per-sample `observations`).
-- **Historical & Acceptance Baselines:** Stored under `benches/results/` (e.g., `benches/results/2026-11-20-roadmap-acceptance/report.md`) and `docs/benchmark-history.md`.
+- **Historical & Acceptance Baselines:** Stored under `benches/results/` (e.g., `benches/results/2026-11-20-roadmap-acceptance/report.md`, `benches/results/2026-11-29-g-perf-qualification/report.md`) and `docs/benchmark-history.md`.
 - **Current Performance Snapshot (macOS `aarch64`, `compare --profile quick`):**
   - Hot reads: `point_get` `13.6 ns` (`18.6x` vs SQLite), `filter_eq` `218 ns` (`311x` vs SQLite, `313x` vs DuckDB), `fts_lex_common` `1.16 µs`, `fts_hybrid_common` `197 µs`, `graph_depth_1..3` `96–192 ns`, `reader_snapshot` `148 ns`, `agg_sum_by` `20.6 µs` (`18x` vs DuckDB), `join_inner` `128 µs` (`7.8x` vs DuckDB).
   - Cold mmap tier: `cold_point_get` `72.8 ns` (`48.5x` vs SQLite), `cold_filter_range` `2.58 µs` (`27.6x` vs SQLite, `42.3x` vs DuckDB), `cold_join_inner` `120.9 µs` (`8.8x` vs DuckDB), `cold_delete_1row_10k` `502 µs` (`29.6x` vs `sqlite_fullfsync`, `1.48x` vs DuckDB).

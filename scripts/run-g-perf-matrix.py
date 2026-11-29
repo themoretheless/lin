@@ -101,19 +101,67 @@ def check_no_stray_compilers(wait_seconds: float = 30.0, ignore: bool = False) -
     return ext_offending
 
 
+D01_CANONICAL_GPERF: list[tuple[str, str]] = [
+    ("LIN-0009", "Разделить CPU и RPC latency"),
+    ("LIN-0010", "Разделить prepare и execute latency"),
+    ("LIN-0011", "Уравнять подготовку DuckDB INSERT"),
+    ("LIN-0012", "Уравнять создание входных DataFrame"),
+    ("LIN-0014", "Сохранять runtime feature flags"),
+    ("LIN-0015", "Проверять sample operation counts"),
+    ("LIN-0016", "Измерять cold constructor latency"),
+    ("LIN-0020", "Отдельно измерять 1M-row ingestion"),
+    ("LIN-0021", "Измерять wide-row insertion"),
+    ("LIN-0022", "Измерять skewed-key insertion"),
+    ("LIN-0023", "Измерять крупные embedding payloads"),
+    ("LIN-0024", "Измерять длительный mutation churn"),
+    ("LIN-0025", "Сопоставить steady-state RSS peers"),
+    ("LIN-0026", "Сопоставить peak RSS peers"),
+    ("LIN-0027", "Сопоставить CPU-time peers"),
+    ("LIN-0028", "Сопоставить cold-start стоимости peers"),
+    ("LIN-0031", "Исключать фоновую компиляцию автоматически"),
+    ("LIN-0032", "Сохранять признаки thermal throttling"),
+    ("LIN-0034", "Проверять независимость повторных процессов"),
+    ("LIN-0035", "Показывать полное распределение samples"),
+    ("LIN-0036", "Отделять batch averages от percentiles"),
+    ("LIN-0037", "Ввести бюджет неопределённости результата"),
+    ("LIN-0038", "Проверять incomplete при пропавшем peer"),
+    ("LIN-0039", "Проверять loss gate при проигрыше"),
+    ("LIN-0040", "Автоматизировать итоговый completion audit"),
+]
+
+
 def load_canonical_gperf_catalog(roadmap_path: Path) -> list[dict[str, str]]:
-    """Extract all 288 G-PERF items (`id`, `domain`, `title`) from `docs/roadmap.md`."""
-    if not roadmap_path.is_file():
-        return []
-    text = roadmap_path.read_text(encoding="utf-8")
-    pattern = re.compile(
-        r"^\|\s*\d+\s*\|\s*(LIN-\d+)\s*\|\s*\[(D\d+)\][^|]*\|\s*([^|]+?)\s*\|\s*PERF\s*\|.*\|\s*G-PERF\s*\|",
-        re.MULTILINE,
-    )
-    seen: dict[str, dict[str, str]] = {}
-    for match in pattern.finditer(text):
-        lid, dom, title = match.group(1), match.group(2), match.group(3).strip()
-        seen[lid] = {"id": lid, "domain": dom, "title": title}
+    """Load all 288 G-PERF items (`id`, `domain`, `title`) from worker `--list` manifests
+    and any remaining entries in `docs/roadmap.md`."""
+    seen: dict[str, dict[str, str]] = {
+        lid: {"id": lid, "domain": "D01", "title": title}
+        for lid, title in D01_CANONICAL_GPERF
+    }
+    for worker_bin in (
+        ROOT / "target/release/examples/g_perf_core",
+        ROOT / "target/release/examples/g_perf_ext",
+    ):
+        if worker_bin.is_file():
+            try:
+                out = subprocess.check_output([str(worker_bin), "--list"], cwd=ROOT, text=True)
+                for entry in json.loads(out):
+                    lid = entry["id"]
+                    seen[lid] = {
+                        "id": lid,
+                        "domain": entry["domain"],
+                        "title": entry["title"],
+                    }
+            except Exception:
+                pass
+    if roadmap_path.is_file():
+        text = roadmap_path.read_text(encoding="utf-8")
+        pattern = re.compile(
+            r"^\|\s*\d+\s*\|\s*(LIN-\d+)\s*\|\s*\[(D\d+)\][^|]*\|\s*([^|]+?)\s*\|\s*PERF\s*\|.*\|\s*G-PERF\s*\|",
+            re.MULTILINE,
+        )
+        for match in pattern.finditer(text):
+            lid, dom, title = match.group(1), match.group(2), match.group(3).strip()
+            seen[lid] = {"id": lid, "domain": dom, "title": title}
     return sorted(seen.values(), key=lambda x: (x["domain"], x["id"]))
 
 
