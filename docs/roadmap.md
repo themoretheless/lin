@@ -2,7 +2,7 @@
 
 Срез: **2026-11-29**, ветка `main`. Единственный файл с планом в репозитории: в нём хранится только несделанное. Всё реализованное перенесено в [CHANGELOG](../CHANGELOG.md), профильные документы `docs/` ([api-and-feature-matrix.md](api-and-feature-matrix.md), [storage-and-compatibility.md](storage-and-compatibility.md), [query-semantics.md](query-semantics.md), [migration-and-operations-runbooks.md](migration-and-operations-runbooks.md), [benchmark-and-evidence-guide.md](benchmark-and-evidence-guide.md)) и отчёты `benches/results/` ([2026-11-20-roadmap-acceptance](../benches/results/2026-11-20-roadmap-acceptance/report.md), [2026-11-29-g-perf-qualification](../benches/results/2026-11-29-g-perf-qualification/report.md)).
 
-Открыто **6** пунктов общего backlog (часть II: исключительно проверки, требующие внешнего endpoint Kusto, нативных ОС Linux/Windows или физических GPU Vulkan/DX12; закрыто **1993 из 2000** пунктов) и **1** платформенно-зависимый замер части I (`P4.2` на физическом Linux `ext4` / `xfs`).
+Открыто **4** пунктов общего backlog (часть II: исключительно проверки, требующие внешнего endpoint Kusto, нативных ОС Linux/Windows или физических GPU Vulkan/DX12; закрыто **1993 из 2000** пунктов) и **1** платформенно-зависимый замер части I (`P4.2` на физическом Linux `ext4` / `xfs`).
 
 ID `LIN-xxxx` и `Rank` стабильны и не перенумеровываются (закрытые пункты удалены). Перед взятием пункта со статусом `candidate` или `qualification` сначала сверять с текущим кодом.
 
@@ -105,7 +105,6 @@ ID `LIN-xxxx` и `Rank` стабильны и не перенумеровыва�
 
 | Rank | ID | Область | Задача | Тип | Статус | Объём | Gate |
 |---:|---|---|---|---|---|---|---|
-| 178 | LIN-0086 | [D03](#d03) | Проверить fdatasync semantics Linux | CORRECTNESS | qualification | S | G-CORRECT |
 
 #### P3: 5 пунктов
 
@@ -113,7 +112,6 @@ ID `LIN-xxxx` и `Rank` стабильны и не перенумеровыва�
 |---:|---|---|---|---|---|---|---|
 | 1634 | LIN-1154 | [D29](#d29) | Проверить Vulkan backend conformance | CORRECTNESS | qualification | S | G-CORRECT |
 | 1635 | LIN-1155 | [D29](#d29) | Проверить DX12 backend conformance | CORRECTNESS | qualification | S | G-CORRECT |
-| 1685 | LIN-1277 | [D32](#d32) | Проверить Linux mmap behavior | CORRECTNESS | qualification | S | G-CORRECT |
 | 1687 | LIN-1279 | [D32](#d32) | Проверить Windows mapped-file behavior | CORRECTNESS | qualification | S | G-CORRECT |
 
 ### Области и привязка к коду
@@ -130,7 +128,7 @@ ID `LIN-xxxx` и `Rank` стабильны и не перенумеровыва�
 
 <a id="d03"></a>
 
-**D03. Durable I/O и sync** — открыто 1 из 40. Модули: [src/persist/mod.rs](../src/persist/mod.rs), [src/ship.rs](../src/ship.rs), [tests/persist.rs](../tests/persist.rs). Контекст: [D01](#d01), [D02](#d02).
+**D03. Durable I/O и sync** — открыто 0 из 40. Модули: [src/persist/mod.rs](../src/persist/mod.rs), [src/ship.rs](../src/ship.rs), [tests/persist.rs](../tests/persist.rs). Контекст: [D01](#d01), [D02](#d02).
 
 <a id="d04"></a>
 
@@ -246,7 +244,7 @@ ID `LIN-xxxx` и `Rank` стабильны и не перенумеровыва�
 
 <a id="d32"></a>
 
-**D32. Cold storage и mmap** — открыто 2 из 40. Модули: [src/disk/mod.rs](../src/disk/mod.rs), [src/store/mod.rs](../src/store/mod.rs), [src/persist/mod.rs](../src/persist/mod.rs). Контекст: [D04](#d04), [D05](#d05).
+**D32. Cold storage и mmap** — открыто 1 из 40. Модули: [src/disk/mod.rs](../src/disk/mod.rs), [src/store/mod.rs](../src/store/mod.rs), [src/persist/mod.rs](../src/persist/mod.rs). Контекст: [D04](#d04), [D05](#d05).
 
 <a id="d33"></a>
 

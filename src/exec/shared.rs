@@ -102,6 +102,21 @@ impl WalSyncGroup {
         self.cv.notify_all();
     }
 
+    /// The WAL was cut back to its last durable byte after a failed sync, so every write
+    /// that was waiting for a sync is gone: nothing is pending any more and the failure no
+    /// longer applies. Without this, the next reader waits for those rolled-back writes and
+    /// gets the old sync error even after the fault has cleared.
+    pub(crate) fn note_rolled_back_to_durable(&self) {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while g.syncing {
+            g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+        g.synced_seq = g.written_seq;
+        g.last_error = None;
+        self.synced_seq.store(g.synced_seq, Ordering::Release);
+        self.cv.notify_all();
+    }
+
     /// Wait until no background `durable_sync` is mid-flight (called before log compaction).
     pub(crate) fn wait_idle(&self) {
         let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -404,6 +419,8 @@ impl SharedDb {
             .as_ref()
             .is_some_and(|p| p.log_bytes != durable_bytes);
         if !need_rollback {
+            // The log holds only durable bytes: nothing is waiting for a sync.
+            self.inner.sync_group.note_rolled_back_to_durable();
             return;
         }
         if let Some(p) = db.persist.as_mut() {
@@ -461,6 +478,7 @@ impl SharedDb {
         if let Ok(mut wg) = self.inner.cached_reader.write() {
             *wg = None;
         }
+        self.inner.sync_group.note_rolled_back_to_durable();
     }
 
     /// Attach or remove a pluggable [`crate::persist::FaultFs`] I/O fault shim on the underlying writer.
