@@ -343,9 +343,9 @@ pub(super) unsafe fn presence_mask8(values: &[f32]) -> u32 {
         }
         let weights = vld1q_u32([1u32, 2, 4, 8].as_ptr());
         let zero = vdupq_n_u32(0);
-        let lo = vaddvq_u32(vandq_u32(vmvnq_u32(vceqq_u32(a, zero)), weights));
-        let hi = vaddvq_u32(vandq_u32(vmvnq_u32(vceqq_u32(b, zero)), weights));
-        lo | (hi << 4)
+        let lo = vbicq_u32(weights, vceqq_u32(a, zero));
+        let hi = vbicq_u32(vshlq_n_u32::<4>(weights), vceqq_u32(b, zero));
+        vaddvq_u32(vorrq_u32(lo, hi))
     }
 }
 #[cfg(target_arch = "aarch64")]

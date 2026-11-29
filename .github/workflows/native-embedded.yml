@@ -2,7 +2,7 @@ name: Compare native embedded Rust clients
 
 on:
   push:
-    branches: [codex/qualify-wave4-main-sqlite]
+    branches: [codex/arm-wal-mask-reduction]
 
 permissions:
   contents: read
@@ -15,7 +15,7 @@ jobs:
   peers:
     strategy:
       matrix:
-        runner: [ubuntu-22.04, ubuntu-24.04-arm]
+        runner: [ubuntu-24.04-arm]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     env:
@@ -37,6 +37,7 @@ jobs:
             link=(-C link-arg=-Wl,-u,tc_malloc -C "link-arg=$RUNNER_TEMP/perftools/usr/lib/x86_64-linux-gnu/libtcmalloc_minimal.a" -C link-arg=-lstdc++)
           fi
           cargo rustc --no-default-features --locked --release -p lin-peer-worker --bin embedded-native -- "${link[@]}"
+          cargo test --locked --lib dictionary_
           export LIN_EXTRA_DIR="$RUNNER_TEMP"
           export LIN_BENCH_DICT=1
           lscpu > cpu.txt
