@@ -2,7 +2,7 @@ name: Refresh native peer benchmarks
 
 on:
   push:
-    branches: [codex/dense-projection-paired]
+    branches: [codex/parallel-projection-reuse]
 
 permissions:
   contents: read
@@ -45,7 +45,7 @@ jobs:
           mkdir "$RUNNER_TEMP/peer-results"
           lscpu > "$RUNNER_TEMP/peer-results/cpu.txt"
           cp target/release/lin-peer-worker "$RUNNER_TEMP/candidate"
-          git restore --source=99e53fd89 -- src/exec/mod.rs
+          git restore --source=95017c5b3 -- src/exec/mod.rs
           export LIN_TCMALLOC_ARCHIVE="$RUNNER_TEMP/perftools/usr/lib/x86_64-linux-gnu/libtcmalloc_minimal.a"
           scripts/build-linux-release.sh
           for rep in {1..6}; do
