@@ -3745,7 +3745,7 @@ fn partition_into(
                 }
                 for mut thread_batch in thread_batches {
                     for (col_i, col) in thread_batch.cols.drain(..).enumerate() {
-                        batch.cols[col_i].extend(col);
+                        batch.cols[col_i].extend_projected(col);
                     }
                 }
                 finish_batch(&mut batch, skip_n, explicit_take);

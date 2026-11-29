@@ -371,6 +371,15 @@ impl Column {
 
     #[inline]
     pub(crate) fn push_projected(&mut self, cell: &Cell) {
+        // Packed text decodes short values as SmallText. Preserve explicitly
+        // Arc-backed short strings, including their public serialization tag.
+        if matches!(cell, Cell::Text(value) if value.len() <= crate::store::InlineStr::MAX_LEN) {
+            if matches!(self, Column::Text { .. }) {
+                *self = Column::Cells(std::mem::take(self).into_cells());
+            }
+            self.push(cell.clone_for_borrow());
+            return;
+        }
         if let Column::Nulls { n: 0, cap } = self
             && let Some(text) = cell.text()
         {
@@ -386,6 +395,13 @@ impl Column {
             return;
         }
         self.push(cell.clone_for_borrow());
+    }
+
+    pub(crate) fn extend_projected(&mut self, chunk: Column) {
+        if matches!(self, Column::Text { .. }) && matches!(chunk, Column::Cells(_)) {
+            *self = Column::Cells(std::mem::take(self).into_cells());
+        }
+        self.extend(chunk);
     }
 
     pub fn push(&mut self, cell: Cell) {
@@ -4552,6 +4568,41 @@ mod tests {
 
     fn cells(col: &Column) -> Vec<Cell> {
         col.iter().collect()
+    }
+
+    #[test]
+    fn projected_short_text_retains_public_cell_tags_across_chunks() {
+        for split in 1..4 {
+            let source = [Cell::from_text("a"), Cell::Null, Cell::Text(Arc::from("b")), Cell::from_text("")];
+            let mut result = Column::new();
+            for part in [&source[..split], &source[split..]] {
+                let mut chunk = Column::with_capacity(part.len());
+                for cell in part {
+                    chunk.push_projected(cell);
+                }
+                result.extend_projected(chunk);
+            }
+            assert_eq!(serde_json::to_value(result.into_cells()).unwrap(), serde_json::to_value(source).unwrap());
+        }
+    }
+
+    #[test]
+    fn projected_text_chunks_preserve_nulls_and_mixed_values() {
+        let mut chunks = Vec::new();
+        let mut expected = Vec::new();
+        for last in [Cell::from_text(""), Cell::Int(42), Cell::Null] {
+            let mut column = Column::with_capacity(3);
+            for item in [Cell::from_text("длинный текст с пробелами"), Cell::Null, last] {
+                column.push_projected(&item);
+                expected.push(item);
+            }
+            chunks.push(column);
+        }
+        let mut result = Column::new();
+        for chunk in chunks {
+            result.extend(chunk);
+        }
+        assert_eq!(result.into_cells(), expected);
     }
 
     #[test]
