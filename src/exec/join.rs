@@ -3689,6 +3689,15 @@ fn partition_into(
                 .min(8)
                 .min(left_len.div_ceil(2048));
             if threads > 1 {
+                let hot_text = if name == "docs" && !need_filter && !self.store.has_deferred_doc_ops() {
+                    names.iter().map(|field| match field.as_str() {
+                        "id" => Some(self.store.docs_id.as_slice()),
+                        "title" => Some(self.store.docs_title.as_slice()),
+                        _ => None,
+                    }).collect::<Option<Vec<_>>>().filter(|columns| columns.iter().all(|col| col.len() == col_rows.len()))
+                } else {
+                    None
+                };
                 let chunk_size = left_len.div_ceil(threads);
                 let thread_batches: Vec<RecordBatch> = std::thread::scope(|scope| {
                     let mut handles = Vec::with_capacity(threads);
@@ -3701,6 +3710,7 @@ fn partition_into(
                         let source_ref = &source;
                         let names_ref = &names;
                         let names_arc_clone = names_arc.clone();
+                        let hot_text = hot_text.as_deref();
                         handles.push(scope.spawn(move || {
                             // With an exact selection the first chunk becomes the final
                             // output buffer when the partial columns are concatenated.
@@ -3709,6 +3719,24 @@ fn partition_into(
                             } else {
                                 c_end - c_start
                             };
+                            if let (Some(columns), JoinLeftSource::Idxs(indices)) = (hot_text, source_ref) {
+                                let selected = &indices[c_start..c_end];
+                                let mut cols = Vec::with_capacity(columns.len());
+                                for (field, values) in names_ref.iter().zip(columns) {
+                                    let mut slot = crate::store::row::FieldSlot::new(field);
+                                    let mut col = Column::new_text_with_capacity(capacity, 0);
+                                    for &idx in selected {
+                                        let Some(value) = values.get(idx) else { continue };
+                                        if value.is_empty() {
+                                            col.push_projected(slot.get(&col_rows[idx]).unwrap_or(&Cell::Null));
+                                        } else {
+                                            col.push_projected_str(value);
+                                        }
+                                    }
+                                    cols.push(col);
+                                }
+                                return RecordBatch { names: names_arc_clone, cols };
+                            }
                             let mut local_batch = RecordBatch::with_capacity(names_arc_clone, capacity);
                             let mut slots = filter.map(super::eval::PredSlots::new);
                             let mut proj_slots: Vec<crate::store::row::FieldSlot<'_>> = names_ref
