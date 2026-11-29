@@ -172,3 +172,22 @@ Lin восстанавливает также хеш и эмбеддинг. SQLi
 | Neoverse-N2 | ordinary | 10000 | 7.954 | 2.881 | 2.263 | 17.843 | -7.381 |
 
 [Исходные измерения фаз](https://github.com/themoretheless/lin/actions/runs/46202520254).
+
+### Парные проверки короткой словарной записи
+
+Медиана разницы полного времени INSERT в миллисекундах. Отрицательное значение означает преимущество кандидата. Каждый размер проверен в 24 сериях с чередованием порядка трёх запусков. Клиент Rust и встроенный движок работали в одном процессе на указанном Linux-раннере.
+
+| Кандидат и прогон | CPU | Строк | Кандидат − контрольный Lin | Кандидат − SQLite WAL/FULL | Победы над контролем | Победы над SQLite |
+|---|---|---:|---:|---:|---:|---:|
+| [128 строк в порции WAL](https://github.com/themoretheless/lin/actions/runs/46202967782) | AMD EPYC 9V74 80-Core Processor | 1000 | -0.004 | +0.045 | 13/24 | 8/24 |
+| [128 строк в порции WAL](https://github.com/themoretheless/lin/actions/runs/46202967782) | AMD EPYC 9V74 80-Core Processor | 10000 | -0.003 | -10.643 | 12/24 | 19/24 |
+| [128 строк в порции WAL](https://github.com/themoretheless/lin/actions/runs/46202967782) | Neoverse-N2 | 1000 | +0.071 | +0.185 | 10/24 | 4/24 |
+| [128 строк в порции WAL](https://github.com/themoretheless/lin/actions/runs/46202967782) | Neoverse-N2 | 10000 | +0.073 | -10.404 | 12/24 | 24/24 |
+| [Повторное использование текста, первая ревизия](https://github.com/themoretheless/lin/actions/runs/46203670001) | AMD EPYC 9V74 80-Core Processor | 1000 | +0.009 | -0.115 | 11/24 | 22/24 |
+| [Повторное использование текста, первая ревизия](https://github.com/themoretheless/lin/actions/runs/46203670001) | AMD EPYC 9V74 80-Core Processor | 10000 | +0.013 | -10.355 | 11/24 | 24/24 |
+| [Повторное использование текста, первая ревизия](https://github.com/themoretheless/lin/actions/runs/46203670001) | Neoverse-N2 | 1000 | -0.055 | +0.190 | 16/24 | 3/24 |
+| [Повторное использование текста, первая ревизия](https://github.com/themoretheless/lin/actions/runs/46203670001) | Neoverse-N2 | 10000 | -0.463 | -7.002 | 18/24 | 24/24 |
+| [Повторное использование текста, финальная ревизия](https://github.com/themoretheless/lin/actions/runs/46203682891) | AMD EPYC 7763 64-Core Processor | 1000 | +0.015 | -0.070 | 11/24 | 18/24 |
+| [Повторное использование текста, финальная ревизия](https://github.com/themoretheless/lin/actions/runs/46203682891) | AMD EPYC 7763 64-Core Processor | 10000 | -0.046 | -10.205 | 13/24 | 24/24 |
+| [Повторное использование текста, финальная ревизия](https://github.com/themoretheless/lin/actions/runs/46203682891) | Neoverse-N2 | 1000 | -0.005 | +0.246 | 12/24 | 3/24 |
+| [Повторное использование текста, финальная ревизия](https://github.com/themoretheless/lin/actions/runs/46203682891) | Neoverse-N2 | 10000 | +0.075 | -10.160 | 11/24 | 24/24 |
