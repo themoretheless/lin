@@ -2,7 +2,7 @@ name: Compare native embedded Rust clients
 
 on:
   push:
-    branches: [codex/qualify-disordered-keys]
+    branches: [codex/retain-ordered-prefix]
 
 permissions:
   contents: read
@@ -43,7 +43,7 @@ jobs:
           cargo rustc --no-default-features --locked --release -p lin-peer-worker --bin embedded-native -- "${link[@]}"
           export LIN_EXTRA_DIR="$RUNNER_TEMP"
           export LIN_BENCH_DICT=1
-          for order in shuffled late; do
+          for order in ordered shuffled late; do
             export LIN_BENCH_KEY_ORDER="$order"
             for n in 1000 10000; do
               for worker in control embedded-native; do
