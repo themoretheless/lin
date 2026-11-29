@@ -2,6 +2,8 @@ use crate::ast::*;
 use crate::catalog::Catalog;
 use crate::check;
 use crate::error::Error;
+#[allow(unused_imports)]
+pub use crate::stats::{PlanMemoryEstimate, estimate_plan_retained_bytes};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Backend {

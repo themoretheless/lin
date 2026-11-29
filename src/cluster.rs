@@ -1932,7 +1932,7 @@ impl ShardRouter {
                         specs,
                         by,
                         &sum_flags,
-                        self.quotas.max_aggregate_bytes,
+                        self.quotas.effective_aggregate_bytes(),
                     )?;
                     merged =
                         apply_coordinator_post_steps(merged, post_steps, now, &self.quotas)?;
@@ -2075,7 +2075,7 @@ impl ShardRouter {
                         *is_max,
                         order,
                         by,
-                        self.quotas.max_aggregate_bytes,
+                        self.quotas.effective_aggregate_bytes(),
                     )?;
                     let rows =
                         apply_coordinator_post_steps(winners, post_steps, now, &self.quotas)?;
@@ -2258,7 +2258,7 @@ impl ShardRouter {
             specs,
             by_keys,
             sum_flags,
-            self.quotas.max_aggregate_bytes,
+            self.quotas.effective_aggregate_bytes(),
         )?;
         if let Some(fname) = coerce_float_field {
             for r in &mut merged {

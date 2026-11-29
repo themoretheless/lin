@@ -1450,7 +1450,7 @@ impl Db {
         let Some(eng) = self.store.disk_engine_read() else {
             return Ok(None);
         };
-        let max_bytes = self.quotas.max_aggregate_bytes;
+        let max_bytes = self.quotas.effective_aggregate_bytes();
         let spill = self.quotas.spill_enabled;
 
         // Fast path 1: Ungrouped & unfiltered total count -> O(1) segment + memtable count
@@ -1746,10 +1746,10 @@ impl Db {
                     return Ok(Vec::new());
                 }
                 let state_bytes = value.len().saturating_add(32).saturating_add(64);
-                if state_bytes > self.quotas.max_aggregate_bytes {
-                    return Err(Error::runtime(format!(
-                        "aggregate state bytes {state_bytes} exceeds max_aggregate_bytes quota {}",
-                        self.quotas.max_aggregate_bytes
+                let eff_max = self.quotas.effective_aggregate_bytes();
+                if state_bytes > eff_max {
+                    return Err(Error::resource_limit(format!(
+                        "aggregate state bytes {state_bytes} exceeds max_aggregate_bytes quota {eff_max}"
                     )));
                 }
                 return Ok(vec![count_row(&by.as_str(), value, n as i64)]);
@@ -1757,7 +1757,7 @@ impl Db {
         }
         // 1. SoA paths for orders
         if plan.collection == "orders" && self.store.orders_soa_ready() {
-            let max_bytes = self.quotas.max_aggregate_bytes;
+            let max_bytes = self.quotas.effective_aggregate_bytes();
             match &plan.kind {
                 AggKind::Count { by: Some(by_field) }
                     if by_field.leaf() == Some("user_id") && plan.filter.is_none() =>
@@ -2037,7 +2037,7 @@ impl Db {
                     .iter()
                     .map(|(arc, _)| (if arc.len() <= 22 { 16 } else { arc.len() + 32 }) + 64)
                     .sum();
-                if state_bytes <= self.quotas.max_aggregate_bytes {
+                if state_bytes <= self.quotas.effective_aggregate_bytes() {
                     let cell_entries: Vec<(Cell, i64)> = entries
                         .into_iter()
                         .map(|(arc, count)| (Cell::Text(arc), count))
@@ -2075,7 +2075,7 @@ impl Db {
                                 _ => 16 + 64,
                             })
                             .sum();
-                        if state_bytes <= self.quotas.max_aggregate_bytes {
+                        if state_bytes <= self.quotas.effective_aggregate_bytes() {
                             return Ok(count_cell_map_to_rows(&by_field.as_str(), map));
                         }
                     }
@@ -2112,7 +2112,7 @@ impl Db {
                                 _ => 16 + 64,
                             })
                             .sum();
-                        if state_bytes <= self.quotas.max_aggregate_bytes {
+                        if state_bytes <= self.quotas.effective_aggregate_bytes() {
                             entries.sort_unstable_by(|(a, _), (b, _)| cmp_sort(a, b));
                             return Ok(pair_entries_to_rows(
                                 &by_field.as_str(),
@@ -2208,7 +2208,7 @@ impl Db {
         // 4. Generic fallback: iterate `&[Row]` without cloning!
         let col = self.store.collection(&plan.collection);
         let filter = plan.filter.as_ref();
-        let max_bytes = self.quotas.max_aggregate_bytes;
+        let max_bytes = self.quotas.effective_aggregate_bytes();
         let spill = self.quotas.spill_enabled;
         match &plan.kind {
             AggKind::Count { by } => {
@@ -2543,7 +2543,7 @@ impl Db {
         }
 
         let sum_f64_flags = sum_f64_flags_for(self.catalog.collections.get(name), specs);
-        let max_bytes = self.quotas.max_aggregate_bytes;
+        let max_bytes = self.quotas.effective_aggregate_bytes();
         let mut rows = if self.store.is_disk_backed(name)
             && let Some(eng) = self.store.disk_engine_read()
         {
@@ -4661,7 +4661,7 @@ pub(crate) fn eval_partial_summarize_on_reader(
     let store = &reader.inner.store;
     let col_def = reader.inner.catalog.collections.get(collection);
     let sum_flags = sum_f64_flags_for(col_def, specs);
-    let max_bytes = reader.inner.quotas.max_aggregate_bytes;
+    let max_bytes = reader.inner.quotas.effective_aggregate_bytes();
     let state = if store.is_disk_backed(collection) {
         let tier = store
             .disk
@@ -4793,7 +4793,15 @@ pub(crate) fn apply_coordinator_post_steps(
             }
             Step::Summarize { specs, by } => {
                 let flags = vec![false; specs.len()];
-                rows = agg_summarize(&rows, None, now, specs, by, &flags, quotas.max_aggregate_bytes)?;
+                rows = agg_summarize(
+                    &rows,
+                    None,
+                    now,
+                    specs,
+                    by,
+                    &flags,
+                    quotas.effective_aggregate_bytes(),
+                )?;
             }
             Step::ArgExtremum { is_max, order, by } => {
                 rows = agg_arg_extremum(
@@ -4803,7 +4811,7 @@ pub(crate) fn apply_coordinator_post_steps(
                     *is_max,
                     order,
                     by,
-                    quotas.max_aggregate_bytes,
+                    quotas.effective_aggregate_bytes(),
                 )?;
             }
             Step::Count { by } => {
@@ -4811,7 +4819,7 @@ pub(crate) fn apply_coordinator_post_steps(
                     Some(f) => agg_count(
                         &rows,
                         f,
-                        quotas.max_aggregate_bytes,
+                        quotas.effective_aggregate_bytes(),
                         quotas.spill_enabled,
                     )?,
                     None => vec![hits_row(rows.len() as i64)],
@@ -4822,7 +4830,7 @@ pub(crate) fn apply_coordinator_post_steps(
                     &rows,
                     field,
                     by.as_ref(),
-                    quotas.max_aggregate_bytes,
+                    quotas.effective_aggregate_bytes(),
                     quotas.spill_enabled,
                 )?;
             }
@@ -4831,7 +4839,7 @@ pub(crate) fn apply_coordinator_post_steps(
                     &rows,
                     field,
                     by.as_ref(),
-                    quotas.max_aggregate_bytes,
+                    quotas.effective_aggregate_bytes(),
                     quotas.spill_enabled,
                 )?;
             }
@@ -4840,7 +4848,7 @@ pub(crate) fn apply_coordinator_post_steps(
                     &rows,
                     field,
                     by.as_ref(),
-                    quotas.max_aggregate_bytes,
+                    quotas.effective_aggregate_bytes(),
                     quotas.spill_enabled,
                 )?;
             }
@@ -4849,7 +4857,7 @@ pub(crate) fn apply_coordinator_post_steps(
                     &rows,
                     field,
                     by.as_ref(),
-                    quotas.max_aggregate_bytes,
+                    quotas.effective_aggregate_bytes(),
                     quotas.spill_enabled,
                 )?;
             }
@@ -4929,7 +4937,7 @@ pub(crate) fn eval_partial_summarize_query_on_reader(
         specs,
         by,
         &sum_flags,
-        reader.inner.quotas.max_aggregate_bytes,
+        reader.inner.quotas.effective_aggregate_bytes(),
     )?;
     encode_partial_groups(&state)
 }
