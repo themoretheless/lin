@@ -2219,6 +2219,47 @@ fn check_batch_unique_rows(
     docs_by_uri: &FxHashMap<Arc<str>, usize>,
     col_len: usize,
 ) -> Result<bool, Error> {
+    // An ordered prefix contains no duplicate keys. For a short remaining
+    // suffix, probe that prefix by binary search and hash only the suffix.
+    let mut prefix = 0;
+    if col_len == 0 && existing_ids.is_none() {
+        let mut previous_id = None;
+        let mut previous_uri = None;
+        for row in rows {
+            let cells = row.cells_slice();
+            let text = |slot| cells.get(slot).and_then(Cell::text);
+            let Some(id) = text(id_slot) else { break };
+            let key = (id.len(), id);
+            if id.is_empty() || previous_id.is_some_and(|prev| prev >= key)
+                || hash_slot_opt.is_some_and(|slot| text(slot).is_none())
+            {
+                break;
+            }
+            previous_id = Some(key);
+            if let Some(slot) = uri_slot_opt {
+                let Some(uri) = text(slot) else { break };
+                let key = (uri.len(), uri);
+                if previous_uri.is_some_and(|prev| prev >= key) {
+                    break;
+                }
+                previous_uri = Some(key);
+            }
+            prefix += 1;
+        }
+        if prefix == rows.len() {
+            return Ok(true);
+        }
+        if (rows.len() - prefix).saturating_mul(prefix.checked_ilog2().unwrap_or(0) as usize + 1) > prefix {
+            prefix = 0;
+        }
+    }
+    let (ordered, rows) = rows.split_at(prefix);
+    let in_prefix = |slot: usize, value: &str| {
+        !ordered.is_empty() && ordered.binary_search_by(|row| {
+            let text = row.cells_slice()[slot].text().expect("validated ordered prefix");
+            (text.len(), text).cmp(&(value.len(), value))
+        }).is_ok()
+    };
     BATCH_DEDUP_SETS.with(|cell| {
         let mut clear_guard = DedupSetsClearGuard {
             guard: cell.borrow_mut(),
@@ -2247,7 +2288,7 @@ fn check_batch_unique_rows(
                 // SAFETY: `clear_guard` clears `batch_ids` and `batch_uris` before `rows`
                 // can go out of scope, even on panic/unwind.
                 let id_static: &'static str = unsafe { std::mem::transmute(id) };
-                if !batch_ids.insert(id_static)
+                if in_prefix(id_slot, id) || !batch_ids.insert(id_static)
                     || existing_ids.is_some_and(|m| m.get(id).is_some_and(|&i| i < col_len))
                 {
                     res = Err(Error::runtime(format!("duplicate id: {id}")));
@@ -2260,7 +2301,7 @@ fn check_batch_unique_rows(
             if let Some(u_pos) = uri_slot_opt {
                 if let Some(uri) = cells.get(u_pos).and_then(Cell::text) {
                     let uri_static: &'static str = unsafe { std::mem::transmute(uri) };
-                    if !batch_uris.insert(uri_static)
+                    if in_prefix(u_pos, uri) || !batch_uris.insert(uri_static)
                         || (col_len > 0 && docs_by_uri.get(uri).is_some_and(|&i| i < col_len))
                     {
                         res = Err(Error::runtime(format!("duplicate uri: {uri}")));
