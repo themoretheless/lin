@@ -3625,6 +3625,29 @@ fn partition_into(
             raw_left_len
         };
         if !need_filter
+            && name == "docs"
+            && !self.store.has_deferred_doc_ops()
+            && let JoinLeftSource::Idxs(indices) = &source
+            && self.store.docs_id.len() == col_rows.len()
+            && self.store.docs_title.len() == col_rows.len()
+            && names.iter().all(|field| matches!(field.as_str(), "id" | "title"))
+        {
+            let selected = &indices[skip_n.min(left_len)..left_len];
+            let mut cols = Vec::with_capacity(names.len());
+            for field in &names {
+                let values = if field == "id" { &self.store.docs_id } else { &self.store.docs_title };
+                // Empty hot strings also represent missing or non-text cells. In those
+                // cases the ordinary projection preserves the original value.
+                if !selected.iter().all(|&i| values.get(i).is_some_and(|v| !v.is_empty())) {
+                    break;
+                }
+                cols.push(Column::from_strs(selected.iter().map(|&i| Some(values[i].as_ref()))));
+            }
+            if cols.len() == names.len() {
+                return Some(RecordBatch { names: names_arc, cols });
+            }
+        }
+        if !need_filter
             && let Some(mirror) = self.get_or_build_mirror(name)
         {
             let prefix_idxs: Option<Vec<usize>> = match (&source, max_needed) {
