@@ -1,0 +1,64 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "lin-py"
+version = "0.7.1"
+description = "Native Python ctypes bindings and cross-platform wheel packaging for the Lin local pipe database"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Lin Maintainers" }]
+keywords = ["database", "embedded", "pipe-query", "analytics", "lin"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Rust",
+    "Topic :: Database :: Database Engines/Servers",
+]
+
+[tool.maturin]
+bindings = "cffi"
+manifest-path = "../lin-ffi/Cargo.toml"
+python-source = "."
+module-name = "lin_py"
+compatibility = "manylinux_2_28"
+strip = true
+
+[tool.cibuildwheel]
+build = ["cp310-*", "cp311-*", "cp312-*", "cp313-*"]
+skip = ["*-win32", "*-manylinux_i686", "*-musllinux_i686", "pp*"]
+build-frontend = "build"
+test-command = "python -m unittest discover -s {project}/tests"
+
+[tool.cibuildwheel.linux]
+archs = ["x86_64", "aarch64"]
+manylinux-x86_64-image = "manylinux_2_28"
+manylinux-aarch64-image = "manylinux_2_28"
+musllinux-x86_64-image = "musllinux_1_2"
+
+[tool.cibuildwheel.macos]
+archs = ["arm64", "x86_64"]
+environment = { MACOSX_DEPLOYMENT_TARGET = "11.0" }
+
+[tool.cibuildwheel.windows]
+archs = ["AMD64"]
+
+[tool.lin_wheel_matrix]
+python_versions = ["3.10", "3.11", "3.12", "3.13"]
+platforms = [
+    "manylinux_2_28_x86_64",
+    "manylinux_2_28_aarch64",
+    "musllinux_1_2_x86_64",
+    "macosx_11_0_arm64",
+    "macosx_10_12_x86_64",
+    "win_amd64",
+]
