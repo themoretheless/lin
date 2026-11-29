@@ -3709,6 +3709,29 @@ fn partition_into(
                             } else {
                                 c_end - c_start
                             };
+                            if !need_filter
+                                && let JoinLeftSource::Idxs(indices) = source_ref
+                                && let [first, second] = names_ref.as_slice()
+                                && let Some(row) = col_rows.get(indices[c_start])
+                                && row.get(first.as_str()).and_then(Cell::text).is_some()
+                                && row.get(second.as_str()).and_then(Cell::text).is_some()
+                            {
+                                // With a leading text cell each column already uses Cells.
+                                // Write into its final representation for the whole chunk.
+                                let mut first_slot = crate::store::row::FieldSlot::new(first);
+                                let mut second_slot = crate::store::row::FieldSlot::new(second);
+                                let mut a = Vec::with_capacity(capacity);
+                                let mut b = Vec::with_capacity(capacity);
+                                for &index in &indices[c_start..c_end] {
+                                    let Some(row) = col_rows.get(index) else { continue };
+                                    a.push(first_slot.get(row).map(Cell::clone_for_borrow).unwrap_or(Cell::Null));
+                                    b.push(second_slot.get(row).map(Cell::clone_for_borrow).unwrap_or(Cell::Null));
+                                }
+                                return RecordBatch {
+                                    names: names_arc_clone,
+                                    cols: vec![Column::Cells(a), Column::Cells(b)],
+                                };
+                            }
                             let mut local_batch = RecordBatch::with_capacity(names_arc_clone, capacity);
                             let mut slots = filter.map(super::eval::PredSlots::new);
                             let mut proj_slots: Vec<crate::store::row::FieldSlot<'_>> = names_ref
