@@ -2514,23 +2514,39 @@ pub(crate) fn build_batch_insert_rows(
                 handles.into_iter().map(|h| h.join().unwrap()).collect()
             });
             #[cfg(target_arch = "aarch64")]
-            let chunks: Vec<Vec<Row>> = std::thread::scope(|scope| {
+            let start_clock = std::time::Instant::now();
+            #[cfg(target_arch = "aarch64")]
+            let timed_build = |start, end| {
+                let enter = start_clock.elapsed().as_nanos();
+                let rows = build_range(start, end);
+                let leave = start_clock.elapsed().as_nanos();
+                (rows, (start, end, enter, leave))
+            };
+            #[cfg(target_arch = "aarch64")]
+            let (chunks, stamps): (Vec<_>, Vec<_>) = std::thread::scope(|scope| {
                 let worker_chunk = n / (threads + 1);
                 let last_start = worker_chunk * (threads - 1);
                 let mut handles = Vec::with_capacity(threads - 1);
                 for start in (0..last_start).step_by(worker_chunk) {
-                    handles.push(scope.spawn(move || build_range(start, start + worker_chunk)));
+                    let build = &timed_build;
+                    handles.push(scope.spawn(move || build(start, start + worker_chunk)));
                 }
-                let last = build_range(last_start, n);
-                handles
-                    .into_iter()
-                    .map(|h| h.join().unwrap())
-                    .chain(std::iter::once(last))
-                    .collect()
+                let last = timed_build(last_start, n);
+                handles.into_iter().map(|h| h.join().unwrap()).chain(std::iter::once(last)).unzip()
             });
+            #[cfg(target_arch = "aarch64")]
+            let joined = start_clock.elapsed().as_nanos();
             let mut out = Vec::with_capacity(n);
             for chunk in chunks {
                 out.extend(chunk);
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                let assembled = start_clock.elapsed().as_nanos();
+                for (start, end, enter, leave) in stamps {
+                    eprintln!("worker {start} {end} {enter} {leave}");
+                }
+                eprintln!("assembly {joined} {assembled}");
             }
             out
         } else {

@@ -22,6 +22,11 @@ for i in range(24):
             syncs = [int(ns) for label, ns, *rest in phases if label == "sync"]
             assert len(checks) == 1 and syncs, phases
             _, prepare, insert = lines[end].split()
-            results.append(dict(block=i, rows=size, order=order, unique_ns=checks[0],
+            ranges = [list(map(int, line[1:])) for line in phases if line[0] == "worker"]
+            assembly, = [list(map(int, line[1:])) for line in phases if line[0] == "assembly"]
+            assert ranges[0][0] == 0 and ranges[-1][1] == size
+            assert all(a[1] == b[0] for a,b in zip(ranges, ranges[1:]))
+            assert all(start <= end <= assembly[0] for _,_,start,end in ranges)
+            results.append(dict(ranges=ranges, assembly=assembly, block=i, rows=size, order=order, unique_ns=checks[0],
                                 sync_ns=syncs, prepare_ns=int(prepare), insert_ns=int(insert)))
 Path("unique-results.json").write_text(json.dumps(results))
