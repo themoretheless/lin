@@ -5,12 +5,12 @@ edition = "2024"
 rust-version = "1.88"
 publish = false
 
+[features]
+default = ["duckdb-client"]
+duckdb-client = ["dep:duckdb"]
+
 [dependencies]
 lin = { path = "../.." }
 serde_json = "1.0.151"
-postgres = "0.19"
-tiberius = { version = "0.12", default-features = false, features = ["tds73", "rustls"] }
-tokio = { version = "1", features = ["net", "rt"] }
-tokio-util = { version = "0.7", features = ["compat"] }
-mysql = "25"
-mongodb = { version = "3", features = ["sync"] }
+duckdb = { optional = true, version = "1.10505.0", features = ["bundled"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
