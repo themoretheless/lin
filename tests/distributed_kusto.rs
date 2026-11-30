@@ -175,6 +175,7 @@ fn server_group_commit_auth_tls_workload_and_concurrent_readers() {
         workload_groups: wgs,
         default_workload_group: WorkloadGroup::default(),
         io_timeout: Duration::from_secs(10),
+        ..ServerConfig::default()
     };
 
     let authed_client_opts = ClientOpts {
@@ -1064,6 +1065,7 @@ fn remote_cold_tier_lazy_lru_corruption_fs_and_http_s3_sigv4() {
             path_style: true,
             ca_pem: None,
             timeout: Duration::from_secs(5),
+            max_response_bytes: 4 * 1024 * 1024 * 1024,
         })
         .expect("init S3HttpObjectStore"),
     );

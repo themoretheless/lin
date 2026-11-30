@@ -1761,7 +1761,12 @@ impl Db {
                 .catalog
                 .collection(collection)
                 .is_some_and(|c| c.has_extended_validation(&self.catalog));
-        if has_ext_checks {
+        // With extended checks, patch every matched row once, up front on the pristine
+        // state; the loop below then applies exactly those validated rows. Positions in
+        // `idxs` stay untouched until their own iteration, and both the guard check and
+        // the patch are pure functions of the before-row, so a second patch on the
+        // write path could only repeat this one.
+        let mut candidates = if has_ext_checks {
             let mut candidates = Vec::with_capacity(idxs.len());
             for &i in &idxs {
                 let before_ref = &self.store.collection(collection)[i];
@@ -1796,10 +1801,15 @@ impl Db {
                     now,
                 )?;
             }
-        }
+            candidates.into_iter()
+        } else {
+            Vec::new().into_iter()
+        };
 
         for i in idxs {
-            let updated = {
+            let updated = if has_ext_checks {
+                candidates.next().expect("one patched candidate per position")
+            } else {
                 let before_ref = &self.store.collection(collection)[i];
                 if has_guards {
                     self.check_row_update_guards(collection, before_ref, &record.fields, now)?;

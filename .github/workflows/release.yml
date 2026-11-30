@@ -74,6 +74,13 @@ jobs:
         with:
           tag: ${{ steps.package.outputs.tag }}
 
+      - name: Build and verify Linux + WASM + Python + C ABI release artifacts before tagging
+        run: |
+          set -euo pipefail
+          rustup target add wasm32-unknown-unknown
+          bash scripts/package-release-artifacts.sh target/release-dist
+          cargo test --locked --test bindings_packaging_qualification --test packaging_ci_qualification
+
       - name: Create tag and GitHub Release
         uses: themoretheless/.github/.github/actions/create-github-release@a6c40a906bc786a3668362d270ca95212b5bffce # v1
         with:
@@ -82,13 +89,11 @@ jobs:
           tag-exists: ${{ steps.tag.outputs.exists }}
           github-token: ${{ github.token }}
 
-      - name: Build and attach Linux + WASM + Python + C ABI release artifacts
+      - name: Attach verified release artifacts
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          rustup target add wasm32-unknown-unknown
-          bash scripts/package-release-artifacts.sh target/release-dist
           gh release upload "${{ steps.package.outputs.tag }}" \
             target/release-dist/*.tar.gz \
             target/release-dist/*.whl \

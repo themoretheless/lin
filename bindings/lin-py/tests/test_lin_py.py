@@ -164,6 +164,26 @@ class TestLinPyBindings(unittest.TestCase):
             with self.assertRaises(ValueError):
                 verify_wheel(tampered)
 
+    def test_thread_lock_concurrent_access_and_toml_fallback(self) -> None:
+        import concurrent.futures
+        from lin_py.wheel_builder import _parse_simple_toml, default_host_platform_tag
+
+        parsed = _parse_simple_toml(
+            (PROJECT_DIR / "pyproject.toml").read_text(encoding="utf-8")
+        )
+        self.assertEqual(parsed["project"]["name"], "lin-py")
+        self.assertEqual(parsed["project"]["version"], "1.0.0")
+        self.assertTrue(default_host_platform_tag())
+
+        with LinDb.open_memory() as db:
+            db.execute("col items { n: i64 }")
+            db.execute("insert items { n: 7 }")
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                futs = [pool.submit(db.query, "items | { n }") for _ in range(16)]
+                for f in futs:
+                    self.assertEqual(f.result(), [{"n": 7}])
+        self.assertTrue(db.closed)
+
 
 if __name__ == "__main__":
     unittest.main()

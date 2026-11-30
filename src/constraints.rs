@@ -54,6 +54,30 @@ pub struct CheckConstraint {
     pub pred: Pred,
 }
 
+impl Serialize for CheckConstraint {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct CheckWire<'a> {
+            expr_src: &'a str,
+        }
+        CheckWire {
+            expr_src: &self.expr_src,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for CheckConstraint {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct CheckWire {
+            expr_src: String,
+        }
+        let w = CheckWire::deserialize(deserializer)?;
+        CheckConstraint::compile(w.expr_src).map_err(serde::de::Error::custom)
+    }
+}
+
 impl CheckConstraint {
     /// Parse and compile a declarative predicate expression via [`crate::parse_pred`].
     pub fn compile(expr_src: impl Into<String>) -> Result<Self, Error> {
@@ -128,8 +152,91 @@ pub enum ConstraintKind {
     },
 }
 
+#[derive(Serialize, Deserialize)]
+enum ConstraintKindWire {
+    Unique {
+        fields: Vec<String>,
+        null_distinctness: NullDistinctness,
+        #[serde(default)]
+        partial_pred_src: Option<String>,
+    },
+    Check(CheckConstraint),
+    NotNull {
+        field: String,
+    },
+    ForeignKey {
+        field: String,
+        ref_collection: String,
+        ref_field: String,
+    },
+}
+
+impl Serialize for ConstraintKind {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            ConstraintKind::Unique {
+                fields,
+                null_distinctness,
+                partial_pred,
+            } => ConstraintKindWire::Unique {
+                fields: fields.clone(),
+                null_distinctness: *null_distinctness,
+                partial_pred_src: partial_pred.as_ref().map(ToString::to_string),
+            }
+            .serialize(serializer),
+            ConstraintKind::Check(chk) => ConstraintKindWire::Check(chk.clone()).serialize(serializer),
+            ConstraintKind::NotNull { field } => ConstraintKindWire::NotNull {
+                field: field.clone(),
+            }
+            .serialize(serializer),
+            ConstraintKind::ForeignKey {
+                field,
+                ref_collection,
+                ref_field,
+            } => ConstraintKindWire::ForeignKey {
+                field: field.clone(),
+                ref_collection: ref_collection.clone(),
+                ref_field: ref_field.clone(),
+            }
+            .serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ConstraintKind {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match ConstraintKindWire::deserialize(deserializer)? {
+            ConstraintKindWire::Unique {
+                fields,
+                null_distinctness,
+                partial_pred_src,
+            } => {
+                let partial_pred = partial_pred_src
+                    .map(|s| crate::parse_pred(&s).map_err(serde::de::Error::custom))
+                    .transpose()?;
+                Ok(ConstraintKind::Unique {
+                    fields,
+                    null_distinctness,
+                    partial_pred,
+                })
+            }
+            ConstraintKindWire::Check(chk) => Ok(ConstraintKind::Check(chk)),
+            ConstraintKindWire::NotNull { field } => Ok(ConstraintKind::NotNull { field }),
+            ConstraintKindWire::ForeignKey {
+                field,
+                ref_collection,
+                ref_field,
+            } => Ok(ConstraintKind::ForeignKey {
+                field,
+                ref_collection,
+                ref_field,
+            }),
+        }
+    }
+}
+
 /// Named schema constraint attached to a collection in [`Catalog`] (`LIN-0421`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NamedConstraint {
     pub name: String,
     pub collection: String,
@@ -1116,14 +1223,11 @@ impl StagedConstraintMigration {
                 "mark_validated requires Immediate or Deferred target mode",
             ));
         }
-        // Catch up if any rows were appended or if validation has not yet run!
-        let total_rows = db.store.collection(&self.collection).len();
-        if self.observed_gen != Some(db.r#gen()) && self.cursor > 0 {
-            // Concurrent writes happened since chunk 0: re-verify any tail or full state if needed.
-            if self.cursor > total_rows {
-                self.reset_validation();
-            }
+        // Catch up if any rows were appended or if concurrent writes invalidated an earlier scan.
+        if self.observed_gen.is_some() && self.observed_gen != Some(db.r#gen()) {
+            self.reset_validation();
         }
+        let total_rows = db.store.collection(&self.collection).len();
         while self.cursor < total_rows || self.observed_gen.is_none() {
             let step = (total_rows.saturating_sub(self.cursor)).max(1);
             let receipt = self.validate_chunk(db, step)?;
@@ -1147,20 +1251,22 @@ impl StagedConstraintMigration {
             .with_constraint(self.constraint_name.clone()));
         }
 
-        let c = db
-            .catalog
-            .constraints
-            .get_mut(&self.constraint_name)
-            .ok_or_else(|| {
-                Error::not_found(format!(
-                    "staged constraint `{}` not found in catalog",
-                    self.constraint_name
-                ))
-            })?;
-        c.validated = true;
-        c.mode = target_mode;
-        db.catalog.refresh_hash();
-        db.clear_plan_cache();
+        let updated = {
+            let c = db
+                .catalog
+                .constraints
+                .get_mut(&self.constraint_name)
+                .ok_or_else(|| {
+                    Error::not_found(format!(
+                        "staged constraint `{}` not found in catalog",
+                        self.constraint_name
+                    ))
+                })?;
+            c.validated = true;
+            c.mode = target_mode;
+            c.clone()
+        };
+        db.persist_schema_constraint(updated)?;
         self.phase = StagedConstraintPhase::Validated;
 
         Ok(ValidationProgressReceipt {

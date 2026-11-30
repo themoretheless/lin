@@ -1559,6 +1559,156 @@ mod preencoded_insert_tests {
         follower.close().unwrap();
     }
 
+    /// Regression: the chunked-commit error path (`durable_commit_batch_or_chunks`) must
+    /// truncate the WAL *durably* via `truncate_log_with_sync`. The old code used a bare
+    /// `set_len` without fsync, so a crash could lose the rollback itself and resurrect a
+    /// torn prefix of a batch the caller was told had failed. The injected partial append
+    /// leaves real garbage bytes past the saved length, so the rollback truncate must
+    /// actually run (and fsync), which shows up as a successful `SyncData` on the WAL
+    /// after the injected failure in the [`FaultFs`] operation log.
+    #[test]
+    fn durable_commit_batch_or_chunks_rollback_truncates_wal_durably() {
+        use crate::persist::{FaultErrorKind, FaultFs, FaultOp, FaultRule};
+        let dir = Temp(std::env::temp_dir().join(format!(
+            "lin-chunkrb-{}-{}",
+            std::process::id(),
+            SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        )));
+        let fs = FaultFs::new();
+        let _guard = FaultFs::attach_dir(&dir.0, &fs);
+        let mut db = Db::open(&dir.0).unwrap(); // SyncMode::Full
+        db.run(r#"insert docs { id: "base", uri: "s://base", title: "Base", body: "base" }"#)
+            .unwrap();
+        let base_gen = db.r#gen();
+
+        // One oversized frame (> the 8 MiB single-frame cap) exercises the chunking path;
+        // the injected partial append writes 64 real bytes past the saved length and fails.
+        let big_body = "x".repeat(9 * 1024 * 1024);
+        let record = Record {
+            fields: vec![
+                ("id".into(), Value::String("big-1".into())),
+                ("uri".into(), Value::String("s://big-1".into())),
+                ("title".into(), Value::String("Big".into())),
+                ("body".into(), Value::String(big_body.into())),
+            ],
+        };
+        let pack = crate::persist::Pack::Insert {
+            collection: "docs".to_string(),
+            row: record_row(&record, 0),
+            edges: Vec::new(),
+        };
+        fs.clear_operation_log();
+        fs.add_rule(FaultRule::once(
+            FaultOp::Append,
+            FaultErrorKind::PartialWrite(64),
+        ));
+        let err = db
+            .durable_commit_batch_or_chunks(pack, base_gen)
+            .expect_err("injected partial WAL append must fail the commit");
+        assert!(
+            err.message.contains("PartialWrite"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(db.r#gen(), base_gen, "generation must roll back");
+
+        // The regression assertion: the rollback truncate fsyncs the WAL. The old
+        // `let _ = p.log.set_len(...)` rollback logged no SyncData at all.
+        let ops = fs.operation_log();
+        let injected_pos = ops
+            .iter()
+            .position(|e| e.op == FaultOp::Append && e.injected.is_some())
+            .expect("injected Append must appear in the operation log");
+        let rollback_synced = ops[injected_pos + 1..].iter().any(|e| {
+            e.op == FaultOp::SyncData
+                && e.injected.is_none()
+                && e.path.file_name().and_then(|n| n.to_str()) == Some(crate::persist::LOG_NAME)
+        });
+        assert!(
+            rollback_synced,
+            "rollback truncate must fsync the WAL after a failed chunked commit (ops: {ops:?})"
+        );
+
+        // Live state and crash-reopen state contain only the baseline row.
+        assert_eq!(
+            db.run("docs | count").unwrap().scalar().unwrap(),
+            Cell::Int(1)
+        );
+        drop(db);
+        let mut reopened = Db::open(&dir.0).unwrap();
+        assert_eq!(
+            reopened.run("docs | count").unwrap().scalar().unwrap(),
+            Cell::Int(1)
+        );
+        reopened.close().unwrap();
+    }
+
+    /// Regression: `recover_wal_after_sync_failure` must truncate the un-synced WAL tail
+    /// *durably*; a bare `set_len` can be lost by the same class of crash that forced the
+    /// recovery, resurrecting the un-synced frames on the next replay. Here the durable
+    /// watermark is behind the real file length (as after a failed group-commit barrier
+    /// on a live filesystem), so the truncate must fsync — visible as a successful
+    /// `SyncData` on the WAL in the [`FaultFs`] operation log.
+    #[test]
+    fn recover_wal_after_sync_failure_truncates_wal_durably() {
+        use crate::persist::{FaultFs, FaultOp};
+        let dir = Temp(std::env::temp_dir().join(format!(
+            "lin-rcvrb-{}-{}",
+            std::process::id(),
+            SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        )));
+        let fs = FaultFs::new();
+        let _guard = FaultFs::attach_dir(&dir.0, &fs);
+        let mut db = Db::open(&dir.0).unwrap();
+        db.run(r#"insert docs { id: "base", uri: "s://base", title: "Base", body: "base" }"#)
+            .unwrap();
+        let durable_bytes = db.persist.as_ref().unwrap().log_bytes;
+        let base_gen = db.r#gen();
+
+        // Simulate a group-commit wave whose barrier sync failed on a live filesystem:
+        // un-synced bytes sit at the WAL tail past the durable watermark, and the
+        // in-memory length was already advanced.
+        {
+            use std::io::Write as _;
+            let p = db.persist.as_mut().unwrap();
+            p.log.write_all(&[0xAB; 256]).unwrap();
+            p.log_bytes += 256;
+        }
+
+        let sync_group = crate::exec::shared::WalSyncGroup::with_initial_log_bytes(durable_bytes);
+        fs.clear_operation_log();
+        crate::exec::shared::recover_wal_after_sync_failure(&mut db, &sync_group)
+            .expect("recovery must succeed");
+
+        // The old code did `p.log.set_len(durable_bytes)` with no fsync.
+        let ops = fs.operation_log();
+        assert!(
+            ops.iter().any(|e| {
+                e.op == FaultOp::SyncData
+                    && e.injected.is_none()
+                    && e.path.file_name().and_then(|n| n.to_str()) == Some(crate::persist::LOG_NAME)
+            }),
+            "recovery rollback truncate must fsync the WAL (ops: {ops:?})"
+        );
+        assert_eq!(db.r#gen(), base_gen);
+        assert_eq!(db.persist.as_ref().unwrap().log_bytes, durable_bytes);
+        let on_disk = std::fs::metadata(dir.0.join(crate::persist::LOG_NAME))
+            .unwrap()
+            .len();
+        assert_eq!(on_disk, durable_bytes);
+        assert_eq!(
+            db.run("docs | count").unwrap().scalar().unwrap(),
+            Cell::Int(1)
+        );
+
+        drop(db);
+        let mut reopened = Db::open(&dir.0).unwrap();
+        assert_eq!(
+            reopened.run("docs | count").unwrap().scalar().unwrap(),
+            Cell::Int(1)
+        );
+        reopened.close().unwrap();
+    }
+
     #[test]
     fn column_text_and_dict_batch_wire_filter_group_and_catalog_soa() {
         use crate::batch::{Column, RecordBatch};

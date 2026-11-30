@@ -294,6 +294,10 @@ pub extern "C" fn lin_db_open_path(
 }
 
 /// Checkpoint (if durable), close, and deallocate a [`LinDbHandle`].
+///
+/// # Safety
+/// Caller MUST hold exclusive ownership of `db` with zero concurrent in-flight calls on any thread.
+/// Once `lin_db_close(db)` returns, `db` is freed and must never be dereferenced again.
 #[unsafe(no_mangle)]
 pub extern "C" fn lin_db_close(db: *mut LinDbHandle) -> i32 {
     ffi_guard("lin_db_close", || {
@@ -418,6 +422,10 @@ pub extern "C" fn lin_last_error_message(out_msg: *mut *mut c_char) -> i32 {
     catch_unwind(AssertUnwindSafe(|| {
         if out_msg.is_null() {
             return LIN_ERR_NULL_POINTER;
+        }
+        // SAFETY: `out_msg` is non-null; clear output slot before fallible allocation.
+        unsafe {
+            *out_msg = ptr::null_mut();
         }
         let msg = LAST_ERROR.with(|slot| slot.borrow().message.clone());
         match into_heap_c_string(msg, "lin_last_error_message") {

@@ -265,10 +265,16 @@ impl Db {
         #[cfg(feature = "gpu")]
         {
             self.gpu.is_some()
-                && query
-                    .steps
-                    .iter()
-                    .any(|step| matches!(step, Step::Join { .. }))
+                && query.steps.iter().any(|step| matches!(step, Step::Join { .. }))
+                && (query.ignore_filter
+                    || !query.steps.iter().any(|step| match step {
+                        Step::Join { collection, .. } => self
+                            .catalog
+                            .collection(collection)
+                            .and_then(|c| c.filter.as_ref())
+                            .is_some(),
+                        _ => false,
+                    }))
         }
         #[cfg(not(feature = "gpu"))]
         {

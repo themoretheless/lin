@@ -1,6 +1,7 @@
 //! Background non-blocking HNSW compaction (`LIN-1065`), strict memory-bounded ANN
 //! rebuilds (`LIN-1066`), and atomic generational ANN swaps with delta catch-up (`LIN-1067`).
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
@@ -347,8 +348,46 @@ impl PinnedAnnGeneration {
 
 struct DeltaLogState {
     next_seq: u64,
-    active_rebuild_min_seq: Option<u64>,
+    active_rebuilds: BTreeMap<u64, usize>,
+    last_published_seq: Option<u64>,
     entries: Vec<(u64, AnnDeltaOp)>,
+}
+
+impl DeltaLogState {
+    #[inline]
+    fn min_active_seq(&self) -> Option<u64> {
+        self.active_rebuilds.keys().next().copied()
+    }
+}
+
+/// RAII guard for an in-flight background ANN rebuild snapshot (`A-30`).
+/// Releases the snapshot's retained delta floor if the rebuild exits without publishing.
+pub struct AnnRebuildGuard<'a> {
+    mgr: &'a AnnGenerationManager,
+    snapshot_seq: u64,
+    active: bool,
+}
+
+impl<'a> AnnRebuildGuard<'a> {
+    #[inline]
+    pub fn snapshot_seq(&self) -> u64 {
+        self.snapshot_seq
+    }
+
+    /// Disarm the drop cleanup and return the `snapshot_seq` for publication.
+    #[inline]
+    pub fn into_snapshot_seq(mut self) -> u64 {
+        self.active = false;
+        self.snapshot_seq
+    }
+}
+
+impl Drop for AnnRebuildGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.mgr.abort_rebuild_snapshot(self.snapshot_seq);
+        }
+    }
 }
 
 /// Generational ANN manager coordinating reader epoch pinning (`Arc`), concurrent foreground
@@ -369,7 +408,8 @@ impl AnnGenerationManager {
             }),
             delta: Mutex::new(DeltaLogState {
                 next_seq: 1,
-                active_rebuild_min_seq: None,
+                active_rebuilds: BTreeMap::new(),
+                last_published_seq: None,
                 entries: Vec::new(),
             }),
         }
@@ -401,11 +441,34 @@ impl AnnGenerationManager {
     pub fn begin_rebuild_snapshot(&self) -> u64 {
         let mut d = self.delta.lock().unwrap_or_else(|e| e.into_inner());
         let snap_seq = d.next_seq.saturating_sub(1);
-        d.active_rebuild_min_seq = Some(
-            d.active_rebuild_min_seq
-                .map_or(snap_seq, |cur| cur.min(snap_seq)),
-        );
+        *d.active_rebuilds.entry(snap_seq).or_insert(0) += 1;
         snap_seq
+    }
+
+    /// RAII variant of [`Self::begin_rebuild_snapshot`] that cleans up retained delta entries if canceled.
+    pub fn begin_rebuild_guarded(&self) -> AnnRebuildGuard<'_> {
+        AnnRebuildGuard {
+            mgr: self,
+            snapshot_seq: self.begin_rebuild_snapshot(),
+            active: true,
+        }
+    }
+
+    /// Abort/cancel a previously registered rebuild snapshot and prune delta entries no longer needed.
+    pub fn abort_rebuild_snapshot(&self, snapshot_seq: u64) {
+        let mut d = self.delta.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cnt) = d.active_rebuilds.get_mut(&snapshot_seq) {
+            if *cnt > 1 {
+                *cnt -= 1;
+            } else {
+                d.active_rebuilds.remove(&snapshot_seq);
+            }
+        }
+        if let Some(min_seq) = d.min_active_seq() {
+            d.entries.retain(|(seq, _)| *seq > min_seq);
+        } else {
+            d.entries.clear();
+        }
     }
 
     /// Apply a live foreground mutation to the active index (CoW on `Arc<VectorIndex>` so pinned
@@ -414,7 +477,7 @@ impl AnnGenerationManager {
         let mut d = self.delta.lock().unwrap_or_else(|e| e.into_inner());
         let seq = d.next_seq;
         d.next_seq += 1;
-        if d.active_rebuild_min_seq.is_some() {
+        if !d.active_rebuilds.is_empty() {
             d.entries.push((seq, op.clone()));
         }
         let mut active_guard = self.active.write().unwrap_or_else(|e| e.into_inner());
@@ -447,7 +510,16 @@ impl AnnGenerationManager {
     /// Returns `(new_generation, replayed_delta_ops)`.
     pub fn publish_rebuilt(&self, mut artifact: RebuiltAnnArtifact) -> Result<(u64, usize), Error> {
         let mut d = self.delta.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(min_seq) = d.active_rebuild_min_seq
+        if let Some(prev_pub) = d.last_published_seq
+            && artifact.snapshot_seq < prev_pub
+        {
+            return Err(Error::runtime(format!(
+                "cannot publish stale ANN rebuild (snapshot_seq {} < last published {prev_pub})",
+                artifact.snapshot_seq
+            ))
+            .with_code(ErrorCode::CasMismatch));
+        }
+        if let Some(min_seq) = d.min_active_seq()
             && artifact.snapshot_seq < min_seq
         {
             return Err(Error::runtime(format!(
@@ -473,9 +545,22 @@ impl AnnGenerationManager {
         };
         self.active_gen.store(next_gen, Ordering::Release);
 
-        // Drain caught-up delta log entries.
-        d.entries.clear();
-        d.active_rebuild_min_seq = None;
+        d.last_published_seq = Some(
+            d.last_published_seq
+                .map_or(artifact.snapshot_seq, |prev| prev.max(artifact.snapshot_seq)),
+        );
+        if let Some(cnt) = d.active_rebuilds.get_mut(&artifact.snapshot_seq) {
+            if *cnt > 1 {
+                *cnt -= 1;
+            } else {
+                d.active_rebuilds.remove(&artifact.snapshot_seq);
+            }
+        }
+        if let Some(next_min) = d.min_active_seq() {
+            d.entries.retain(|(seq, _)| *seq > next_min);
+        } else {
+            d.entries.clear();
+        }
         Ok((next_gen, replayed))
     }
 }

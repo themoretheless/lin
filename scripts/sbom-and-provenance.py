@@ -52,7 +52,7 @@ def sha256_file(path: Path) -> str:
 
 
 def license_is_allowed(expr: str | None, pkg_name: str, source: str | None) -> bool:
-    if pkg_name in {"lin", "lin-derive", "lin-peer-worker"}:
+    if pkg_name in {"lin", "lin-derive", "lin-peer-worker", "lin-ffi", "lin-wasm"}:
         return expr == "MIT"
     if source and "github.com/themoretheless/airbug" in source:
         return True
@@ -68,16 +68,46 @@ def license_is_allowed(expr: str | None, pkg_name: str, source: str | None) -> b
     return False
 
 
-def collect_metadata(repo_root: Path) -> dict:
+def collect_metadata(manifest_path: Path, cwd: Path) -> dict:
     raw = run_cmd(
-        ["cargo", "metadata", "--locked", "--format-version", "1", "--manifest-path", str(repo_root / "Cargo.toml")],
-        cwd=repo_root,
+        ["cargo", "metadata", "--locked", "--format-version", "1", "--manifest-path", str(manifest_path)],
+        cwd=cwd,
     )
     return json.loads(raw)
 
 
+def runtime_packages_from_metadata(meta: dict) -> list[dict]:
+    """Walk `resolve.nodes` from workspace members excluding dev-only dependency edges (`A-08`)."""
+    pkgs_by_id = {p["id"]: p for p in meta.get("packages", [])}
+    nodes_by_id = {n["id"]: n for n in meta.get("resolve", {}).get("nodes", [])}
+    roots = list(meta.get("workspace_members", []))
+    if not roots and meta.get("resolve", {}).get("root"):
+        roots = [meta["resolve"]["root"]]
+    visited: set[str] = set()
+    stack = list(roots)
+    while stack:
+        nid = stack.pop()
+        if nid in visited:
+            continue
+        visited.add(nid)
+        node = nodes_by_id.get(nid)
+        if not node:
+            continue
+        for dep in node.get("deps", []):
+            dep_kinds = dep.get("dep_kinds") or [{"kind": None}]
+            if any(dk.get("kind") != "dev" for dk in dep_kinds):
+                stack.append(dep["pkg"])
+    return [pkgs_by_id[pid] for pid in visited if pid in pkgs_by_id]
+
+
 def build_sbom_and_provenance(repo_root: Path, artifacts: list[Path]) -> tuple[dict, dict, list[str]]:
-    meta = collect_metadata(repo_root)
+    manifests = [
+        repo_root / "Cargo.toml",
+        repo_root / "bindings" / "lin-ffi" / "Cargo.toml",
+        repo_root / "bindings" / "lin-wasm" / "Cargo.toml",
+    ]
+    metas = [collect_metadata(m, repo_root) for m in manifests if m.exists()]
+    meta = metas[0]
     violations: list[str] = []
 
     lin_pkg = next((p for p in meta["packages"] if p["name"] == "lin"), None)
@@ -92,8 +122,13 @@ def build_sbom_and_provenance(repo_root: Path, artifacts: list[Path]) -> tuple[d
         if dep.get("kind") is None and dep["name"] in {"duckdb", "rusqlite", "postgres", "mysql"}:
             violations.append(f"peer benchmark dependency '{dep['name']}' leaked into normal dependencies")
 
+    runtime_pkgs_by_nv: dict[tuple[str, str], dict] = {}
+    for m in metas:
+        for pkg in runtime_packages_from_metadata(m):
+            runtime_pkgs_by_nv.setdefault((pkg["name"], pkg["version"]), pkg)
+
     components = []
-    for pkg in sorted(meta["packages"], key=lambda p: (p["name"], p["version"])):
+    for (_, _), pkg in sorted(runtime_pkgs_by_nv.items(), key=lambda kv: kv[0]):
         lic = pkg.get("license")
         src = pkg.get("source")
         if not license_is_allowed(lic, pkg["name"], src):

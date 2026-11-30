@@ -280,7 +280,7 @@ impl Store {
             let mut order = ReplayOrder::new(min_gen);
             let end = persist::replay_log(&mut log, min_gen, start, |rec| {
                 if order.admit(rec.r#gen)? {
-                    store.apply_record(&rec);
+                    store.try_apply_record(&rec)?;
                 }
                 Ok(())
             })?;
@@ -377,6 +377,7 @@ impl Store {
                     || !s.extra_indexes.is_empty()
                     || !s.extra_filters.is_empty()
                     || !s.extra_owned.is_empty()
+                    || !s.extra_constraints.is_empty()
             })
             .unwrap_or(false);
 
@@ -433,7 +434,7 @@ impl Store {
                     if pack_has_segment(&rec.pack) {
                         has_segment_packs = true;
                     }
-                    store.apply_record(&rec);
+                    store.try_apply_record(&rec)?;
                     if pack_changes_schema(&rec.pack) {
                         replay_hashes.push(hash_now(&store));
                     }
@@ -604,6 +605,7 @@ impl Store {
                     || !s.extra_indexes.is_empty()
                     || !s.extra_filters.is_empty()
                     || !s.extra_owned.is_empty()
+                    || !s.extra_constraints.is_empty()
             })
             .unwrap_or(false);
 
@@ -662,7 +664,7 @@ impl Store {
                 if pack_has_segment(&rec.pack) {
                     has_segment_packs = true;
                 }
-                store.apply_record(&rec);
+                store.try_apply_record(&rec)?;
                 if pack_changes_schema(&rec.pack) {
                     replay_hashes.push(hash_now(&store));
                 }
@@ -834,7 +836,7 @@ impl Store {
             let mut order = ReplayOrder::new(min_gen);
             let _ = persist::replay_log(log, min_gen, start, |rec| {
                 if order.admit(rec.r#gen)? {
-                    store.apply_record(&rec);
+                    store.try_apply_record(&rec)?;
                 }
                 Ok(())
             })?;
@@ -892,6 +894,7 @@ impl Store {
             extra_indexes: std::mem::take(&mut s.extra_indexes),
             extra_filters: std::mem::take(&mut s.extra_filters),
             extra_owned: std::mem::take(&mut s.extra_owned),
+            extra_constraints: std::mem::take(&mut s.extra_constraints),
             indexes: BTreeMap::new(),
             fts: BTreeMap::new(),
             hnsw: BTreeMap::new(),
@@ -990,6 +993,7 @@ impl Store {
             extra_filters: self.extra_filters.clone(),
             extra_owned: self.extra_owned.clone(),
             cold_collections: Vec::new(),
+            extra_constraints: self.extra_constraints.clone(),
         }
     }
 
@@ -1005,8 +1009,31 @@ impl Store {
             });
         }
         for c in self.extra_collections.values() {
+            let is_exact = c.fields.iter().any(|(n, _)| n == "__lin_exact__");
             if let Some(existing) = cat.collections.get_mut(&c.name) {
+                if is_exact {
+                    existing.append_only = c.append_only;
+                    let mut next_fields = BTreeMap::new();
+                    for (fname, tname) in &c.fields {
+                        if fname == "__lin_exact__" || fname == "__lin_strict__" {
+                            continue;
+                        }
+                        let expr = TypeExpr::from_schema_snap_str(tname);
+                        if let Ok(finfo) =
+                            crate::catalog::field_info_from_type_expr(fname, &expr)
+                        {
+                            next_fields.insert(fname.clone(), finfo);
+                        }
+                    }
+                    if !next_fields.is_empty() {
+                        existing.fields = next_fields;
+                    }
+                    continue;
+                }
                 for (fname, tname) in &c.fields {
+                    if fname == "__lin_strict__" || fname == "__lin_exact__" {
+                        continue;
+                    }
                     if !existing.fields.contains_key(fname) {
                         let expr = TypeExpr::from_schema_snap_str(tname);
                         if let Ok(finfo) =
@@ -1025,6 +1052,9 @@ impl Store {
                 .filter_map(|(n, t)| {
                     if n == "__lin_strict__" {
                         strict = true;
+                        return None;
+                    }
+                    if n == "__lin_exact__" {
                         return None;
                     }
                     Some((n.clone(), TypeExpr::from_schema_snap_str(t)))
@@ -1071,6 +1101,12 @@ impl Store {
                     src: src.clone(),
                 });
             }
+        }
+        for (name, constraint) in &self.extra_constraints {
+            cat.constraints.insert(name.clone(), constraint.clone());
+        }
+        if !self.extra_constraints.is_empty() {
+            cat.refresh_hash();
         }
         if cat.embed_id != self.embed_id {
             cat.set_embed_id(self.embed_id.clone());
@@ -1342,12 +1378,17 @@ impl Store {
         // Exclude open_read processes while publishing snapshot + compacting log.
         let _fence = persist::acquire_fence_exclusive(&persist.dir)
             .map_err(stage_err("fence_acquire"))?;
+        // While we hold the fence exclusively, readers are excluded; let the disk engine
+        // remove obsolete segment dirs without re-probing the lock we already hold.
+        // Declared after `_fence`, so the flag clears before the fence is released.
+        let _fence_held = self.disk.as_ref().map(|d| d.engine.mark_fence_exclusive_held());
         persist::sync_file_durable(&persist.log)
             .map_err(persist::io_err_from_os)
             .map_err(stage_err("wal_sync"))?;
         self.ensure_facts_rows();
 
         let mut cold_names = Vec::new();
+        let mut defer_cleanup_disk = false;
         if !persist.cold {
             let disk_names: Vec<String> = self
                 .disk
@@ -1355,14 +1396,15 @@ impl Store {
                 .map(|d| d.tables.keys().cloned().collect())
                 .unwrap_or_default();
             for name in disk_names {
-                self.promote_disk_col(&name);
+                self.try_promote_disk_col(&name)
+                    .map_err(stage_err("promote_disk"))?;
             }
             self.disk = None;
             self.cold_fts_disk.clear();
             self.overlay_savepoint_fts = None;
             self.overlay_savepoint_edges = None;
             if is_disk_dir(&persist.dir) {
-                cleanup_disk_files(&persist.dir);
+                defer_cleanup_disk = true;
             }
         } else {
             (|| -> Result<(), Error> {
@@ -1392,7 +1434,7 @@ impl Store {
                     })
                     .unwrap_or_default();
                 for name in &tiny_disk {
-                    self.promote_disk_col(name);
+                    self.try_promote_disk_col(name)?;
                 }
 
                 // Drain any cold overlay mutations (new/updated memtable rows + tombstones) before releasing `ro`.
@@ -1408,6 +1450,14 @@ impl Store {
                     dirty_mem_rows.remove(name);
                 }
 
+                // Preserve any registered table schemas & segments in `self.disk`'s manifest
+                // (e.g. from WAL `Pack::RegisterSegment` replay) across `self.disk = None`.
+                let preserved_disk_tables = self
+                    .disk
+                    .as_ref()
+                    .map(|d| d.engine.registered_table_snapshots(&untouched_disk))
+                    .unwrap_or_default();
+
                 // Close read-only mmap handles before opening DiskEngine writer to rewrite segments.
                 self.disk = None;
                 self.cold_fts_disk.retain(|k, _| untouched_disk.contains(k));
@@ -1422,11 +1472,22 @@ impl Store {
 
                 if cold_names.is_empty() {
                     if is_disk_dir(&persist.dir) {
-                        cleanup_disk_files(&persist.dir);
+                        defer_cleanup_disk = true;
                     }
                 } else {
                     let mut eng = DiskEngine::open(&persist.dir, false)?;
+                    // `_fence` (exclusive) is held for the whole checkpoint, so this fresh
+                    // writer may drop obsolete segment dirs without re-probing the lock.
+                    let _eng_fence_held = eng.mark_fence_exclusive_held();
                     eng.manifest.embed_id = self.embed_id.clone();
+
+                    for (tname, schema, segs) in preserved_disk_tables {
+                        if untouched_disk.contains(&tname) {
+                            for meta in segs {
+                                let _ = eng.attach_registered_segment(&tname, schema.clone(), meta)?;
+                            }
+                        }
+                    }
 
                     // Cluster keys already in the manifest must survive a table being dropped
                     // and spilled again below; keys declared this session win. An empty string
@@ -1623,6 +1684,7 @@ impl Store {
                 extra_filters: &self.extra_filters,
                 extra_owned: &self.extra_owned,
                 cold_collections: &cold_names,
+                extra_constraints: &self.extra_constraints,
             };
             persist::write_snapshot_ref_to_file_ext(&snap_path, &snap_ref, false)
                 .map_err(stage_err("snapshot_write"))?;
@@ -1639,6 +1701,9 @@ impl Store {
             .map_err(stage_err("head_write"))?;
         persist::sync_dir_checked(&persist.dir)
             .map_err(stage_err("dir_sync"))?;
+        if defer_cleanup_disk && is_disk_dir(&persist.dir) {
+            cleanup_disk_files(&persist.dir);
+        }
         persist::compact_log(&mut persist.log)
             .map_err(stage_err("log_compact"))?;
         persist.writes_since_snapshot = 0;
@@ -1656,10 +1721,11 @@ impl Store {
         Ok((cold_names.len(), in_memory_rows))
     }
 
-    pub(super) fn apply_record(&mut self, rec: &LogRecord) {
-        self.apply_pack_mem_only(&rec.pack);
+    pub(super) fn try_apply_record(&mut self, rec: &LogRecord) -> Result<(), Error> {
+        self.try_apply_pack_mem_only(&rec.pack)?;
         self.next_id = rec.next_id;
         self.r#gen = rec.r#gen;
+        Ok(())
     }
 
     pub(crate) fn commit_pack_to_native_disk(&mut self, pack: &Pack) -> Result<(), Error> {
@@ -1827,11 +1893,10 @@ impl Store {
         }
         let (schema, meta) = {
             let d = self.disk.as_ref().expect("disk tier initialized");
-            d.engine.prepare_bulk_segment_batch(
-                table,
-                batch,
-                persist.sync == persist::SyncMode::Full,
-            )?
+            // `prepare_bulk_segment_batch` fsyncs the segment files and directories
+            // before returning, so this `RegisterSegment` WAL commit can never become
+            // durable ahead of the segment it points at (any `SyncMode`).
+            d.engine.prepare_bulk_segment_batch(table, batch)?
         };
         let pack = Pack::RegisterSegment {
             collection: table.to_string(),
@@ -1867,6 +1932,87 @@ impl Store {
         self.maybe_checkpoint(persist)?;
         Ok(())
     }
+
+    pub(crate) fn rewrite_native_disk_after_migration(
+        &mut self,
+        cat: &Catalog,
+    ) -> Result<(), Error> {
+        let Some(ref mut d) = self.disk else {
+            return Ok(());
+        };
+        if !d.native_disk || d.writer_lock.is_none() {
+            return Ok(());
+        }
+        let eng = d.engine_mut();
+        let existing_tables: Vec<String> = eng.manifest.tables.keys().cloned().collect();
+        for t in existing_tables {
+            eng.drop_table(&t)?;
+        }
+        let col_names: Vec<String> = self.collections.keys().cloned().collect();
+        let mut updated_counts: Vec<(String, usize)> = Vec::new();
+        for cname in col_names {
+            let rows = self.collections.get(&cname).cloned().unwrap_or_default();
+            if rows.is_empty() && !cat.collections.contains_key(&cname) {
+                continue;
+            }
+            let mut schema = infer_schema_from_rows(&cname, &rows);
+            if let Some(cdef) = cat.collections.get(&cname) {
+                for (fname, finfo) in &cdef.fields {
+                    if !schema.columns.iter().any(|c| &c.name == fname) {
+                        let kind = match finfo.ty {
+                            crate::catalog::Type::I64 | crate::catalog::Type::Dur => {
+                                DiskColKind::Int64
+                            }
+                            crate::catalog::Type::F64 => DiskColKind::Float64,
+                            crate::catalog::Type::Bool => DiskColKind::Bool,
+                            crate::catalog::Type::Time => DiskColKind::Time64,
+                            crate::catalog::Type::Vec => DiskColKind::VecF32Sq8 { dim: 0 },
+                            _ => DiskColKind::TextZstd,
+                        };
+                        schema.columns.push(DiskColSchema {
+                            name: fname.clone(),
+                            kind,
+                        });
+                    }
+                }
+            }
+            for ix in cat.indexes_on(&cname) {
+                for f in &ix.fields {
+                    if f != "id" && !schema.indexed_fields.contains(f) {
+                        schema.indexed_fields.push(f.clone());
+                    }
+                }
+            }
+            eng.manifest.tables.insert(cname.clone(), schema);
+            for chunk in rows.chunks(65_536) {
+                if !chunk.is_empty() {
+                    eng.write_bulk_segment(&cname, chunk)?;
+                }
+            }
+            let nrows = eng.count_table(&cname);
+            updated_counts.push((cname, nrows));
+        }
+        eng.manifest.generation = self.r#gen;
+        eng.save_tombstones_and_manifest()?;
+        for (cname, nrows) in updated_counts {
+            d.tables.insert(
+                cname,
+                DiskColLazy {
+                    row_count: nrows,
+                    materialized: OnceLock::new(),
+                },
+            );
+        }
+        // Clear promoted RAM copies so subsequent queries scan migrated disk segments.
+        for tname in d.tables.keys() {
+            if let Some(v) = self.collections.get_mut(tname) {
+                v.clear();
+            }
+        }
+        self.rebuild_indexes();
+        self.rebuild_row_maps();
+        Ok(())
+    }
 }
 
 /// Write a `0x03` chunked snapshot stubbing out `cold_names` to empty row slices without
@@ -1893,6 +2039,13 @@ fn write_snapshot_stubbing_cold(
         extra_filters: &'a BTreeMap<String, String>,
         extra_owned: &'a BTreeMap<String, Vec<(String, String)>>,
         cold_collections: &'a [String],
+        #[serde(skip_serializing_if = "is_empty_constraints_ref")]
+        extra_constraints: &'a BTreeMap<String, crate::constraints::NamedConstraint>,
+    }
+    fn is_empty_constraints_ref(
+        m: &&BTreeMap<String, crate::constraints::NamedConstraint>,
+    ) -> bool {
+        m.is_empty()
     }
 
     struct CrcWriter<'a, W: std::io::Write> {
@@ -1953,6 +2106,7 @@ fn write_snapshot_stubbing_cold(
                 extra_filters: &store.extra_filters,
                 extra_owned: &store.extra_owned,
                 cold_collections: cold_names,
+                extra_constraints: &store.extra_constraints,
             };
             let header_bytes = rmp_serde::encode::to_vec_named(&header).map_err(persist::io_err)?;
             hashing
@@ -2267,7 +2421,9 @@ pub(crate) fn pack_to_disk_wal_ops(pack: &Pack, out: &mut Vec<crate::disk::DiskW
         | Pack::RegisterSegment { .. }
         | Pack::SchemaRel { .. }
         | Pack::SchemaFilter { .. }
-        | Pack::SchemaOwned { .. } => {}
+        | Pack::SchemaOwned { .. }
+        | Pack::SchemaConstraint { .. }
+        | Pack::DropConstraint { .. } => {}
     }
 }
 
@@ -2280,14 +2436,16 @@ fn pack_has_segment(pack: &Pack) -> bool {
 }
 
 /// True when applying `pack` can change the catalog (collections, relations, indexes,
-/// filters, ownership).
+/// filters, ownership, constraints).
 fn pack_changes_schema(pack: &Pack) -> bool {
     match pack {
         Pack::SchemaCol { .. }
         | Pack::SchemaRel { .. }
         | Pack::SchemaIndex { .. }
         | Pack::SchemaFilter { .. }
-        | Pack::SchemaOwned { .. } => true,
+        | Pack::SchemaOwned { .. }
+        | Pack::SchemaConstraint { .. }
+        | Pack::DropConstraint { .. } => true,
         Pack::Batch { packs } => packs.iter().any(pack_changes_schema),
         _ => false,
     }

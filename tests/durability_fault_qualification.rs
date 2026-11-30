@@ -667,6 +667,7 @@ fn crafted_oversized_snapshot_headers_rejected_with_clear_runtime_errors() {
         let empty_idxs = BTreeMap::new();
         let empty_filters = BTreeMap::new();
         let empty_owned = BTreeMap::new();
+        let empty_constraints = BTreeMap::new();
         let snap_ref = SnapshotRef {
             r#gen: 1,
             embed_id: "hashing",
@@ -681,6 +682,7 @@ fn crafted_oversized_snapshot_headers_rejected_with_clear_runtime_errors() {
             extra_filters: &empty_filters,
             extra_owned: &empty_owned,
             cold_collections: &[],
+            extra_constraints: &empty_constraints,
         };
         let mut valid_snap = Vec::new();
         encode_snapshot_ref_to_writer(&mut valid_snap, &snap_ref).unwrap();

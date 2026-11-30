@@ -344,6 +344,8 @@ pub(crate) fn pack_kind_name(pack: &Pack) -> &'static str {
         Pack::SchemaOwned { .. } => "schema_owned",
         Pack::RegisterSegment { .. } => "register_segment",
         Pack::Batch { .. } => "batch",
+        Pack::SchemaConstraint { .. } => "schema_constraint",
+        Pack::DropConstraint { .. } => "drop_constraint",
     }
 }
 

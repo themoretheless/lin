@@ -64,7 +64,8 @@ int32_t lin_db_open_path(const char *path_utf8, LinDbHandle **out_db);
 
 /**
  * Flush/checkpoint (if durable), close, and free `db`.
- * After `lin_db_close(db)` returns, `db` is invalid and must not be used again.
+ * Caller MUST hold exclusive ownership of `db` with zero concurrent in-flight calls on other
+ * threads; after `lin_db_close(db)` returns, `db` is invalid and must not be used again.
  */
 int32_t lin_db_close(LinDbHandle *db);
 

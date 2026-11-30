@@ -756,6 +756,9 @@ impl<'a> Transaction<'a> {
         fields: smallvec::SmallVec<[(&str, crate::ast::Value); 8]>,
         want_rows: bool,
     ) -> Result<Handle, Error> {
+        if let Some(policy) = &self.db.capability_policy {
+            policy.check_stmt_allowed("insert", Some(collection))?;
+        }
         if self.db.store.can_apply_disk_overlay(collection) {
             let rec = crate::ast::Record {
                 fields: fields
@@ -792,6 +795,7 @@ impl<'a> Transaction<'a> {
         if collection == "orders"
             && fields.len() == 3
             && !needs_embed
+            && self.db.catalog.constraints.is_empty()
             && !self.db.store.is_disk_backed("orders")
             && self.db.store.indexes.is_empty()
             && self.db.store.hnsw.is_empty()
@@ -1050,6 +1054,9 @@ impl<'a> Transaction<'a> {
         rec: crate::ast::Record,
         want_rows: bool,
     ) -> Result<Handle, Error> {
+        if let Some(policy) = &self.db.capability_policy {
+            policy.check_stmt_allowed("insert", Some(&collection))?;
+        }
         if self.db.store.has_deferred_doc_ops() {
             self.db.store.flush_fts_deferred_docs();
         }
@@ -1480,6 +1487,7 @@ impl<'a> Transaction<'a> {
         schema: bool,
         want_rows: bool,
     ) -> Result<Handle, Error> {
+        self.db.check_capability_stmts(stmts)?;
         if self.db.follower && writes {
             return Err(Error::runtime(
                 "follower: read-only — apply_wal for replication, open primary for writes",
@@ -1641,6 +1649,7 @@ impl<'a> Transaction<'a> {
         prep: &ExecPlan,
         want_rows: bool,
     ) -> Result<Handle, Error> {
+        self.db.check_capability_stmts(&prep.stmts)?;
         if self.committed {
             return Err(Error::runtime("transaction already committed"));
         }
@@ -1655,7 +1664,7 @@ impl<'a> Transaction<'a> {
             }
             self.schema_changed = true;
         }
-        if prep.writes && !prep.schema && self.db.store.disk.is_some() {
+        if prep.writes && !prep.schema && self.db.catalog.constraints.is_empty() && self.db.store.disk.is_some() {
             if let Some(pd) = &prep.point_delete
                 && self.db.store.can_apply_disk_overlay(&pd.collection)
             {

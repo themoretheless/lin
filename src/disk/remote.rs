@@ -6,7 +6,7 @@ use std::fmt;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -651,6 +651,11 @@ pub struct S3Config {
     pub path_style: bool,
     pub ca_pem: Option<Vec<u8>>,
     pub timeout: Duration,
+    /// Upper bound on a single HTTP response body. A malicious or MITM'd endpoint could
+    /// otherwise stream an unbounded body (chunked or close-delimited) and exhaust memory;
+    /// `.lseg` segment bundles are the largest legitimate objects, so the default leaves
+    /// generous headroom over them. Responses that exceed the cap fail with an error.
+    pub max_response_bytes: u64,
 }
 
 impl Default for S3Config {
@@ -666,6 +671,7 @@ impl Default for S3Config {
             path_style: true,
             ca_pem: None,
             timeout: Duration::from_secs(30),
+            max_response_bytes: 4 * 1024 * 1024 * 1024,
         }
     }
 }
@@ -686,6 +692,7 @@ impl fmt::Debug for S3Config {
             .field("path_style", &self.path_style)
             .field("has_ca_pem", &self.ca_pem.is_some())
             .field("timeout", &self.timeout)
+            .field("max_response_bytes", &self.max_response_bytes)
             .finish()
     }
 }
@@ -892,7 +899,7 @@ impl S3HttpObjectStore {
         }
         stream.flush().map_err(io_err)?;
 
-        read_http_response(&mut stream, method == "HEAD")
+        read_http_response(&mut stream, method == "HEAD", self.cfg.max_response_bytes)
     }
 }
 
@@ -984,7 +991,11 @@ impl ColdObjectStore for S3HttpObjectStore {
     }
 }
 
-fn read_http_response<R: Read>(reader: &mut R, is_head: bool) -> Result<(u16, Vec<u8>), Error> {
+fn read_http_response<R: Read>(
+    reader: &mut R,
+    is_head: bool,
+    max_body_bytes: u64,
+) -> Result<(u16, Vec<u8>), Error> {
     let mut raw = Vec::with_capacity(4096);
     let mut buf = [0u8; 4096];
     let head_end;
@@ -1035,13 +1046,39 @@ fn read_http_response<R: Read>(reader: &mut R, is_head: bool) -> Result<(u16, Ve
         return Ok((status, Vec::new()));
     }
 
+    let body_too_large = || {
+        Error::runtime(format!(
+            "S3 HTTP response body exceeds max_response_bytes ({max_body_bytes} bytes)"
+        ))
+    };
+    // Read until EOF but never more than `max_body_bytes + 1` bytes, so an unbounded
+    // (chunked or close-delimited) body fails instead of exhausting memory.
+    let read_bounded_body = |reader: &mut R, leftover: &mut Vec<u8>| -> Result<(), Error> {
+        let already = leftover.len() as u64;
+        if already > max_body_bytes {
+            return Err(body_too_large());
+        }
+        let allow = max_body_bytes - already + 1;
+        reader.by_ref().take(allow).read_to_end(leftover).map_err(io_err)?;
+        if leftover.len() as u64 > max_body_bytes {
+            return Err(body_too_large());
+        }
+        Ok(())
+    };
+
     let mut leftover = raw[head_end + 4..].to_vec();
     if chunked {
-        reader.read_to_end(&mut leftover).map_err(io_err)?;
+        read_bounded_body(reader, &mut leftover)?;
         let decoded = decode_http_chunked(&leftover)?;
+        if decoded.len() as u64 > max_body_bytes {
+            return Err(body_too_large());
+        }
         return Ok((status, decoded));
     }
     if let Some(expected) = content_length {
+        if expected as u64 > max_body_bytes {
+            return Err(body_too_large());
+        }
         if leftover.len() < expected {
             // Read straight into spare capacity: zero-filling the whole remainder before
             // every short read made large bodies quadratic.
@@ -1063,7 +1100,7 @@ fn read_http_response<R: Read>(reader: &mut R, is_head: bool) -> Result<(u16, Ve
         leftover.truncate(expected);
         return Ok((status, leftover));
     }
-    reader.read_to_end(&mut leftover).map_err(io_err)?;
+    read_bounded_body(reader, &mut leftover)?;
     Ok((status, leftover))
 }
 
@@ -1807,6 +1844,8 @@ impl DiskEngine {
             wal_bytes: 0,
             sync_full: false,
             read_only: true,
+            disk_lock: None,
+            fence_exclusive_held: Arc::new(AtomicBool::new(false)),
             remote_tier: Some(tier),
             join_dim_cache: Mutex::new(None),
         };
@@ -2123,6 +2162,46 @@ mod tests {
         assert!(page.is_truncated);
         assert_eq!(page.next_token.as_deref(), Some("tok&2"));
         assert_eq!(page.keys, vec!["pfx/a&b.lseg", "pfx/c<d>.lrmf"]);
+    }
+
+    #[test]
+    fn http_response_body_is_capped() {
+        use std::io::Cursor;
+
+        // Oversized declared Content-Length: rejected before the body is read at all.
+        let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n\r\n".to_vec();
+        let mut cur = Cursor::new(resp);
+        let err = read_http_response(&mut cur, false, 1024).unwrap_err();
+        assert!(err.to_string().contains("max_response_bytes"), "{err}");
+
+        // Chunked body streaming past the cap: rejected while reading.
+        let mut chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        chunked.extend_from_slice(format!("{:x}\r\n", 2048).as_bytes());
+        chunked.extend_from_slice(&vec![b'a'; 2048]);
+        chunked.extend_from_slice(b"\r\n0\r\n\r\n");
+        let mut cur = Cursor::new(chunked);
+        let err = read_http_response(&mut cur, false, 1024).unwrap_err();
+        assert!(err.to_string().contains("max_response_bytes"), "{err}");
+
+        // Close-delimited body (no Content-Length) past the cap: rejected too.
+        let mut resp = b"HTTP/1.1 200 OK\r\n\r\n".to_vec();
+        resp.extend_from_slice(&vec![b'b'; 2048]);
+        let mut cur = Cursor::new(resp);
+        let err = read_http_response(&mut cur, false, 1024).unwrap_err();
+        assert!(err.to_string().contains("max_response_bytes"), "{err}");
+
+        // A small well-formed body still decodes, including the part that arrived with
+        // the headers.
+        let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello".to_vec();
+        let mut cur = Cursor::new(resp);
+        let (status, body) = read_http_response(&mut cur, false, 1024).unwrap();
+        assert_eq!((status, body.as_slice()), (200, b"hello".as_slice()));
+
+        let mut chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        chunked.extend_from_slice(b"5\r\nhello\r\n0\r\n\r\n");
+        let mut cur = Cursor::new(chunked);
+        let (status, body) = read_http_response(&mut cur, false, 1024).unwrap();
+        assert_eq!((status, body.as_slice()), (200, b"hello".as_slice()));
     }
 
     #[test]

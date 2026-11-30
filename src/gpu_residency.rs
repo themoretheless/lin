@@ -271,12 +271,30 @@ struct ResidentSlot {
 struct ResidentTableState {
     slots: HashMap<ResidentColKey, ResidentSlot>,
     resident_bytes: u64,
+    reserved_bytes: u64,
     clock: u64,
     next_generation: u64,
     cache_hits: u64,
     cache_misses: u64,
     evicted_columns: u64,
     evicted_bytes: u64,
+}
+
+struct ResidencyUploadReservation<'a> {
+    state: &'a Mutex<ResidentTableState>,
+    bytes: u64,
+    active: bool,
+}
+
+impl Drop for ResidencyUploadReservation<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            if let Ok(mut g) = self.state.lock() {
+                g.reserved_bytes = g.reserved_bytes.saturating_sub(self.bytes);
+            }
+            self.active = false;
+        }
+    }
 }
 
 /// Shared device-resident GPU column cache with LRU byte-budget eviction and pin protection (`LIN-1142`).
@@ -294,6 +312,7 @@ impl GpuResidentTable {
             state: Mutex::new(ResidentTableState {
                 slots: HashMap::new(),
                 resident_bytes: 0,
+                reserved_bytes: 0,
                 clock: 0,
                 next_generation: 1,
                 cache_hits: 0,
@@ -441,10 +460,15 @@ impl GpuResidentTable {
             )));
         }
 
-        // Evict LRU unpinned columns under lock until budget fits `byte_len`.
+        // Evict LRU unpinned columns and reserve `byte_len` in-flight under lock before uploading.
         let generation = {
             let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            while g.resident_bytes + byte_len > self.max_budget_bytes {
+            while g
+                .resident_bytes
+                .saturating_add(g.reserved_bytes)
+                .saturating_add(byte_len)
+                > self.max_budget_bytes
+            {
                 let lru_key = g
                     .slots
                     .iter()
@@ -453,8 +477,8 @@ impl GpuResidentTable {
                     .map(|(k, _)| k.clone());
                 let Some(victim_key) = lru_key else {
                     return Err(Error::resource_limit(format!(
-                        "GPU residency budget exhausted by pinned columns (resident={} B, needed={byte_len} B, budget={} B)",
-                        g.resident_bytes, self.max_budget_bytes
+                        "GPU residency budget exhausted by pinned/in-flight columns (resident={} B, in_flight={} B, needed={byte_len} B, budget={} B)",
+                        g.resident_bytes, g.reserved_bytes, self.max_budget_bytes
                     )));
                 };
                 if let Some(victim) = g.slots.remove(&victim_key) {
@@ -463,9 +487,15 @@ impl GpuResidentTable {
                     g.evicted_bytes += victim.col.byte_len;
                 }
             }
+            g.reserved_bytes = g.reserved_bytes.saturating_add(byte_len);
             let r#gen = g.next_generation;
             g.next_generation += 1;
             r#gen
+        };
+        let mut _reservation = ResidencyUploadReservation {
+            state: &self.state,
+            bytes: byte_len,
+            active: true,
         };
 
         let buffer = self.gpu.storage_buffer(upload_slice)?;
@@ -480,6 +510,8 @@ impl GpuResidentTable {
         });
 
         let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.reserved_bytes = g.reserved_bytes.saturating_sub(byte_len);
+        _reservation.active = false;
         g.clock += 1;
         let tick = g.clock;
         if let Some(raced) = g.slots.get_mut(&key) {
@@ -517,6 +549,20 @@ pub enum GpuCmpOp {
     Ge = 5,
 }
 
+const MAX_GPU_WORKGROUPS_PER_DIM: u32 = 65_535;
+
+#[inline]
+fn workgroups_2d_for_rows(row_count: usize) -> [u32; 3] {
+    let total_wg = (row_count as u64).div_ceil(64).min(u64::from(u32::MAX)) as u32;
+    if total_wg <= MAX_GPU_WORKGROUPS_PER_DIM {
+        [total_wg.max(1), 1, 1]
+    } else {
+        let x = MAX_GPU_WORKGROUPS_PER_DIM;
+        let y = total_wg.div_ceil(MAX_GPU_WORKGROUPS_PER_DIM);
+        [x, y, 1]
+    }
+}
+
 const RESIDENT_FILTER_I32_WGSL: &str = r#"
 @group(0) @binding(0) var<storage, read> col: array<i32>;
 @group(0) @binding(1) var<storage, read> prev_mask: array<u32>;
@@ -524,8 +570,11 @@ const RESIDENT_FILTER_I32_WGSL: &str = r#"
 @group(0) @binding(3) var<storage, read_write> out_mask: array<u32>;
 
 @compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let idx = gid.x;
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+) {
+    let idx = gid.y * (num_wg.x * 64u) + gid.x;
     let n = u32(params[3]);
     if (idx >= n) {
         return;
@@ -555,8 +604,11 @@ const RESIDENT_COUNT_MASK_WGSL: &str = r#"
 @group(0) @binding(2) var<storage, read_write> total: atomic<u32>;
 
 @compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let idx = gid.x;
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+) {
+    let idx = gid.y * (num_wg.x * 64u) + gid.x;
     if (idx < params[0] && mask[idx] != 0u) {
         atomicAdd(&total, 1u);
     }
@@ -723,9 +775,9 @@ impl GpuResidentBatch {
             })
         })?;
 
-        let wg = (self.row_count as u32).div_ceil(64);
+        let wg = workgroups_2d_for_rows(self.row_count);
         self.gpu
-            .dispatch(&self.filter_kernel_i32, &[&group], [wg, 1, 1])?;
+            .dispatch(&self.filter_kernel_i32, &[&group], wg)?;
 
         Ok(Self {
             gpu: Arc::clone(&self.gpu),
@@ -782,7 +834,7 @@ impl GpuResidentBatch {
         self.gpu.dispatch(
             &self.count_kernel,
             &[&group],
-            [(self.row_count as u32).div_ceil(64), 1, 1],
+            workgroups_2d_for_rows(self.row_count),
         )?;
 
         if let Some(f) = fence {

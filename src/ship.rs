@@ -649,12 +649,12 @@ fn connect_net_stream_addrs(
     let dur = (!timeout.is_zero()).then_some(timeout);
     stream.set_read_timeout(dur).map_err(io_err)?;
     stream.set_write_timeout(dur).map_err(io_err)?;
+    let peer_addr = stream.peer_addr().ok();
     if let TlsClient::Insecure = &opts.tls {
-        let is_local = stream
-            .peer_addr()
-            .map(|a| a.ip().is_loopback())
-            .unwrap_or(false);
-        if !is_local && opts.server_name.as_deref() != Some("test-insecure-remote") {
+        let is_local = peer_addr.map(|a| a.ip().is_loopback()).unwrap_or(false);
+        let test_override = cfg!(test)
+            && opts.server_name.as_deref() == Some("test-insecure-remote");
+        if !is_local && !test_override {
             return Err(Error::runtime(
                 "insecure TLS client cannot be used with remote endpoints",
             ));
@@ -664,9 +664,17 @@ fn connect_net_stream_addrs(
         TlsClient::Off => Ok(NetStream::new(NetStreamInner::Plain(stream), dur)),
         other => {
             let cfg = client_config(other)?;
-            let host = opts.server_name.as_deref().unwrap_or("localhost");
-            let name = ServerName::try_from(host.to_owned())
-                .map_err(|e| Error::runtime(format!("wal ship: tls invalid server name: {e}")))?;
+            let name: ServerName<'static> = match opts.server_name.as_deref() {
+                Some(host) => ServerName::try_from(host.to_owned()).map_err(|e| {
+                    Error::runtime(format!("wal ship: tls invalid server name: {e}"))
+                })?,
+                None => match peer_addr {
+                    Some(addr) if !addr.ip().is_loopback() => ServerName::from(addr.ip()),
+                    _ => ServerName::try_from("localhost".to_owned()).map_err(|e| {
+                        Error::runtime(format!("wal ship: tls invalid server name: {e}"))
+                    })?,
+                },
+            };
             let conn = rustls::ClientConnection::new(cfg, name)
                 .map_err(|e| Error::runtime(format!("wal ship: tls client init: {e}")))?;
             Ok(NetStream::new(

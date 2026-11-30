@@ -26,7 +26,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use crate::ast::{Query, Stmt};
 use crate::batch::RecordBatch;
 use crate::error::Error;
-use crate::exec::shared::{WalSyncGroup, defer_db_write_op};
+use crate::exec::shared::{WalSyncGroup, defer_db_write_op, recover_wal_after_sync_failure};
 use crate::exec::{Db, Done, Handle, Prepared, ReadDb, Stats, Transaction};
 use crate::query::Queryable;
 use crate::row::{self, FromRow};
@@ -294,7 +294,8 @@ impl AsyncControl {
             return Ok((
                 ActiveSlot {
                     ctrl: Arc::clone(self),
-                    _permit: permit,
+                    permit: Some(permit),
+                    moved_to_worker: false,
                     settled: false,
                 },
                 0,
@@ -337,7 +338,8 @@ impl AsyncControl {
         Ok((
             ActiveSlot {
                 ctrl: Arc::clone(self),
-                _permit: permit,
+                permit: Some(permit),
+                moved_to_worker: false,
                 settled: false,
             },
             waited_ns,
@@ -378,13 +380,33 @@ impl Drop for QueueReservation {
     }
 }
 
+struct WorkerSlotGuard {
+    ctrl: Arc<AsyncControl>,
+    _permit: Option<OwnedSemaphorePermit>,
+}
+
+impl Drop for WorkerSlotGuard {
+    fn drop(&mut self) {
+        self.ctrl.active_queries.fetch_sub(1, Ordering::Release);
+    }
+}
+
 struct ActiveSlot {
     ctrl: Arc<AsyncControl>,
-    _permit: OwnedSemaphorePermit,
+    permit: Option<OwnedSemaphorePermit>,
+    moved_to_worker: bool,
     settled: bool,
 }
 
 impl ActiveSlot {
+    fn into_worker_guard(&mut self) -> WorkerSlotGuard {
+        self.moved_to_worker = true;
+        WorkerSlotGuard {
+            ctrl: Arc::clone(&self.ctrl),
+            _permit: self.permit.take(),
+        }
+    }
+
     #[inline]
     fn settle_completed(&mut self) {
         self.settled = true;
@@ -411,7 +433,9 @@ impl ActiveSlot {
 
 impl Drop for ActiveSlot {
     fn drop(&mut self) {
-        self.ctrl.active_queries.fetch_sub(1, Ordering::Release);
+        if !self.moved_to_worker {
+            self.ctrl.active_queries.fetch_sub(1, Ordering::Release);
+        }
         if !self.settled {
             self.ctrl.cancelled_by_drop.fetch_add(1, Ordering::Relaxed);
         }
@@ -432,15 +456,27 @@ pub struct AsyncDb {
 
 impl AsyncDb {
     pub fn new(db: Db) -> Self {
-        Self::from_arc(Arc::new(Mutex::new(db)))
+        let init_bytes = db.persist.as_ref().map_or(0, |p| p.log_bytes);
+        Self {
+            inner: Arc::new(Mutex::new(db)),
+            write_epoch: Arc::new(AtomicU64::new(1)),
+            cached_reader: Arc::new(RwLock::new(None)),
+            sync_group: Arc::new(WalSyncGroup::with_initial_log_bytes(init_bytes)),
+            control: Arc::new(AsyncControl::new(AsyncExecutionLimits::default())),
+        }
     }
 
     pub fn from_arc(inner: Arc<Mutex<Db>>) -> Self {
+        let init_bytes = inner
+            .try_lock()
+            .ok()
+            .and_then(|g| g.persist.as_ref().map(|p| p.log_bytes))
+            .unwrap_or(0);
         Self {
             inner,
             write_epoch: Arc::new(AtomicU64::new(1)),
             cached_reader: Arc::new(RwLock::new(None)),
-            sync_group: Arc::new(WalSyncGroup::new()),
+            sync_group: Arc::new(WalSyncGroup::with_initial_log_bytes(init_bytes)),
             control: Arc::new(AsyncControl::new(AsyncExecutionLimits::default())),
         }
     }
@@ -479,9 +515,11 @@ impl AsyncDb {
     {
         let deadline = self.control.limits.timeout.map(|d| Instant::now() + d);
         let (mut slot, _) = self.control.acquire_slot(input_bytes, deadline).await?;
+        let worker_slot = slot.into_worker_guard();
         let cancelled = Arc::new(AtomicBool::new(false));
         let cancel_worker = Arc::clone(&cancelled);
         let jh = spawn_blocking(move || {
+            let _worker_slot = worker_slot;
             if cancel_worker.load(Ordering::Acquire) {
                 return Err(Error::canceled("async operation cancelled before start"));
             }
@@ -524,29 +562,35 @@ impl AsyncDb {
 
     /// Obtain a fresh or cached [`ReadDb`] snapshot synchronized with the latest write epoch.
     /// Concurrent readers after a write share the same snapshot without locking the writer `Mutex`.
-    async fn snapshot(&self) -> ReadDb {
+    async fn snapshot_checked(&self) -> Result<ReadDb, Error> {
         let epoch = self.write_epoch.load(Ordering::Acquire);
         if self.sync_group.is_all_synced()
             && let Ok(guard) = self.cached_reader.read()
             && let Some((cached_epoch, ref rdb, _)) = *guard
             && cached_epoch == epoch
         {
-            return rdb.clone();
+            return Ok(rdb.clone());
         }
         // Building a snapshot copies the memory image: keep it off the executor threads.
         let inner = Arc::clone(&self.inner);
         let write_epoch = Arc::clone(&self.write_epoch);
         let cached_reader = Arc::clone(&self.cached_reader);
         let sync_group = Arc::clone(&self.sync_group);
-        let built = spawn_blocking(move || {
+        let built = spawn_blocking(move || -> Result<ReadDb, Error> {
             let mut g = inner.blocking_lock();
+            if sync_group.needs_recovery() {
+                recover_wal_after_sync_failure(&mut g, &sync_group)?;
+                if let Ok(mut wguard) = cached_reader.write() {
+                    *wguard = None;
+                }
+            }
             let epoch_now = write_epoch.load(Ordering::Acquire);
             if sync_group.is_all_synced()
                 && let Ok(guard) = cached_reader.read()
                 && let Some((cached_epoch, ref rdb, _)) = *guard
                 && cached_epoch == epoch_now
             {
-                return rdb.clone();
+                return Ok(rdb.clone());
             }
             let sync_file = g.persist.as_ref().and_then(|p| {
                 (p.sync == crate::persist::SyncMode::Full && p.log_bytes > 0)
@@ -556,19 +600,44 @@ impl AsyncDb {
             let stats = g.stats();
             let rdb = g.reader();
             drop(g);
-            let _ = sync_group.wait_all_written_synced(sync_file);
+            sync_group.wait_all_written_synced(sync_file)?;
             if let Ok(mut wguard) = cached_reader.write() {
                 *wguard = Some((epoch_now, rdb.clone(), stats));
             }
-            rdb
+            Ok(rdb)
         })
         .await;
         match built {
-            Ok(rdb) => rdb,
+            Ok(res) => res,
             Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
             // Runtime is shutting down and refused the task: build inline.
+            Err(_) => {
+                let mut g = self.inner.lock().await;
+                if self.sync_group.needs_recovery() {
+                    recover_wal_after_sync_failure(&mut g, &self.sync_group)?;
+                }
+                Ok(g.reader())
+            }
+        }
+    }
+
+    async fn snapshot(&self) -> ReadDb {
+        match self.snapshot_checked().await {
+            Ok(rdb) => rdb,
             Err(_) => self.inner.lock().await.reader(),
         }
+    }
+
+    /// Attach or remove a pluggable [`crate::persist::FaultFs`] I/O fault shim on the underlying writer.
+    #[allow(dead_code)]
+    pub(crate) async fn set_fault_fs(
+        &self,
+        fault_fs: Option<Arc<crate::persist::FaultFs>>,
+    ) {
+        let mut g = self.inner.lock().await;
+        let cur_bytes = g.persist.as_ref().map_or(0, |p| p.log_bytes);
+        self.sync_group.set_durable_log_bytes(cur_bytes);
+        g.set_fault_fs(fault_fs);
     }
 
     /// Run a write closure under the writer lock for in-memory + OS page-cache WAL append,
@@ -581,6 +650,7 @@ impl AsyncDb {
         let db = Arc::clone(&self.inner);
         let sync_group = Arc::clone(&self.sync_group);
         let write_epoch = Arc::clone(&self.write_epoch);
+        let cached_reader = Arc::clone(&self.cached_reader);
         self.run_blocking_gated(input_bytes, move |cancelled| {
             let (out, pending_sync) = {
                 let mut g = db.blocking_lock();
@@ -608,8 +678,16 @@ impl AsyncDb {
                 (out, pending_sync)
             };
             let val = out?;
-            if let Some((seq, file)) = pending_sync {
-                sync_group.wait_synced(seq, file)?;
+            if let Some((seq, file)) = pending_sync
+                && let Err(e) = sync_group.wait_synced(seq, file)
+            {
+                let mut g = db.blocking_lock();
+                let _ = recover_wal_after_sync_failure(&mut g, &sync_group);
+                write_epoch.fetch_add(1, Ordering::Release);
+                if let Ok(mut wguard) = cached_reader.write() {
+                    *wguard = None;
+                }
+                return Err(e);
             }
             Ok(val)
         })
@@ -637,7 +715,7 @@ impl AsyncDb {
     pub async fn run_read(&self, src: impl Into<String>) -> Result<Handle, Error> {
         let src = src.into();
         let len = src.len();
-        let read = self.snapshot().await;
+        let read = self.snapshot_checked().await?;
         self.run_blocking_gated(len, move |_| read.run(&src)).await
     }
 
@@ -652,7 +730,7 @@ impl AsyncDb {
             return Ok(Vec::new());
         }
         let bytes: usize = queries.iter().map(String::len).sum();
-        let read = self.snapshot().await;
+        let read = self.snapshot_checked().await?;
         self.run_blocking_gated(bytes, move |_| read.run_parallel(queries))
             .await
     }
@@ -674,7 +752,7 @@ impl AsyncDb {
     pub async fn prepare(&self, src: impl Into<String>) -> Result<Prepared, Error> {
         let src = src.into();
         let len = src.len();
-        let read = self.snapshot().await;
+        let read = self.snapshot_checked().await?;
         self.run_blocking_gated(len, move |_| read.prepare(&src))
             .await
     }
@@ -687,7 +765,7 @@ impl AsyncDb {
 
     pub async fn run_prepared(&self, prepared: Prepared) -> Result<Handle, Error> {
         if !prepared.writes {
-            let read = self.snapshot().await;
+            let read = self.snapshot_checked().await?;
             return self
                 .run_blocking_gated(0, move |_| read.run_prepared(&prepared))
                 .await;
@@ -697,7 +775,7 @@ impl AsyncDb {
 
     pub async fn execute_prepared(&self, prepared: Prepared) -> Result<Done, Error> {
         if !prepared.writes {
-            let read = self.snapshot().await;
+            let read = self.snapshot_checked().await?;
             return self
                 .run_blocking_gated(0, move |_| read.run_prepared(&prepared).map(|h| h.done))
                 .await;
@@ -712,7 +790,7 @@ impl AsyncDb {
         params: Vec<(String, Cell)>,
     ) -> Result<Handle, Error> {
         if !prepared.writes {
-            let read = self.snapshot().await;
+            let read = self.snapshot_checked().await?;
             return self
                 .run_blocking_gated(0, move |_| {
                     let pairs: Vec<(&str, Cell)> =
@@ -732,13 +810,13 @@ impl AsyncDb {
     pub async fn run_batch(&self, src: impl Into<String>) -> Result<RecordBatch, Error> {
         let src = src.into();
         let len = src.len();
-        let read = self.snapshot().await;
+        let read = self.snapshot_checked().await?;
         self.run_blocking_gated(len, move |_| read.run_batch(&src))
             .await
     }
 
     pub async fn run_prepared_batch(&self, prepared: Prepared) -> Result<RecordBatch, Error> {
-        let read = self.snapshot().await;
+        let read = self.snapshot_checked().await?;
         self.run_blocking_gated(0, move |_| read.run_prepared_batch(&prepared))
             .await
     }
@@ -769,6 +847,9 @@ impl AsyncDb {
                 return Err(Error::canceled("async checkpoint cancelled before execution"));
             }
             sync_group.wait_idle();
+            if sync_group.needs_recovery() {
+                recover_wal_after_sync_failure(&mut g, &sync_group)?;
+            }
             let res = g.checkpoint();
             if res.is_ok() {
                 sync_group.note_checkpointed();
@@ -824,7 +905,7 @@ impl AsyncDb {
         q.ensure()?;
         let stmt = q.stmt();
         let bytes = stmt.estimate_bytes();
-        let read = self.snapshot().await;
+        let read = self.snapshot_checked().await?;
         self.run_blocking_gated(bytes, move |_| Ok(read.run_stmt(stmt)?.into_rows()))
             .await
     }
@@ -836,7 +917,7 @@ impl AsyncDb {
         q.ensure()?;
         let stmt = q.stmt();
         let bytes = stmt.estimate_bytes();
-        let read = self.snapshot().await;
+        let read = self.snapshot_checked().await?;
         self.run_blocking_gated(bytes, move |_| {
             let rows = read.run_stmt(stmt)?.into_rows();
             row::map_rows(&rows)
@@ -867,16 +948,29 @@ impl AsyncDb {
                 let _ = tx.try_send(vec![Err(err)]);
                 Box::pin(ReceiverStream::new(rx)) as RowChunkStream
             }
-            Ok((slot, queue_wait_ns)) => {
-                let read = self.snapshot().await;
-                spawn_bounded_cursor(
+            Ok((slot, queue_wait_ns)) => match self.snapshot_checked().await {
+                Ok(read) => spawn_bounded_cursor(
                     read,
                     job,
                     Some((slot, queue_wait_ns, deadline)),
                     self.control.limits.max_stream_buffered_rows,
                     receipt_tx,
-                )
-            }
+                ),
+                Err(err) => {
+                    drop(slot);
+                    if let Some(tx) = receipt_tx {
+                        let _ = tx.send(StreamCompletionReceipt {
+                            yielded_rows: 0,
+                            queue_wait_ns,
+                            execution_ns: 0,
+                            completed_cleanly: false,
+                        });
+                    }
+                    let (tx, rx) = mpsc::channel::<Vec<Result<Row, Error>>>(1);
+                    let _ = tx.try_send(vec![Err(err)]);
+                    Box::pin(ReceiverStream::new(rx)) as RowChunkStream
+                }
+            },
         };
         rx_stream.flat_map(futures_util::stream::iter)
     }

@@ -24,9 +24,11 @@ use super::{Db, Done, Handle, ReadDb, Stats};
 
 struct SyncState {
     written_seq: u64,
+    written_log_bytes: u64,
     synced_seq: u64,
     syncing: bool,
     sync_calls: u64,
+    needs_recovery: bool,
     last_error: Option<(u64, u64, Error)>,
 }
 
@@ -39,11 +41,6 @@ pub(crate) struct WalSyncGroup {
 }
 
 impl WalSyncGroup {
-    #[cfg_attr(not(feature = "async"), allow(dead_code))]
-    pub(crate) fn new() -> Self {
-        Self::with_initial_log_bytes(0)
-    }
-
     pub(crate) fn with_initial_log_bytes(init_bytes: u64) -> Self {
         Self {
             written_seq: AtomicU64::new(0),
@@ -51,9 +48,11 @@ impl WalSyncGroup {
             durable_log_bytes: AtomicU64::new(init_bytes),
             state: Mutex::new(SyncState {
                 written_seq: 0,
+                written_log_bytes: init_bytes,
                 synced_seq: 0,
                 syncing: false,
                 sync_calls: 0,
+                needs_recovery: false,
                 last_error: None,
             }),
             cv: Condvar::new(),
@@ -68,11 +67,34 @@ impl WalSyncGroup {
         self.durable_log_bytes.store(bytes, Ordering::Release);
     }
 
+    fn advance_durable_log_bytes(&self, synced_bytes: u64) {
+        let mut cur = self.durable_log_bytes.load(Ordering::Acquire);
+        while synced_bytes > cur {
+            match self.durable_log_bytes.compare_exchange_weak(
+                cur,
+                synced_bytes,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    #[cfg(feature = "async")]
     #[inline]
-    #[allow(dead_code)]
     pub(crate) fn is_all_synced(&self) -> bool {
-        let (s, w) = self.synced_and_written();
-        s >= w
+        let g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        !g.needs_recovery && g.synced_seq >= g.written_seq
+    }
+
+    #[inline]
+    pub(crate) fn needs_recovery(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .needs_recovery
     }
 
     #[inline]
@@ -84,10 +106,11 @@ impl WalSyncGroup {
         (s, w)
     }
 
-    /// Record a deferred `SyncMode::Full` WAL append while holding `db` mutex.
-    fn note_unsynced_write(&self) -> u64 {
+    /// Record a deferred `SyncMode::Full` WAL append (with its ending byte offset) while holding `db` mutex.
+    pub(crate) fn note_unsynced_write(&self, end_log_bytes: u64) -> u64 {
         let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
         g.written_seq += 1;
+        g.written_log_bytes = g.written_log_bytes.max(end_log_bytes);
         let seq = g.written_seq;
         self.written_seq.store(seq, Ordering::Release);
         seq
@@ -97,22 +120,38 @@ impl WalSyncGroup {
     pub(crate) fn note_checkpointed(&self) {
         let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
         g.synced_seq = g.written_seq;
+        g.written_log_bytes = 0;
+        g.needs_recovery = false;
         self.durable_log_bytes.store(0, Ordering::Release);
         self.synced_seq.store(g.synced_seq, Ordering::Release);
         self.cv.notify_all();
     }
 
-    /// The WAL was cut back to its last durable byte after a failed sync, so every write
-    /// that was waiting for a sync is gone: nothing is pending any more and the failure no
-    /// longer applies. Without this, the next reader waits for those rolled-back writes and
-    /// gets the old sync error even after the fault has cleared.
-    pub(crate) fn note_rolled_back_to_durable(&self) {
+    /// The WAL was cut back to its last durable byte after a failed sync. Preserve the sync error
+    /// range up to `g.written_seq` so any concurrent pipelined writer whose un-synced WAL frame
+    /// was truncated in the rollback still receives `Err(...)`, while readers and post-recovery
+    /// callers see a clean durable watermark at `durable_bytes`.
+    pub(crate) fn note_rolled_back_to_durable(&self, durable_bytes: u64, reason: &str) {
         let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
         while g.syncing {
             g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
         }
-        g.synced_seq = g.written_seq;
-        g.last_error = None;
+        let rolled_hi = g.written_seq;
+        if rolled_hi > g.synced_seq || g.needs_recovery {
+            let err_lo = g
+                .last_error
+                .as_ref()
+                .map_or(g.synced_seq, |(lo, _, _)| *lo);
+            let err_val = g
+                .last_error
+                .as_ref()
+                .map(|(_, _, e)| e.clone())
+                .unwrap_or_else(|| Error::runtime(reason));
+            g.last_error = Some((err_lo, rolled_hi, err_val));
+        }
+        g.synced_seq = rolled_hi;
+        g.written_log_bytes = durable_bytes;
+        g.needs_recovery = false;
         self.synced_seq.store(g.synced_seq, Ordering::Release);
         self.cv.notify_all();
     }
@@ -127,12 +166,19 @@ impl WalSyncGroup {
 
     /// Wait until all previously written WAL frames have been synced (used by durable readers).
     pub(crate) fn wait_all_written_synced(&self, sync_file: Option<File>) -> Result<u64, Error> {
-        let (s, w) = self.synced_and_written();
-        if s >= w {
-            return Ok(s);
-        }
         let target = {
-            let g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            while g.syncing {
+                g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+            }
+            if g.needs_recovery {
+                let err = g
+                    .last_error
+                    .as_ref()
+                    .map(|(_, _, e)| e.clone())
+                    .unwrap_or_else(|| Error::runtime("WAL sync failed and requires recovery"));
+                return Err(err);
+            }
             if g.synced_seq >= g.written_seq {
                 return Ok(g.synced_seq);
             }
@@ -144,6 +190,14 @@ impl WalSyncGroup {
             let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
             while g.synced_seq < target && g.syncing {
                 g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+            }
+            if g.needs_recovery {
+                let err = g
+                    .last_error
+                    .as_ref()
+                    .map(|(_, _, e)| e.clone())
+                    .unwrap_or_else(|| Error::runtime("WAL sync failed and requires recovery"));
+                return Err(err);
             }
         }
         Ok(self.synced_seq.load(Ordering::Acquire))
@@ -172,16 +226,25 @@ impl WalSyncGroup {
             {
                 return Err(err.clone());
             }
-            if g.synced_seq >= target_seq {
+            if g.synced_seq >= target_seq && !g.needs_recovery {
                 return Ok(());
             }
             if g.syncing {
                 g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
                 continue;
             }
+            if g.needs_recovery {
+                let err = g
+                    .last_error
+                    .as_ref()
+                    .map(|(_, _, e)| e.clone())
+                    .unwrap_or_else(|| Error::runtime("WAL sync failed and requires recovery"));
+                return Err(err);
+            }
             g.syncing = true;
             let batch_lo = g.synced_seq;
             let batch_hi = g.written_seq.max(target_seq);
+            let batch_bytes = g.written_log_bytes;
             drop(g);
 
             let mut panic_guard = SyncingResetGuard(self, true);
@@ -194,18 +257,15 @@ impl WalSyncGroup {
             g.sync_calls += 1;
             match sync_res {
                 Ok(()) => {
-                    if let Ok(meta) = sync_file.metadata() {
-                        self.durable_log_bytes.store(meta.len(), Ordering::Release);
-                    }
+                    self.advance_durable_log_bytes(batch_bytes);
                     g.synced_seq = g.synced_seq.max(batch_hi);
-                    if g.last_error.as_ref().is_some_and(|(_, hi, _)| *hi <= batch_lo) {
-                        g.last_error = None;
-                    }
                     self.synced_seq.store(g.synced_seq, Ordering::Release);
                     self.cv.notify_all();
                 }
                 Err(err) => {
-                    g.last_error = Some((batch_lo, batch_hi, err.clone()));
+                    let fail_hi = g.written_seq.max(batch_hi);
+                    g.needs_recovery = true;
+                    g.last_error = Some((batch_lo, fail_hi, err.clone()));
                     self.cv.notify_all();
                     return Err(err);
                 }
@@ -285,6 +345,9 @@ impl SharedDb {
     /// automatically coalesces its WAL `fsync` with concurrent writers.
     pub fn transaction(&self) -> Result<SharedTransaction<'_>, Error> {
         let mut guard = self.lock_db()?;
+        if self.inner.sync_group.needs_recovery() {
+            recover_wal_after_sync_failure(&mut guard, &self.inner.sync_group)?;
+        }
         if !guard.store.fts_deferred_doc_swaps.is_empty() {
             guard.store.flush_fts_deferred_docs();
         }
@@ -353,6 +416,11 @@ pub(crate) fn defer_db_write_op<T>(
     sync_group: &WalSyncGroup,
     op: impl FnOnce(&mut Db) -> Result<T, Error>,
 ) -> (Result<T, Error>, Option<(u64, File)>) {
+    if sync_group.needs_recovery()
+        && let Err(e) = recover_wal_after_sync_failure(db, sync_group)
+    {
+        return (Err(e), None);
+    }
     let prev_gen = db.store.r#gen;
     let prev_log_bytes = db.persist.as_ref().map(|p| p.log_bytes).unwrap_or(0);
     let will_auto_ckpt = persist_will_auto_ckpt(db);
@@ -380,7 +448,7 @@ pub(crate) fn defer_db_write_op<T>(
             } else {
                 match p.log.try_clone() {
                     Ok(f) => {
-                        let seq = sync_group.note_unsynced_write();
+                        let seq = sync_group.note_unsynced_write(p.log_bytes);
                         Some((seq, f))
                     }
                     Err(_) => {
@@ -405,80 +473,99 @@ pub(crate) fn defer_db_write_op<T>(
     (out, pending)
 }
 
+/// Shared crash/fault recovery helper for both [`SharedDb`] and [`crate::AsyncDb`].
+/// Truncates un-synced WAL bytes back to `sync_group.durable_log_bytes()`, reloads `Store` and
+/// `Catalog` from snapshot+WAL, and marks the sync barrier rolled back only on success.
+pub(crate) fn recover_wal_after_sync_failure(
+    db: &mut Db,
+    sync_group: &WalSyncGroup,
+) -> Result<(), Error> {
+    let durable_bytes = sync_group.durable_log_bytes();
+    let Some(dir) = db.persist.as_ref().map(|p| p.dir.clone()) else {
+        return Ok(());
+    };
+    let need_rollback = db
+        .persist
+        .as_ref()
+        .is_some_and(|p| p.log_bytes != durable_bytes);
+    if !need_rollback && !sync_group.needs_recovery() {
+        return Ok(());
+    }
+    if !need_rollback {
+        sync_group.note_rolled_back_to_durable(durable_bytes, "WAL rolled back after sync failure");
+        return Ok(());
+    }
+    if let Some(p) = db.persist.as_mut() {
+        // The rollback truncate must be durable, not a bare `set_len`: the same class
+        // of crash that forced this recovery could otherwise lose the rollback itself
+        // and resurrect un-synced frames on the next replay. `truncate_log_with_sync`
+        // fsyncs the truncation and re-marks the fd's synced watermark in the
+        // fault-injection harness (`note_wal_fd_synced`).
+        crate::persist::truncate_log_with_sync(
+            &mut p.log,
+            durable_bytes,
+            crate::persist::SyncMode::Full,
+        )?;
+        p.log_bytes = durable_bytes;
+    }
+    let base_cat = crate::catalog::fixture();
+    let snap_opt = crate::persist::read_snapshot(&dir)?;
+    let start = snap_opt.as_ref().map_or(0, |s| s.log_offset);
+    let mut restored = match snap_opt {
+        Some(s) => crate::store::Store::from_snapshot(&dir, s)?,
+        None => {
+            let mut st = crate::store::Store::empty(base_cat.embed_id.clone());
+            st.data_dir = Some(dir.clone());
+            st
+        }
+    };
+    let min_gen = restored.r#gen;
+    let mut wal_index = Vec::new();
+    if let Some(p) = db.persist.as_mut() {
+        crate::persist::replay_log_indexed(
+            &mut p.log,
+            min_gen,
+            start,
+            Some(&mut wal_index),
+            &mut |rec| {
+                if rec.r#gen > restored.r#gen {
+                    restored.try_apply_pack_mem_only(&rec.pack)?;
+                    restored.next_id = rec.next_id;
+                    restored.r#gen = rec.r#gen;
+                }
+                Ok(())
+            },
+        )?;
+        std::io::Seek::seek(&mut p.log, std::io::SeekFrom::Start(durable_bytes))
+            .map_err(crate::persist::io_err)?;
+        p.wal_index = wal_index;
+    }
+    let mut live_cat = base_cat;
+    restored.merge_extras_into(&mut live_cat);
+    restored.ensure_fts(&live_cat);
+    db.store = restored;
+    db.catalog = live_cat;
+    db.reader_cache = None;
+    db.clear_plan_cache();
+    let cat_hash = db.catalog.hash_str().to_string();
+    if let Some(p) = db.persist.as_mut() {
+        p.catalog_hash = cat_hash;
+    }
+    sync_group.note_rolled_back_to_durable(durable_bytes, "WAL rolled back after sync failure");
+    Ok(())
+}
+
 impl SharedDb {
     pub(crate) fn recover_after_sync_failure(&self) {
         let Ok(mut db) = self.lock_db() else {
             return;
         };
-        let durable_bytes = self.inner.sync_group.durable_log_bytes();
-        let Some(dir) = db.persist.as_ref().map(|p| p.dir.clone()) else {
-            return;
-        };
-        let need_rollback = db
-            .persist
-            .as_ref()
-            .is_some_and(|p| p.log_bytes != durable_bytes);
-        if !need_rollback {
-            // The log holds only durable bytes: nothing is waiting for a sync.
-            self.inner.sync_group.note_rolled_back_to_durable();
-            return;
-        }
-        if let Some(p) = db.persist.as_mut() {
-            let _ = p.log.set_len(durable_bytes);
-            let _ = std::io::Seek::seek(&mut p.log, std::io::SeekFrom::Start(durable_bytes));
-            crate::persist::fault_fs::note_wal_fd_synced(&p.log, durable_bytes);
-            p.log_bytes = durable_bytes;
-        }
-        let base_cat = crate::catalog::fixture();
-        let snap_opt = crate::persist::read_snapshot(&dir).ok().flatten();
-        let start = snap_opt.as_ref().map_or(0, |s| s.log_offset);
-        let mut restored = match snap_opt {
-            Some(s) => match crate::store::Store::from_snapshot(&dir, s) {
-                Ok(st) => st,
-                Err(_) => return,
-            },
-            None => {
-                let mut st = crate::store::Store::empty(base_cat.embed_id.clone());
-                st.data_dir = Some(dir.clone());
-                st
+        if recover_wal_after_sync_failure(&mut db, &self.inner.sync_group).is_ok() {
+            self.inner.db_gen.store(db.store.r#gen, Ordering::Release);
+            if let Ok(mut wg) = self.inner.cached_reader.write() {
+                *wg = None;
             }
-        };
-        let min_gen = restored.r#gen;
-        let mut wal_index = Vec::new();
-        if let Some(p) = db.persist.as_mut() {
-            let _ = crate::persist::replay_log_indexed(
-                &mut p.log,
-                min_gen,
-                start,
-                Some(&mut wal_index),
-                &mut |rec| {
-                    if rec.r#gen > restored.r#gen {
-                        restored.apply_pack_mem_only(&rec.pack);
-                        restored.next_id = rec.next_id;
-                        restored.r#gen = rec.r#gen;
-                    }
-                    Ok(())
-                },
-            );
-            let _ = std::io::Seek::seek(&mut p.log, std::io::SeekFrom::Start(durable_bytes));
-            p.wal_index = wal_index;
         }
-        let mut live_cat = base_cat;
-        restored.merge_extras_into(&mut live_cat);
-        restored.ensure_fts(&live_cat);
-        db.store = restored;
-        db.catalog = live_cat;
-        db.reader_cache = None;
-        db.clear_plan_cache();
-        let cat_hash = db.catalog.hash_str().to_string();
-        if let Some(p) = db.persist.as_mut() {
-            p.catalog_hash = cat_hash;
-        }
-        self.inner.db_gen.store(db.store.r#gen, Ordering::Release);
-        if let Ok(mut wg) = self.inner.cached_reader.write() {
-            *wg = None;
-        }
-        self.inner.sync_group.note_rolled_back_to_durable();
     }
 
     /// Attach or remove a pluggable [`crate::persist::FaultFs`] I/O fault shim on the underlying writer.
@@ -511,7 +598,8 @@ impl SharedDb {
     /// the writer lock).
     pub fn reader(&self) -> Result<ReadDb, Error> {
         // Lock-free fast path: read cached snapshot first, then verify atomic sync & gen watermarks.
-        if let Ok(rg) = self.inner.cached_reader.read()
+        if !self.inner.sync_group.needs_recovery()
+            && let Ok(rg) = self.inner.cached_reader.read()
             && let Some((cached_seq, cached_gen, ref rdb)) = *rg
         {
             let (s_seq, w_seq) = self.inner.sync_group.synced_and_written();
@@ -521,6 +609,12 @@ impl SharedDb {
             }
         }
         let mut db = self.lock_db()?;
+        if self.inner.sync_group.needs_recovery() {
+            recover_wal_after_sync_failure(&mut db, &self.inner.sync_group)?;
+            if let Ok(mut wg) = self.inner.cached_reader.write() {
+                *wg = None;
+            }
+        }
         let sync_file = db.persist.as_ref().and_then(|p| {
             (p.sync == SyncMode::Full && p.log_bytes > 0)
                 .then(|| p.log.try_clone().ok())
@@ -552,6 +646,9 @@ impl SharedDb {
     pub fn checkpoint(&self) -> Result<(), Error> {
         let mut db = self.lock_db()?;
         self.inner.sync_group.wait_idle();
+        if self.inner.sync_group.needs_recovery() {
+            recover_wal_after_sync_failure(&mut db, &self.inner.sync_group)?;
+        }
         db.checkpoint()?;
         self.inner.db_gen.store(db.store.r#gen, Ordering::Release);
         self.inner.sync_group.note_checkpointed();
@@ -716,7 +813,7 @@ impl SharedTransaction<'_> {
                     None
                 } else {
                     let f = p.log.try_clone().map_err(crate::persist::io_err)?;
-                    let seq = self.shared.inner.sync_group.note_unsynced_write();
+                    let seq = self.shared.inner.sync_group.note_unsynced_write(p.log_bytes);
                     Some((seq, f))
                 }
             }

@@ -180,6 +180,18 @@ pub struct ServerConfig {
     pub workload_groups: BTreeMap<String, WorkloadGroup>,
     pub default_workload_group: WorkloadGroup,
     pub io_timeout: Duration,
+    /// Maximum number of simultaneously open client connections. New connections beyond the
+    /// limit are closed immediately at accept time without spawning a handler thread.
+    /// `0` disables the limit (not recommended outside trusted networks).
+    pub max_connections: usize,
+    /// Maximum time a newly accepted connection may take to deliver its first complete
+    /// `LINS\x01` frame (header plus payload). A connection that sends nothing — or dribbles
+    /// bytes slower than this budget — is closed, bounding the thread cost of unauthenticated
+    /// slow-loris style peers. The deadline applies only to the FIRST frame: once a session
+    /// is established the connection may idle between requests indefinitely (idle reads are
+    /// governed by shutdown polling and `io_timeout` applies to in-progress reads only).
+    /// `Duration::ZERO` disables the deadline.
+    pub handshake_timeout: Duration,
 }
 
 impl Default for ServerConfig {
@@ -197,6 +209,8 @@ impl Default for ServerConfig {
             workload_groups: BTreeMap::new(),
             default_workload_group: WorkloadGroup::default(),
             io_timeout: Duration::from_secs(30),
+            max_connections: 1024,
+            handshake_timeout: Duration::from_secs(10),
         }
     }
 }
@@ -216,6 +230,8 @@ impl fmt::Debug for ServerConfig {
             .field("workload_groups", &self.workload_groups)
             .field("default_workload_group", &self.default_workload_group)
             .field("io_timeout", &self.io_timeout)
+            .field("max_connections", &self.max_connections)
+            .field("handshake_timeout", &self.handshake_timeout)
             .finish()
     }
 }
@@ -398,12 +414,19 @@ enum ReadFrameStatus {
     Eof,
 }
 
+/// Read one frame into `read_buf` (payload only, CRC-verified).
+///
+/// When `frame_deadline` is `Some`, the whole frame — header and payload — must arrive before
+/// that instant, or the read fails with a timeout error. The deadline path polls the socket in
+/// `IDLE_POLL_SLICE` slices so `shutdown` stays responsive; it is used by the server for the
+/// first frame of a connection only (see `ServerConfig::handshake_timeout`).
 fn read_frame_into(
     stream: &mut NetStream,
     shutdown: Option<&AtomicBool>,
     io_timeout: Duration,
     max_frame_bytes: usize,
     read_buf: &mut Vec<u8>,
+    frame_deadline: Option<Instant>,
 ) -> Result<ReadFrameStatus, Error> {
     if read_buf.capacity() > RETAIN_BUF_CAP {
         read_buf.clear();
@@ -414,7 +437,13 @@ fn read_frame_into(
     let idle_slice = IDLE_POLL_SLICE.min(io_timeout);
 
     while read_hdr < 10 {
-        if shutdown.is_some() && read_hdr == 0 {
+        if let Some(deadline) = frame_deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io_err("timed out waiting for first frame"));
+            }
+            let _ = stream.set_read_timeout(Some(idle_slice.min(remaining.max(Duration::from_millis(1)))));
+        } else if shutdown.is_some() && read_hdr == 0 {
             let _ = stream.set_read_timeout(Some(idle_slice));
         }
         match stream.read(&mut hdr[read_hdr..]) {
@@ -425,12 +454,23 @@ fn read_frame_into(
                 return Err(io_err("unexpected EOF in frame header"));
             }
             Ok(n) => {
-                if read_hdr == 0 && shutdown.is_some() {
+                if frame_deadline.is_none() && read_hdr == 0 && shutdown.is_some() {
                     let _ = stream.set_read_timeout(Some(io_timeout));
                 }
                 read_hdr += n;
             }
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                if let Some(deadline) = frame_deadline {
+                    if Instant::now() >= deadline {
+                        return Err(io_err("timed out waiting for first frame"));
+                    }
+                    if let Some(flag) = shutdown
+                        && flag.load(Ordering::Acquire)
+                    {
+                        return Ok(ReadFrameStatus::Eof);
+                    }
+                    continue;
+                }
                 if let Some(flag) = shutdown {
                     if flag.load(Ordering::Acquire) {
                         return Ok(ReadFrameStatus::Eof);
@@ -461,7 +501,36 @@ fn read_frame_into(
     }
 
     let wire_tail_len = len + 8;
-    if wire_tail_len <= (1 << 20) || read_buf.capacity() >= wire_tail_len {
+    if let Some(deadline) = frame_deadline {
+        // First frame under a handshake deadline: read incrementally in small slices so the
+        // deadline keeps applying to the payload too, without zero-filling the full declared
+        // length up front.
+        read_buf.clear();
+        read_buf.reserve(wire_tail_len.min(1 << 20));
+        let mut chunk = [0u8; 8192];
+        while read_buf.len() < wire_tail_len {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io_err("timed out waiting for first frame"));
+            }
+            let want = (wire_tail_len - read_buf.len()).min(chunk.len());
+            let _ = stream
+                .set_read_timeout(Some(idle_slice.min(remaining.max(Duration::from_millis(1)))));
+            match stream.read(&mut chunk[..want]) {
+                Ok(0) => return Err(io_err("unexpected EOF in frame payload")),
+                Ok(n) => read_buf.extend_from_slice(&chunk[..n]),
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    if let Some(flag) = shutdown
+                        && flag.load(Ordering::Acquire)
+                    {
+                        return Ok(ReadFrameStatus::Eof);
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => return Err(io_err(e)),
+            }
+        }
+    } else if wire_tail_len <= (1 << 20) || read_buf.capacity() >= wire_tail_len {
         read_buf.resize(wire_tail_len, 0);
         stream.read_exact(&mut read_buf[..wire_tail_len]).map_err(io_err)?;
     } else {
@@ -531,6 +600,7 @@ struct ServerState {
     gen_cv: Condvar,
     shutdown: AtomicBool,
     listen_addr: String,
+    active_conns: AtomicUsize,
     replicas: Mutex<BTreeMap<String, (u64, Instant)>>,
     max_replica_lag_gens: AtomicU64,
     config: ServerConfig,
@@ -607,7 +677,7 @@ impl ServerState {
         req_name: Option<&str>,
         conn_name: Option<&str>,
     ) -> Result<&'a WorkloadGroup, (u8, String)> {
-        let chosen = req_name.or(conn_name);
+        let chosen = conn_name.or(req_name);
         match chosen {
             None | Some("default") | Some("") => Ok(&self.config.default_workload_group),
             Some(name) => self
@@ -678,8 +748,25 @@ pub struct ServerHandle {
 }
 
 impl LinServer {
+    /// Start a networked Lin server enforcing `policy` on all read, write, and admin paths (`A-04`).
+    pub fn start_with_policy(
+        mut db: Db,
+        config: ServerConfig,
+        policy: crate::security::CapabilityPolicy,
+    ) -> Result<ServerHandle, Error> {
+        db.set_capability_policy(Some(policy));
+        Self::start(db, config)
+    }
+
     /// Start a networked Lin server wrapping `db` using `config`.
     pub fn start(mut db: Db, config: ServerConfig) -> Result<ServerHandle, Error> {
+        if let Some(ref token) = config.token
+            && token.trim().is_empty()
+        {
+            return Err(Error::runtime(
+                "server auth token must not be empty or whitespace-only",
+            ));
+        }
         if config.role == NodeRole::Follower && !db.is_follower() && config.follower.is_some() {
             // Note: follower sync uses apply_wal which accepts in-memory Db or open_follower.
             // If durable primary accidentally configured as Follower without open_follower, fail upfront cleanly.
@@ -717,6 +804,7 @@ impl LinServer {
             gen_cv: Condvar::new(),
             shutdown: AtomicBool::new(false),
             listen_addr: addr.to_string(),
+            active_conns: AtomicUsize::new(0),
             replicas: Mutex::new(BTreeMap::new()),
             max_replica_lag_gens: AtomicU64::new(0),
             config: config.clone(),
@@ -759,6 +847,12 @@ impl LinServer {
 impl ServerHandle {
     pub fn local_addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    /// Number of currently open client connections (the gauge enforced against
+    /// [`ServerConfig::max_connections`]).
+    pub fn active_connections(&self) -> usize {
+        self.state.active_conns.load(Ordering::Acquire)
     }
 
     pub fn r#gen(&self) -> u64 {
@@ -936,6 +1030,15 @@ impl Drop for ServerHandle {
     }
 }
 
+/// Decrements the server's active-connection gauge when the handler thread exits.
+struct ActiveConnGuard(Arc<ServerState>);
+
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        self.0.active_conns.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 fn run_accept_loop(
     listener: TcpListener,
     tls_cfg: Option<Arc<RustlsServerConfig>>,
@@ -954,9 +1057,18 @@ fn run_accept_loop(
             break;
         }
         let _ = tcp.set_nodelay(true);
+        // Admission control: beyond `max_connections` the connection is closed on the spot
+        // (no thread, no TLS handshake, no frame reads). `0` disables the limit.
+        let max_conns = state.config.max_connections;
+        let prev = state.active_conns.fetch_add(1, Ordering::AcqRel);
+        if max_conns > 0 && prev >= max_conns {
+            state.active_conns.fetch_sub(1, Ordering::AcqRel);
+            continue;
+        }
         let tls = tls_cfg.clone();
         let st = Arc::clone(&state);
         let handle = thread::spawn(move || {
+            let _conn_guard = ActiveConnGuard(Arc::clone(&st));
             let Ok(mut stream) = accept_net_stream(tcp, tls, st.config.io_timeout) else {
                 return;
             };
@@ -1229,6 +1341,13 @@ fn handle_client_connection(stream: &mut NetStream, state: &Arc<ServerState>) {
     let mut read_buf = Vec::with_capacity(512);
     let mut write_buf = Vec::with_capacity(512);
     let mut ack_chan: Option<WriteAckChan> = None;
+    // Slow-loris bound: the first complete frame must arrive within `handshake_timeout`.
+    // Afterwards the connection may idle between requests without any deadline.
+    let mut first_frame_deadline = if state.config.handshake_timeout.is_zero() {
+        None
+    } else {
+        Some(Instant::now() + state.config.handshake_timeout)
+    };
 
     loop {
         if state.shutdown.load(Ordering::Acquire) {
@@ -1244,11 +1363,13 @@ fn handle_client_connection(stream: &mut NetStream, state: &Arc<ServerState>) {
                 PREAUTH_MAX_FRAME_BYTES
             },
             &mut read_buf,
+            first_frame_deadline,
         ) {
             Ok(ReadFrameStatus::Eof) => break,
             Ok(ReadFrameStatus::Frame(op)) => op,
             Err(_) => break,
         };
+        first_frame_deadline = None;
 
         begin_frame_buf(&mut write_buf, op);
         if let Err((code, msg)) = dispatch_rpc(
@@ -1870,7 +1991,7 @@ impl ServerClient {
         push_str(&mut write_buf, self.opts.token.as_deref().unwrap_or(""))?;
         push_opt_str(&mut write_buf, self.opts.workload_group.as_deref())?;
         finish_and_write_frame(&mut stream, &mut write_buf)?;
-        match read_frame_into(&mut stream, None, self.opts.timeout, MAX_FRAME_BYTES, &mut read_buf)? {
+        match read_frame_into(&mut stream, None, self.opts.timeout, MAX_FRAME_BYTES, &mut read_buf, None)? {
             ReadFrameStatus::Frame(op) if op == OP_HELLO => {}
             ReadFrameStatus::Frame(op) => {
                 return Err(Error::runtime(format!("unexpected hello reply op {op}")));
@@ -1961,6 +2082,7 @@ impl ServerClient {
             self.opts.timeout,
             MAX_FRAME_BYTES,
             &mut conn.read_buf,
+            None,
         )? {
             ReadFrameStatus::Frame(resp_op) => {
                 if resp_op != op {

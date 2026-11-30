@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import threading
 from typing import Any
 
 from ._ffi import (
@@ -84,6 +85,7 @@ class LinDb:
 
     def __init__(self, binding: _FfiBinding, handle: ctypes.c_void_p) -> None:
         self._binding = binding
+        self._lock = threading.RLock()
         self._handle: ctypes.c_void_p | None = handle
 
     @classmethod
@@ -118,67 +120,88 @@ class LinDb:
 
     @property
     def closed(self) -> bool:
-        return self._handle is None or not self._handle.value
+        with self._lock:
+            return self._handle is None or not self._handle.value
 
     def _require_handle(self) -> ctypes.c_void_p:
-        if self._handle is None or not self._handle.value:
-            raise LinClosedError(LIN_ERR_CLOSED, "LinDb handle is already closed")
-        return self._handle
+        with self._lock:
+            if self._handle is None or not self._handle.value:
+                raise LinClosedError(LIN_ERR_CLOSED, "LinDb handle is already closed")
+            return self._handle
 
     def execute(self, stmt: str | bytes) -> int:
         """Execute a DDL/DML statement and return the affected row count."""
-        handle = self._require_handle()
         encoded = encode_strict_utf8_cstr(stmt, "stmt")
         affected = ctypes.c_uint64(0)
-        rc = int(
-            self._binding.lib.lin_db_execute(handle, encoded, ctypes.byref(affected))
-        )
-        if rc != LIN_OK:
-            self._binding.raise_last_error(rc)
+        with self._lock:
+            handle = self._require_handle()
+            rc = int(
+                self._binding.lib.lin_db_execute(handle, encoded, ctypes.byref(affected))
+            )
+            if rc != LIN_OK:
+                self._binding.raise_last_error(rc)
         return int(affected.value)
 
     def query(self, stmt: str | bytes) -> list[dict[str, Any]]:
         """Execute a Lin query/program and decode result rows as `list[dict]`."""
-        handle = self._require_handle()
         encoded = encode_strict_utf8_cstr(stmt, "stmt")
         out_json = ctypes.c_void_p(0)
-        rc = int(
-            self._binding.lib.lin_db_query_json(handle, encoded, ctypes.byref(out_json))
-        )
-        if rc != LIN_OK:
-            self._binding.raise_last_error(rc)
-        raw_json = self._binding.read_and_free_c_string(out_json)
+        with self._lock:
+            handle = self._require_handle()
+            rc = int(
+                self._binding.lib.lin_db_query_json(
+                    handle, encoded, ctypes.byref(out_json)
+                )
+            )
+            if rc != LIN_OK:
+                self._binding.raise_last_error(rc)
+            raw_json = self._binding.read_and_free_c_string(out_json)
         return parse_query_rows_json(raw_json)
 
     def checkpoint(self) -> None:
         """Force a durable checkpoint and WAL compaction."""
-        handle = self._require_handle()
-        rc = int(self._binding.lib.lin_db_checkpoint(handle))
-        if rc != LIN_OK:
-            self._binding.raise_last_error(rc)
+        with self._lock:
+            handle = self._require_handle()
+            rc = int(self._binding.lib.lin_db_checkpoint(handle))
+            if rc != LIN_OK:
+                self._binding.raise_last_error(rc)
 
     def close(self) -> None:
         """Idempotently close and deallocate the underlying native handle."""
-        if self._handle is None or not self._handle.value:
-            self._handle = None
-            return
-        handle = self._handle
-        self._handle = None
-        rc = int(self._binding.lib.lin_db_close(handle))
-        if rc != LIN_OK:
-            self._binding.raise_last_error(rc)
+        with self._lock:
+            if self._handle is None or not self._handle.value:
+                self._handle = None
+                return
+            handle = self._handle
+            try:
+                rc = int(self._binding.lib.lin_db_close(handle))
+            finally:
+                self._handle = None
+            if rc != LIN_OK:
+                self._binding.raise_last_error(rc)
 
     def __enter__(self) -> LinDb:
-        self._require_handle()
-        return self
+        with self._lock:
+            self._require_handle()
+            return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.close()
 
     def __del__(self) -> None:
+        lock = getattr(self, "_lock", None)
         handle = getattr(self, "_handle", None)
         binding = getattr(self, "_binding", None)
-        if handle is not None and getattr(handle, "value", None) and binding is not None:
+        if lock is not None:
+            with lock:
+                handle = getattr(self, "_handle", None)
+                if handle is not None and getattr(handle, "value", None) and binding is not None:
+                    self._handle = None
+                    try:
+                        binding.lib.lin_db_close(handle)
+                    except Exception:
+                        pass
+        elif handle is not None and getattr(handle, "value", None) and binding is not None:
             self._handle = None
             try:
                 binding.lib.lin_db_close(handle)

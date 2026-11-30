@@ -1561,6 +1561,7 @@ fn build_sample_snapshot(rows: &[Row]) -> Snapshot {
         extra_filters: BTreeMap::new(),
         extra_owned: BTreeMap::new(),
         cold_collections: Vec::new(),
+        extra_constraints: BTreeMap::new(),
     }
 }
 
@@ -1579,6 +1580,7 @@ fn as_snapshot_ref(s: &Snapshot) -> SnapshotRef<'_> {
         extra_filters: &s.extra_filters,
         extra_owned: &s.extra_owned,
         cold_collections: &s.cold_collections,
+        extra_constraints: &s.extra_constraints,
     }
 }
 
@@ -1675,6 +1677,7 @@ fn item_lin_0175(ctx: &BenchCtx, arm: Arm, samples: usize) -> Result<ItemMeasure
         extra_filters: BTreeMap::new(),
         extra_owned: BTreeMap::new(),
         cold_collections: Vec::new(),
+        extra_constraints: BTreeMap::new(),
     };
 
     time_samples(samples, "encoded_bytes", |_| {

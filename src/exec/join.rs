@@ -3728,13 +3728,8 @@ fn partition_into(
                 let mut slot = crate::store::row::FieldSlot::new(field);
                 Column::project_text(selected.iter().map(|&i| col_rows.get(i).and_then(|row| slot.get(row))))
             };
-            let (ids, titles) = if left_len >= 32_768 {
-                std::thread::scope(|scope| {
-                    let ids = scope.spawn(|| project("id"));
-                    let titles = project("title");
-                    (ids.join().unwrap(), titles)
-                })
-            } else { (project("id"), project("title")) };
+            let ids = project("id");
+            let titles = project("title");
             if let (Some(ids), Some(titles)) = (ids, titles) {
                 let mut batch = RecordBatch { names: names_arc, cols: vec![ids, titles] };
                 finish_batch(&mut batch, skip_n, explicit_take);
@@ -3914,6 +3909,9 @@ fn partition_into(
             }
             push_project_batch_row_slots(&mut batch, row, &mut proj_slots);
             emitted += 1;
+            if emitted > self.quotas.max_join_expansion {
+                return None;
+            }
             if max_needed.is_some_and(|lim| emitted >= lim) {
                 break;
             }
@@ -3983,6 +3981,15 @@ fn partition_into(
         }
 
         let (left_join, right_col, on) = join?;
+        if !q.ignore_filter
+            && self
+                .catalog
+                .collection(right_col)
+                .and_then(|c| c.filter.as_ref())
+                .is_some()
+        {
+            return None;
+        }
         let fields = fields?;
         let names = field_names(fields);
         if names.is_empty() {
@@ -4189,6 +4196,9 @@ fn partition_into(
                 }
             }
             emitted += 1;
+            if emitted > self.quotas.max_join_expansion {
+                return None;
+            }
             if max_needed.is_some_and(|lim| emitted >= lim) {
                 break;
             }
@@ -4267,6 +4277,9 @@ fn partition_into(
                     .ok()
                     .flatten()
                 {
+                    if batch.n() > self.quotas.max_join_expansion {
+                        return None;
+                    }
                     finish_batch(&mut batch, skip_n, explicit_take);
                     return Some(batch);
                 }
@@ -4449,10 +4462,17 @@ fn partition_into(
                             };
                             batch.cols[col_i].push(cell);
                         }
+                        if batch.n() > self.quotas.max_join_expansion {
+                            failed = true;
+                            return false;
+                        }
                         max_needed.is_none_or(|lim| batch.n() < lim)
                     })
                     .ok()?;
                 if failed {
+                    return None;
+                }
+                if batch.n() > self.quotas.max_join_expansion {
                     return None;
                 }
                 if streamed {
@@ -4495,6 +4515,9 @@ fn partition_into(
                     continue;
                 }
                 push_join_batch_row_slots(&mut batch, left_row, right_cells, &mut join_slots);
+                if batch.n() > self.quotas.max_join_expansion {
+                    return None;
+                }
                 if max_needed.is_some_and(|lim| batch.n() >= lim) {
                     break;
                 }
@@ -4550,6 +4573,9 @@ fn partition_into(
                     continue;
                 }
                 push_join_batch_row_slots(&mut batch, left_row, right_cells, &mut join_slots);
+                if batch.n() > self.quotas.max_join_expansion {
+                    return None;
+                }
                 if max_needed.is_some_and(|lim| batch.n() >= lim) {
                     break;
                 }
@@ -4595,6 +4621,9 @@ fn partition_into(
                 continue;
             }
             push_join_batch_row_slots(&mut batch, left_row, right_cells, &mut join_slots);
+            if batch.n() > self.quotas.max_join_expansion {
+                return None;
+            }
             if max_needed.is_some_and(|lim| batch.n() >= lim) {
                 break;
             }
@@ -4622,6 +4651,7 @@ fn partition_into(
         let (right_fields, plan) = plan_join_fields("users", names);
         let users_id = self.store.users_id();
         let users_email = self.store.users_email();
+        let users_rows = self.store.collection("users");
         let store_users_by_id = self
             .store
             .by_id
@@ -4799,6 +4829,9 @@ fn partition_into(
                             handles.into_iter().map(|h| h.join().unwrap()).collect()
                         });
                     let total_rows: usize = parts.iter().map(|(c0, _, _)| c0.len()).sum();
+                    if total_rows > self.quotas.max_join_expansion {
+                        return None;
+                    }
                     if total_rows == 0 {
                         return Some(RecordBatch::empty(names_arc));
                     }
@@ -4927,7 +4960,13 @@ fn partition_into(
                                                     Some("email") => {
                                                         Cell::Text(Arc::clone(&users_email[ui]))
                                                     }
-                                                    _ => Cell::Null,
+                                                    Some(fname) => users_rows
+                                                        .get(ui)
+                                                        .and_then(|r| {
+                                                            r.get(fname).map(Cell::clone_for_borrow)
+                                                        })
+                                                        .unwrap_or(Cell::Null),
+                                                    None => Cell::Null,
                                                 },
                                                 None => Cell::Null,
                                             }
@@ -4943,6 +4982,9 @@ fn partition_into(
                 });
                 let mut batch = RecordBatch::empty(names_arc);
                 let total_rows: usize = thread_batches.iter().map(|b| b.n()).sum();
+                if total_rows > self.quotas.max_join_expansion {
+                    return None;
+                }
                 for col_i in 0..batch.cols.len() {
                     batch.cols[col_i].reserve(total_rows);
                 }
@@ -4968,18 +5010,7 @@ fn partition_into(
             }
             let uniform_tag = if !orders_total_tag.is_empty() {
                 let t0 = orders_total_tag[0];
-                let check_len = if matches!(source, JoinLeftSource::Scan { .. })
-                    && total_gt.is_none()
-                    && !need_row_filter
-                    && left_join
-                {
-                    init_cap.min(orders_total_tag.len())
-                } else {
-                    orders_total_tag.len()
-                };
-                if (t0 == 0 || t0 == 1)
-                    && orders_total_tag[..check_len].iter().all(|&t| t == t0)
-                {
+                if t0 < 2 && orders_total_tag.iter().all(|&t| t == t0) {
                     Some(t0)
                 } else {
                     None
@@ -5052,6 +5083,9 @@ fn partition_into(
                 }
                 if max_needed.is_some_and(|lim| col0.len() >= lim) {
                     break;
+                }
+                if col0.len() > self.quotas.max_join_expansion {
+                    return None;
                 }
             }
             if col0.is_empty() {
@@ -5137,13 +5171,19 @@ fn partition_into(
                         match fname {
                             "id" => Cell::Text(Arc::clone(&users_id[ui])),
                             "email" => Cell::Text(Arc::clone(&users_email[ui])),
-                            _ => Cell::Null,
+                            other => users_rows
+                                .get(ui)
+                                .and_then(|r| r.get(other).map(Cell::clone_for_borrow))
+                                .unwrap_or(Cell::Null),
                         }
                     }
                 };
                 batch.cols[col_i].push(cell);
             }
             emitted += 1;
+            if emitted > self.quotas.max_join_expansion {
+                return None;
+            }
             if max_needed.is_some_and(|lim| emitted >= lim) {
                 break;
             }
@@ -5153,6 +5193,7 @@ fn partition_into(
         Some(batch)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn join_rows(
         &self,
         left_col: &str,
@@ -5160,6 +5201,8 @@ fn partition_into(
         right_col: &str,
         on: &str,
         left_join: bool,
+        ignore_filter: bool,
+        now: i64,
     ) -> Result<Vec<Row>, Error> {
         let to_field = self
             .catalog
@@ -5170,6 +5213,15 @@ fn partition_into(
         if left.is_empty() {
             return Ok(Vec::new());
         }
+
+        let right_pred = if ignore_filter {
+            None
+        } else {
+            self.catalog
+                .collection(right_col)
+                .and_then(|c| c.filter.as_ref())
+        };
+        let mut right_slots = right_pred.map(super::eval::PredSlots::new);
 
         let mut on_slot = crate::store::row::FieldSlot::new(on);
         let mut merger = JoinRowMerger::new(right_col);
@@ -5198,7 +5250,11 @@ fn partition_into(
                 let found = eng.get_many_by_id(right_col, keys.iter().map(|k| &**k))?;
                 let mut out = Vec::with_capacity(left.len());
                 for l in left {
-                    let right = on_slot.get(&l).and_then(Cell::text).and_then(|k| found.get(k));
+                    let right = on_slot
+                        .get(&l)
+                        .and_then(Cell::text)
+                        .and_then(|k| found.get(k))
+                        .filter(|r| right_slots.as_mut().is_none_or(|s| s.eval(r, now)));
                     match right {
                         Some(r) => out.push(merger.merge(l, r)),
                         None if left_join => out.push(l),
@@ -5219,7 +5275,8 @@ fn partition_into(
             let mut idx: FxHashMap<String, Vec<Row>> = FxHashMap::default();
             let mut to_slot = crate::store::row::FieldSlot::new(to_field);
             let mut keep = |r: &Row| {
-                if let Some(k) = cell_key_ref(to_slot.get(r).unwrap_or(&Cell::Null))
+                if right_slots.as_mut().is_none_or(|s| s.eval(r, now))
+                    && let Some(k) = cell_key_ref(to_slot.get(r).unwrap_or(&Cell::Null))
                     && needed_keys.contains(k.as_ref())
                 {
                     match idx.get_mut(k.as_ref()) {
@@ -5295,13 +5352,17 @@ fn partition_into(
                 let fast_right_by_id = (right_col != "docs").then_some(right_by_id).flatten();
                 let mut out = Vec::with_capacity(left.len());
                 for l in left {
-                    let right_row = on_slot.get(&l).and_then(Cell::text).and_then(|k| {
-                        if let Some(m) = fast_right_by_id {
-                            m.get(k).and_then(|&ri| right.get(ri))
-                        } else {
-                            self.store.get_by_id(right_col, k)
-                        }
-                    });
+                    let right_row = on_slot
+                        .get(&l)
+                        .and_then(Cell::text)
+                        .and_then(|k| {
+                            if let Some(m) = fast_right_by_id {
+                                m.get(k).and_then(|&ri| right.get(ri))
+                            } else {
+                                self.store.get_by_id(right_col, k)
+                            }
+                        })
+                        .filter(|r| right_slots.as_mut().is_none_or(|s| s.eval(r, now)));
                     match right_row {
                         Some(r) => out.push(merger.merge(l, r)),
                         None if left_join => out.push(l),
@@ -5333,7 +5394,8 @@ fn partition_into(
             if let Some(ref needed_set) = needed {
                 by_id.reserve(needed_set.len());
                 for r in right {
-                    if let Some(id) = id_slot.get(r).and_then(Cell::text)
+                    if right_slots.as_mut().is_none_or(|s| s.eval(r, now))
+                        && let Some(id) = id_slot.get(r).and_then(Cell::text)
                         && needed_set.contains(id)
                     {
                         by_id.insert(id, r);
@@ -5342,7 +5404,9 @@ fn partition_into(
             } else {
                 by_id.reserve(right.len());
                 for r in right {
-                    if let Some(id) = id_slot.get(r).and_then(Cell::text) {
+                    if right_slots.as_mut().is_none_or(|s| s.eval(r, now))
+                        && let Some(id) = id_slot.get(r).and_then(Cell::text)
+                    {
                         by_id.insert(id, r);
                     }
                 }
@@ -5358,6 +5422,13 @@ fn partition_into(
                     Some(r) => out.push(merger.merge(l, r)),
                     None if left_join => out.push(l),
                     None => {}
+                }
+                if out.len() > self.quotas.max_join_expansion {
+                    return Err(Error::runtime(format!(
+                        "Cartesian join expansion {} exceeds max_join_expansion quota {}",
+                        out.len(),
+                        self.quotas.max_join_expansion
+                    )));
                 }
             }
             return Ok(out);
@@ -5376,7 +5447,8 @@ fn partition_into(
         idx.reserve(needed_keys.len());
         let mut to_slot = crate::store::row::FieldSlot::new(to_field);
         for r in right {
-            if let Some(k) = cell_key_ref(to_slot.get(r).unwrap_or(&Cell::Null))
+            if right_slots.as_mut().is_none_or(|s| s.eval(r, now))
+                && let Some(k) = cell_key_ref(to_slot.get(r).unwrap_or(&Cell::Null))
                 && needed_keys.contains(k.as_ref())
             {
                 match idx.get_mut(k.as_ref()) {
@@ -5569,6 +5641,15 @@ fn partition_into(
                 unreachable!()
             };
             if bindings.contains_key(right_col) {
+                return None;
+            }
+            if !q.ignore_filter
+                && self
+                    .catalog
+                    .collection(right_col)
+                    .and_then(|c| c.filter.as_ref())
+                    .is_some()
+            {
                 return None;
             }
             post_start = j_pos + 1;

@@ -66,6 +66,66 @@ impl OnnxEmbedder {
     pub fn all_minilm_l6_v2() -> Result<Self, Error> {
         Self::try_new(EmbeddingModel::AllMiniLML6V2, "all-minilm-l6-v2/384")
     }
+    /// Strictly embed `text`, returning `Err` on runtime failure, empty output, or dimension mismatch (`A-14`).
+    pub fn try_embed_strict(&self, text: &str) -> Result<Arc<[f32]>, Error> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| Error::runtime("onnx embed: model mutex poisoned"))?;
+        let mut batches = guard
+            .embed(std::slice::from_ref(&text), None)
+            .map_err(|e| Error::runtime(format!("onnx embed: runtime error: {e}")))?;
+        let Some(v) = batches.pop() else {
+            return Err(Error::corrupt("onnx embed: no embedding vector returned"));
+        };
+        if v.is_empty() {
+            return Err(Error::corrupt("onnx embed: empty embedding vector returned"));
+        }
+        if v.len() != self.dim {
+            return Err(Error::corrupt(format!(
+                "onnx embed: dimension mismatch (expected {}, got {})",
+                self.dim,
+                v.len()
+            )));
+        }
+        Ok(Arc::from(v))
+    }
+
+    /// Strictly embed a batch of texts, failing fast on runtime or dimension errors (`A-14`).
+    pub fn try_embed_batch_strict(&self, texts: &[&str]) -> Result<Vec<Arc<[f32]>>, Error> {
+        if texts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| Error::runtime("onnx embed: model mutex poisoned"))?;
+        let batches = guard
+            .embed(texts, None)
+            .map_err(|e| Error::runtime(format!("onnx embed: runtime error: {e}")))?;
+        if batches.len() != texts.len() {
+            return Err(Error::corrupt(format!(
+                "onnx embed: batch output count mismatch (expected {}, got {})",
+                texts.len(),
+                batches.len()
+            )));
+        }
+        let mut out = Vec::with_capacity(batches.len());
+        for v in batches {
+            if v.is_empty() {
+                return Err(Error::corrupt("onnx embed: empty embedding vector returned"));
+            }
+            if v.len() != self.dim {
+                return Err(Error::corrupt(format!(
+                    "onnx embed: dimension mismatch (expected {}, got {})",
+                    self.dim,
+                    v.len()
+                )));
+            }
+            out.push(Arc::from(v));
+        }
+        Ok(out)
+    }
 }
 
 impl Embedder for OnnxEmbedder {
@@ -77,18 +137,21 @@ impl Embedder for OnnxEmbedder {
         self.dim
     }
 
+    fn try_embed_strict(&self, text: &str) -> Result<Arc<[f32]>, Error> {
+        OnnxEmbedder::try_embed_strict(self, text)
+    }
+
+    fn try_embed_batch_strict(&self, texts: &[&str]) -> Result<Vec<Arc<[f32]>>, Error> {
+        OnnxEmbedder::try_embed_batch_strict(self, texts)
+    }
+
+    fn is_strict_remote(&self) -> bool {
+        true
+    }
+
     fn embed(&self, text: &str) -> Arc<[f32]> {
-        let mut guard = match self.inner.lock() {
-            Ok(g) => g,
-            Err(_) => return Arc::clone(&self.zero_vec),
-        };
-        match guard.embed(std::slice::from_ref(&text), None) {
-            Ok(mut batches) => match batches.pop() {
-                Some(v) if !v.is_empty() => normalize_onnx_dim(v, self.dim),
-                _ => Arc::clone(&self.zero_vec),
-            },
-            Err(_) => Arc::clone(&self.zero_vec),
-        }
+        self.try_embed_strict(text)
+            .unwrap_or_else(|_| Arc::clone(&self.zero_vec))
     }
 
     fn embed_batch(&self, texts: &[&str]) -> Vec<Arc<[f32]>> {

@@ -7,11 +7,81 @@ import hashlib
 import json
 import os
 import platform
+import re
 import sys
-import tomllib
 import zipfile
 from pathlib import Path
 from typing import Any
+
+try:
+    import tomllib as _tomllib  # Python 3.11+
+except ModuleNotFoundError:  # pragma: no cover - Python 3.10 fallback
+    try:
+        import tomli as _tomllib  # type: ignore[import-not-found,no-redef]
+    except ModuleNotFoundError:
+        _tomllib = None  # type: ignore[assignment]
+
+
+def _parse_simple_toml(text: str) -> dict[str, Any]:
+    """Minimal stdlib TOML subset parser used only on Python 3.10 when `tomli` is absent."""
+    root: dict[str, Any] = {}
+    cur: dict[str, Any] = root
+    buf = ""
+    for raw_line in text.splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if buf:
+            buf = f"{buf} {line}"
+            if buf.count("[") > buf.count("]"):
+                continue
+            line = buf
+            buf = ""
+        elif line.startswith("[") and "=" in line and line.count("[") > line.count("]"):
+            buf = line
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            cur = root
+            for part in line[1:-1].strip().split("."):
+                part = part.strip().strip('"').strip("'")
+                cur = cur.setdefault(part, {})
+            continue
+        if "=" in line:
+            key, val = line.split("=", 1)
+            key = key.strip().strip('"').strip("'")
+            val = val.strip()
+            if "=" in line and val.startswith("[") and val.count("[") > val.count("]"):
+                buf = f"{key} = {val}"
+                continue
+            cur[key] = _parse_toml_val(val)
+    return root
+
+
+def _parse_toml_val(val: str) -> Any:
+    if (val.startswith('"') and val.endswith('"')) or (
+        val.startswith("'") and val.endswith("'")
+    ):
+        return val[1:-1]
+    if val == "true":
+        return True
+    if val == "false":
+        return False
+    if val.startswith("[") and val.endswith("]"):
+        inner = val[1:-1].strip()
+        if not inner:
+            return []
+        return [
+            _parse_toml_val(item.strip())
+            for item in re.findall(r'"[^"]*"|\'[^\']*\'|[^,]+', inner)
+            if item.strip()
+        ]
+    return val
+
+
+def _load_toml_bytes(data: bytes) -> dict[str, Any]:
+    if _tomllib is not None:
+        return _tomllib.loads(data.decode("utf-8"))
+    return _parse_simple_toml(data.decode("utf-8"))
 
 REQUIRED_PLATFORMS = (
     "manylinux_2_28_x86_64",
@@ -39,9 +109,17 @@ def default_host_platform_tag() -> str:
         return "macosx_10_12_x86_64"
     if sys.platform.startswith("win"):
         return "win_amd64"
-    if machine in ("aarch64", "arm64"):
-        return "manylinux_2_28_aarch64"
-    return "manylinux_2_28_x86_64"
+    arch = "aarch64" if machine in ("aarch64", "arm64") else "x86_64"
+    libc_name, libc_ver = platform.libc_ver()
+    if libc_name == "glibc" and libc_ver:
+        parts = libc_ver.split(".")
+        if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+            maj, min_v = int(parts[0]), int(parts[1])
+            if (maj, min_v) >= (2, 17):
+                return f"manylinux_{maj}_{min_v}_{arch}"
+    elif libc_name == "musl" or any(Path("/lib").glob("ld-musl-*.so*")):
+        return f"musllinux_1_2_{arch}"
+    return f"manylinux_2_28_{arch}"
 
 
 def validate_wheel_matrix(project_dir: str | os.PathLike[str] | None = None) -> dict[str, Any]:
@@ -55,7 +133,7 @@ def validate_wheel_matrix(project_dir: str | os.PathLike[str] | None = None) -> 
     matrix_path = root / "wheel-matrix.json"
 
     with pyproject_path.open("rb") as f:
-        pyproject = tomllib.load(f)
+        pyproject = _load_toml_bytes(f.read())
     with matrix_path.open("r", encoding="utf-8") as f:
         matrix = json.load(f)
 
@@ -111,7 +189,7 @@ def build_wheel(
         else Path(__file__).resolve().parent.parent
     )
     with (root / "pyproject.toml").open("rb") as f:
-        pyproject = tomllib.load(f)
+        pyproject = _load_toml_bytes(f.read())
 
     version = pyproject["project"]["version"]
     summary = pyproject["project"]["description"]

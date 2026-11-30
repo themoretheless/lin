@@ -2118,7 +2118,24 @@ impl ShardRouter {
         }
 
         let has_explicit_take = q.steps.iter().any(|s| matches!(s, Step::Take { .. }));
-        let coord_idx = q
+        let last_search_info = q.steps.iter().enumerate().rev().find_map(|(i, s)| {
+            if let Step::Search { mode, query } = s {
+                Some((i, *mode, query.clone()))
+            } else {
+                None
+            }
+        });
+        let re_rank_search = last_search_info.and_then(|(s_idx, mode, query)| {
+            let has_sort_after = q.steps[s_idx + 1..]
+                .iter()
+                .any(|s| matches!(s, Step::Sort { .. }));
+            if has_sort_after {
+                None
+            } else {
+                Some((s_idx, mode, query))
+            }
+        });
+        let raw_coord_idx = q
             .steps
             .iter()
             .position(|s| {
@@ -2128,11 +2145,22 @@ impl ShardRouter {
                 )
             })
             .unwrap_or(q.steps.len());
+        let coord_idx = match re_rank_search {
+            Some((s_idx, _, _))
+                if q.steps[s_idx + 1..raw_coord_idx]
+                    .iter()
+                    .any(|s| matches!(s, Step::Project(_) | Step::Without(_))) =>
+            {
+                s_idx + 1
+            }
+            _ => raw_coord_idx,
+        };
 
         let pre = &q.steps[..coord_idx];
         let post = &q.steps[coord_idx..];
 
-        // Check for pure top-k pushdown: post is ONLY Sort + optional Skip + Take(Some(k)).
+        // Check for pure top-k pushdown: post contains no Window/Filter blocking Take pushdown
+        // (Project/Without after Search can also execute cleanly on coordinator post-pass).
         let has_window = post.iter().any(|s| matches!(s, Step::Window { .. }));
         let mut sort_step: Option<&Step> = None;
         let mut total_skip: i64 = 0;
@@ -2143,6 +2171,7 @@ impl ShardRouter {
                 Step::Sort { .. } if sort_step.is_none() && total_skip == 0 && take_limit.is_none() => {
                     sort_step = Some(s);
                 }
+                Step::Project(_) | Step::Without(_) if re_rank_search.is_some() => {}
                 Step::Skip { n } if take_limit.is_none() => {
                     total_skip = total_skip.saturating_add((*n).max(0));
                 }
@@ -2198,6 +2227,35 @@ impl ShardRouter {
         } else {
             self.fanout_query_rows(&target_shards, &fmt_query(&shard_q))?
         };
+
+        if let Some((_, mode, search_query)) = re_rank_search
+            && rows.len() > 1
+        {
+            let has_explicit_score = rows.iter().any(|r| {
+                matches!(
+                    r.get("_score"),
+                    Some(crate::store::Cell::Float(_) | crate::store::Cell::Int(_))
+                )
+            });
+            if has_explicit_score {
+                rows.sort_by(|a, b| {
+                    let sa = match a.get("_score") {
+                        Some(crate::store::Cell::Float(f)) => *f,
+                        Some(crate::store::Cell::Int(i)) => *i as f64,
+                        _ => f64::NEG_INFINITY,
+                    };
+                    let sb = match b.get("_score") {
+                        Some(crate::store::Cell::Float(f)) => *f,
+                        Some(crate::store::Cell::Int(i)) => *i as f64,
+                        _ => f64::NEG_INFINITY,
+                    };
+                    sb.total_cmp(&sa)
+                });
+            } else {
+                let ranker = Db::empty();
+                rows = ranker.search_rows(&rows, mode, &search_query)?;
+            }
+        }
 
         rows = apply_coordinator_post_steps(rows, post, now, &self.quotas)?;
         if !has_explicit_take && rows.len() > 50 {

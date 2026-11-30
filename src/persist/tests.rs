@@ -2568,6 +2568,7 @@ mod neon_sparse_writer_tests {
             extra_filters: BTreeMap::new(),
             extra_owned: BTreeMap::new(),
             cold_collections: Vec::new(),
+            extra_constraints: BTreeMap::new(),
         };
 
         // 1. Encode with new chunked format
@@ -2635,6 +2636,7 @@ mod neon_sparse_writer_tests {
             extra_filters: BTreeMap::new(),
             extra_owned: BTreeMap::new(),
             cold_collections: Vec::new(),
+            extra_constraints: BTreeMap::new(),
         };
 
         // Monolithic Zstd snapshot (format 0x04)

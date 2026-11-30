@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Fixed
+- Type annotations nested too deeply (`vec` of `vec` of …, unions) could overflow the parser stack; type parsing is now depth-limited and rejects such types with an error.
+- The WASM package escaped string literals differently from the core engine, so text printed there did not always parse back; escaping now matches the core exactly.
+- The TCP server accepted an unbounded number of connections and kept idle ones forever; connections are now capped and idle ones are dropped after a timeout.
+- A wire record batch whose columns did not match its declared row count was accepted and could be read past its data; the count is now validated on decode.
+- S3 object-store replies were read without a size limit; responses are now capped, so a broken or hostile endpoint cannot make the engine buffer an unbounded reply.
+- WAL truncation could return from an error path without syncing the file, leaving a shortened log that never reached storage; the truncate paths now flush on errors too.
+- A cold segment's `RegisterSegment` WAL record could be synced before the segment file itself, so replay after a crash could point at a segment that never reached disk; segments are now synced before the record is written.
+- Opening a database replayed the log through a 128 KiB read buffer; the replay and export buffers are now 1 MiB, cutting read calls on large logs.
+- An `update` on a collection with extended validation (constraints or schema rules) patched every matched row twice — once for the checks and again for the write, re-running the row clone and any re-embedding. The patched rows are now validated once and then applied as built; a failing check aborts before any row is written.
+- Generated row ids (`id-N`) are now built in a single pre-sized allocation instead of a `format!` round.
+
 ## [1.0.0] — 2026-11-30
 
 ### Fixed

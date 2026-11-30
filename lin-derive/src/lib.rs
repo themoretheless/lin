@@ -191,6 +191,36 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     let cols_generics = build_cols_generics(&input.generics, krate, &owned_tys);
     let (cols_impl_gen, cols_ty_gen, cols_where) = cols_generics.split_for_impl();
 
+    let columns_const_tokens = if owned_tys.is_empty() || !cols_generics.params.is_empty() {
+        quote! { &[#(#col_lits),*] }
+    } else {
+        let base_cols = &col_lits;
+        quote! {{
+            const __BASE_COLS: &[&str] = &[#(#base_cols),*];
+            const __TOTAL_COLS: usize = __BASE_COLS.len()
+                #(+ <#owned_tys as #krate::LinRow>::COLUMNS.len())*;
+            const __MERGED_COLS: [&str; __TOTAL_COLS] = {
+                let mut arr = [""; __TOTAL_COLS];
+                let mut i = 0;
+                while i < __BASE_COLS.len() {
+                    arr[i] = __BASE_COLS[i];
+                    i += 1;
+                }
+                #(
+                    let __sub = <#owned_tys as #krate::LinRow>::COLUMNS;
+                    let mut j = 0;
+                    while j < __sub.len() {
+                        arr[i] = __sub[j];
+                        i += 1;
+                        j += 1;
+                    }
+                )*
+                arr
+            };
+            &__MERGED_COLS
+        }}
+    };
+
     Ok(quote! {
         impl #from_impl_gen #krate::FromRow for #name #ty_gen #from_where {
             fn from_row(__row: &#krate::Row) -> ::core::result::Result<Self, #krate::Error> {
@@ -218,7 +248,7 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
 
         impl #lin_impl_gen #krate::LinRow for #name #ty_gen #lin_where {
             const COLLECTION: ::core::option::Option<&'static str> = #collection_tokens;
-            const COLUMNS: &'static [&'static str] = &[#(#col_lits),*];
+            const COLUMNS: &'static [&'static str] = #columns_const_tokens;
             type Cols = #cols_name #cols_ty_gen;
             fn cols() -> Self::Cols {
                 #cols_name {

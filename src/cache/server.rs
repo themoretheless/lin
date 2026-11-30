@@ -269,10 +269,55 @@ impl CacheNode {
         }
     }
 
+    #[inline]
+    pub(crate) fn validate_peer_addr(&self, addr: &str) -> Result<SocketAddr, String> {
+        let sa: SocketAddr = addr
+            .trim()
+            .parse()
+            .map_err(|_| format!("ERR invalid peer socket address: {addr}"))?;
+        if sa.port() == 0 {
+            return Err("ERR peer socket port must be non-zero".to_string());
+        }
+        let ip = sa.ip();
+        if ip.is_unspecified() || ip.is_multicast() {
+            return Err(format!("ERR invalid peer address scope: {sa}"));
+        }
+        if let std::net::IpAddr::V4(v4) = ip
+            && v4.is_broadcast()
+        {
+            return Err(format!("ERR broadcast peer address rejected: {sa}"));
+        }
+        let local_loopback = self
+            .bound_addr
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .map(|a| a.ip().is_loopback())
+            .unwrap_or_else(|| {
+                self.cfg
+                    .listen_addr
+                    .parse::<SocketAddr>()
+                    .is_ok_and(|a| a.ip().is_loopback())
+            });
+        if local_loopback && !ip.is_loopback() {
+            return Err(format!(
+                "ERR loopback CacheNode rejects non-loopback peer address: {sa}"
+            ));
+        }
+        Ok(sa)
+    }
+
     fn execute_inner(&self, req: CacheRequest, allow_routing: bool) -> CacheResponse {
-        // Unwrap InternalShardExec so routed requests execute locally without re-routing
+        // Unwrap at most one InternalShardExec so routed requests execute locally without re-routing
         let (req, allow_routing) = match req {
-            CacheRequest::InternalShardExec { inner } => (*inner, false),
+            CacheRequest::InternalShardExec { inner } => {
+                if matches!(*inner, CacheRequest::InternalShardExec { .. }) {
+                    return CacheResponse::Error(
+                        "ERR nested InternalShardExec is not permitted".to_string(),
+                    );
+                }
+                (*inner, false)
+            }
             other => (other, allow_routing),
         };
 
@@ -615,16 +660,16 @@ impl CacheNode {
 
             // --- Native Lin Query ---
             CacheRequest::LinQuery { query } => {
-                let is_write = {
-                    let trimmed = query.trim_start();
-                    trimmed.starts_with("insert ")
-                        || trimmed.starts_with("append ")
-                        || trimmed.starts_with("update ")
-                        || trimmed.starts_with("delete ")
-                        || trimmed.starts_with("col ")
-                        || trimmed.starts_with("rel ")
-                        || trimmed.starts_with("index ")
+                let stmts = match crate::parse::parse_program_with_limits(
+                    &query,
+                    16 * 1024 * 1024,
+                    128,
+                ) {
+                    Ok(s) => s,
+                    Err(e) => return CacheResponse::Error(e.to_string()),
                 };
+                let is_write =
+                    stmts.is_empty() || stmts.iter().any(crate::exec::dml::stmt_writes);
                 if !is_write && !self.store.has_pending_lin_sync.load(Ordering::Acquire) {
                     let fast_out = {
                         let st = self.state.read().unwrap();
@@ -775,6 +820,9 @@ impl CacheNode {
                 CacheResponse::Text(out)
             }
             CacheRequest::ClusterMeet { node_id, addr } => {
+                if let Err(msg) = self.validate_peer_addr(&addr) {
+                    return CacheResponse::Error(msg);
+                }
                 self.meet(node_id, addr.clone());
                 // Immediately trigger a gossip handshake with the new peer
                 let _ = self.gossip_once_with(&addr);
@@ -863,7 +911,9 @@ impl CacheNode {
             | CacheRequest::LRange { .. }
             | CacheRequest::SMembers { .. }
             | CacheRequest::SIsMember { .. }
-            | CacheRequest::InternalShardExec { .. } => unreachable!(),
+            | CacheRequest::InternalShardExec { .. } => {
+                CacheResponse::Error("ERR internal request cannot be dispatched directly".to_string())
+            }
         }
     }
 
@@ -1700,6 +1750,7 @@ impl CacheNode {
 
     fn register_connection(&self, stream: &TcpStream) -> Option<ConnectionSlot> {
         let handle = stream.try_clone().ok()?;
+        let _ = stream.set_read_timeout(Some(CLIENT_WRITE_TIMEOUT));
         let _ = stream.set_write_timeout(Some(CLIENT_WRITE_TIMEOUT));
         let mut conns = self.connections.lock().ok()?;
         if conns.len() >= MAX_CONNECTIONS {

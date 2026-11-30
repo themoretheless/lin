@@ -143,6 +143,14 @@ pub enum Pack {
     Batch {
         packs: Vec<Pack>,
     },
+    /// Declarative schema constraint registered via `Db::add_constraint` / `mark_validated`.
+    SchemaConstraint {
+        constraint: crate::constraints::NamedConstraint,
+    },
+    /// Removal of a declarative schema constraint via `Db::drop_constraint`.
+    DropConstraint {
+        name: String,
+    },
 }
 
 impl Pack {
@@ -268,6 +276,8 @@ pub struct Snapshot {
     /// in the snapshot (self-contained); cold files are optional decode accel.
     #[serde(default)]
     pub cold_collections: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub extra_constraints: std::collections::BTreeMap<String, crate::constraints::NamedConstraint>,
 }
 
 /// Zero-copy borrowed snapshot view for serialization without cloning collections.
@@ -292,6 +302,17 @@ pub struct SnapshotRef<'a> {
     pub extra_owned: &'a std::collections::BTreeMap<String, Vec<(String, String)>>,
     #[serde(default)]
     pub cold_collections: &'a [String],
+    #[serde(default, skip_serializing_if = "BTreeMapRefEmpty::is_empty_ref")]
+    pub extra_constraints: &'a std::collections::BTreeMap<String, crate::constraints::NamedConstraint>,
+}
+
+trait BTreeMapRefEmpty {
+    fn is_empty_ref(&self) -> bool;
+}
+impl<K, V> BTreeMapRefEmpty for &std::collections::BTreeMap<K, V> {
+    fn is_empty_ref(&self) -> bool {
+        self.is_empty()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -314,6 +335,8 @@ pub(super) struct SnapshotHeader {
     pub extra_owned: std::collections::BTreeMap<String, Vec<(String, String)>>,
     #[serde(default)]
     pub cold_collections: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub extra_constraints: std::collections::BTreeMap<String, crate::constraints::NamedConstraint>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -336,6 +359,8 @@ pub(super) struct SnapshotHeaderRef<'a> {
     pub extra_owned: &'a std::collections::BTreeMap<String, Vec<(String, String)>>,
     #[serde(default)]
     pub cold_collections: &'a [String],
+    #[serde(default, skip_serializing_if = "BTreeMapRefEmpty::is_empty_ref")]
+    pub extra_constraints: &'a std::collections::BTreeMap<String, crate::constraints::NamedConstraint>,
 }
 
 /// When to durability-flush the WAL.

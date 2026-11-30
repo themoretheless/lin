@@ -333,3 +333,87 @@ fn seeded_recovery_and_replica_replay_match_model() {
             .collect()
     }
 }
+
+/// Regression: a bulk-loaded (`insert_batch`, ≥ 4096 clean rows) immutable segment must be
+/// fsynced *before* the `Pack::RegisterSegment` WAL commit becomes durable, under ANY
+/// `SyncMode`. The old code fsynced the segment files only under `SyncMode::Full`, so under
+/// `Normal` the WAL registration could reach stable storage ahead of the segment pages; a
+/// crash then kept the registration while losing the segment, and replay failed to attach
+/// it. The fault shim's operation log pins both the presence and the ordering of the
+/// segment directory syncs relative to the WAL append.
+#[test]
+fn bulk_load_segment_fsynced_before_register_segment_commit() {
+    use lin::batch::RecordBatch;
+    use lin::persist::{FaultFs, FaultOp};
+    use lin::{Cell, OpenOpts, SyncMode};
+
+    let dir = tmp();
+    let fs = FaultFs::new();
+    let _guard = FaultFs::attach_dir(&dir, &fs);
+    let opts = OpenOpts {
+        cold: true,
+        sync: SyncMode::Normal,
+    };
+    let mut db = Db::open_with(&dir, opts.with_fault_fs(std::sync::Arc::clone(&fs))).unwrap();
+    db.run("col telemetry { id: text, host: text, latency: i64 }")
+        .unwrap();
+
+    let n = 5_000usize;
+    let mut batch = RecordBatch::with_capacity(
+        std::sync::Arc::from([
+            "id".to_string(),
+            "host".to_string(),
+            "latency".to_string(),
+        ]),
+        n,
+    );
+    for i in 0..n {
+        batch.cols[0].push(Cell::from_text(format!("t{i:05}")));
+        batch.cols[1].push(Cell::from_text(format!("h{}", i % 8)));
+        batch.cols[2].push(Cell::Int(i as i64));
+    }
+
+    fs.clear_operation_log();
+    let done = db.insert_batch("telemetry", &batch).unwrap();
+    assert_eq!(done.n, n);
+
+    let ops = fs.operation_log();
+    let seg_dir_syncs: Vec<u64> = ops
+        .iter()
+        .filter(|e| {
+            e.op == FaultOp::SyncDir && e.path.to_string_lossy().contains("segments")
+        })
+        .map(|e| e.seq)
+        .collect();
+    assert!(
+        !seg_dir_syncs.is_empty(),
+        "segment directory fsync missing under SyncMode::Normal (ops: {ops:?})"
+    );
+    let register_append_seq = ops
+        .iter()
+        .filter(|e| {
+            e.op == FaultOp::Append
+                && e.path.file_name().and_then(|n| n.to_str()) == Some("log")
+        })
+        .map(|e| e.seq)
+        .max()
+        .expect("RegisterSegment commit must append a WAL frame");
+    assert!(
+        seg_dir_syncs.iter().all(|seq| *seq < register_append_seq),
+        "segment fsync (seqs {seg_dir_syncs:?}) must precede the RegisterSegment WAL append (seq {register_append_seq})"
+    );
+
+    // Crash-reopen without checkpointing: WAL replay attaches the registered segment.
+    drop(db);
+    let mut reopened = Db::open_with(&dir, opts).unwrap();
+    assert_eq!(
+        reopened
+            .run("telemetry | count")
+            .unwrap()
+            .scalar()
+            .unwrap(),
+        Cell::Int(n as i64)
+    );
+    reopened.close().unwrap();
+    fs::remove_dir_all(dir).unwrap();
+}

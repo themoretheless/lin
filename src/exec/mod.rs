@@ -11,7 +11,7 @@ use smallvec::SmallVec;
 
 pub mod agg;
 mod cold;
-mod dml;
+pub(crate) mod dml;
 mod gpu_ops;
 pub mod graph_ops;
 pub mod graph_stream;
@@ -236,6 +236,8 @@ pub struct Db {
     pub(crate) follower: bool,
     /// Explicit read-only mode (`DbBuilder::read_only(true)`): all writes rejected.
     pub(crate) read_only: bool,
+    /// Optional runtime capability & sandboxing policy (`A-04`).
+    pub(crate) capability_policy: Option<Arc<crate::security::CapabilityPolicy>>,
     /// Active embedder (`search vec` / hybrid / auto-embed on insert).
     pub(crate) embedder: Option<Arc<dyn Embedder>>,
     /// Cached read-only snapshot keyed by `(gen, docs_epoch, collections_epoch, collections_len, edges_len, facts_len)`.
@@ -412,6 +414,7 @@ pub struct DbBuilder {
     cold: bool,
     read_only: bool,
     strict_embed_dim: bool,
+    capability_policy: Option<crate::security::CapabilityPolicy>,
 }
 
 impl DbBuilder {
@@ -449,6 +452,14 @@ impl DbBuilder {
         self
     }
 
+    pub fn with_capability_policy(
+        mut self,
+        policy: crate::security::CapabilityPolicy,
+    ) -> Self {
+        self.capability_policy = Some(policy);
+        self
+    }
+
     pub fn build(self) -> Result<Db, Error> {
         let mut db = match self.data_dir {
             Some(dir) if self.read_only => {
@@ -476,6 +487,7 @@ impl DbBuilder {
                     pulled_wal: Vec::new(),
                     follower: false,
                     read_only: true,
+                    capability_policy: None,
                     embedder: Some(embedder),
                     reader_cache: None,
                     reader_plan_cache: None,
@@ -514,6 +526,9 @@ impl DbBuilder {
         if self.strict_embed_dim {
             db = db.with_strict_embed_dim(true);
         }
+        if let Some(policy) = self.capability_policy {
+            db = db.with_capability_policy(policy);
+        }
         if !self.read_only {
             db = db.with_sync_mode(self.sync_mode);
         }
@@ -551,12 +566,14 @@ impl QueryCancelToken {
     }
 
     pub fn cancel(&self) {
+        // One-way flag: `Release`/`Acquire` is sufficient (no fencing semantics needed),
+        // matching the cancellation flags in `gpu_residency` / `async_db`.
         self.cancelled
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.cancelled.load(std::sync::atomic::Ordering::SeqCst)
+        self.cancelled.load(std::sync::atomic::Ordering::Acquire)
     }
 }
 
@@ -755,6 +772,7 @@ impl Db {
             pulled_wal: Vec::new(),
             follower: false,
             read_only: false,
+            capability_policy: None,
             embedder: Some(embedder),
             reader_cache: None,
             reader_plan_cache: None,
@@ -979,6 +997,7 @@ impl Db {
                 pulled_wal: Vec::new(),
                 follower: false,
             read_only: false,
+            capability_policy: None,
                 embedder: Some(embedder),
                 reader_cache: None,
                 reader_plan_cache: None,
@@ -1023,6 +1042,7 @@ impl Db {
             pulled_wal: Vec::new(),
             follower: false,
             read_only: false,
+            capability_policy: None,
             embedder: Some(embedder),
             reader_cache: None,
             reader_plan_cache: None,
@@ -1248,6 +1268,7 @@ impl Db {
             pulled_wal: Vec::new(),
             follower: false,
             read_only: false,
+            capability_policy: None,
             embedder: Some(embedder),
             reader_cache: None,
             reader_plan_cache: None,
@@ -1345,6 +1366,35 @@ impl Db {
         self.follower
     }
 
+    /// Attach a [`CapabilityPolicy`](crate::security::CapabilityPolicy) to enforce on reads, writes, DDL, and I/O (`A-04`).
+    pub fn with_capability_policy(
+        mut self,
+        policy: crate::security::CapabilityPolicy,
+    ) -> Self {
+        self.set_capability_policy(Some(policy));
+        self
+    }
+
+    /// Update or clear the runtime [`CapabilityPolicy`](crate::security::CapabilityPolicy) (`A-04`).
+    pub fn set_capability_policy(&mut self, policy: Option<crate::security::CapabilityPolicy>) {
+        self.capability_policy = policy.map(Arc::new);
+        self.reader_cache = None;
+        self.reader_plan_cache = None;
+    }
+
+    /// Return the configured [`CapabilityPolicy`](crate::security::CapabilityPolicy), if any.
+    pub fn capability_policy(&self) -> Option<&crate::security::CapabilityPolicy> {
+        self.capability_policy.as_deref()
+    }
+
+    #[inline]
+    pub(crate) fn check_capability_stmts(&self, stmts: &[Stmt]) -> Result<(), Error> {
+        if let Some(policy) = &self.capability_policy {
+            policy.check_stmts_allowed(stmts)?;
+        }
+        Ok(())
+    }
+
     /// Current commit generation.
     pub fn r#gen(&self) -> u64 {
         self.store.r#gen
@@ -1377,7 +1427,7 @@ impl Db {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         let cat_sig = (
-            self.catalog.hash_u64(),
+            self.catalog.runtime_hash_u64(),
             self.catalog.fks.len(),
             self.catalog.guards.len(),
         );
@@ -1412,6 +1462,7 @@ impl Db {
                 pulled_wal: Vec::new(),
                 follower: false,
             read_only: false,
+            capability_policy: self.capability_policy.clone(),
                 embedder: self.embedder.clone(),
                 reader_cache: None,
                 reader_plan_cache: None,
@@ -1639,6 +1690,12 @@ impl Db {
 
     /// Write a portable JSON backup of the current memory image.
     pub fn export_backup(&mut self, path: impl AsRef<Path>) -> Result<(), Error> {
+        if let Some(policy) = self.capability_policy() {
+            policy.check_stmt_allowed("export_backup", None)?;
+            if policy.allowed_import_root.is_some() {
+                policy.validate_sandboxed_path(path.as_ref())?;
+            }
+        }
         if let Some(p) = self.persist.as_mut() {
             self.store.checkpoint(p)?;
         } else if self.store.is_native_disk()
@@ -1718,6 +1775,7 @@ impl Db {
         self.query_cache.clear();
         self.seen_dml_hashes = [0; 16];
         self.reader_plan_cache = None;
+        *self.docs_projection.write().unwrap_or_else(|e| e.into_inner()) = None;
         if let Ok(mut guard) = self.vec_matrices.write() {
             guard.clear();
         }
@@ -1747,7 +1805,7 @@ impl Db {
 
     fn query_cache_key(&self, q: &Query) -> u64 {
         let mut h = FxHasher::default();
-        self.catalog.hash_u64().hash(&mut h);
+        self.catalog.runtime_hash_u64().hash(&mut h);
         q.hash(&mut h);
         h.finish()
     }
@@ -1755,7 +1813,9 @@ impl Db {
     /// Compile a fluent [`Query`] once; cache hit skips typecheck/plan.
     pub fn prepare_query(&mut self, q: &Query) -> Result<Prepared, Error> {
         let key = self.query_cache_key(q);
-        if let Some(p) = self.query_cache.get(&key) {
+        if let Some(p) = self.query_cache.get(&key)
+            && matches!(&*p.stmts, [Stmt::Query(cached)] if cached == q)
+        {
             return Ok(p.clone());
         }
         let prepared = self.prepare_stmt(Stmt::Query(q.clone()))?;
@@ -1803,6 +1863,7 @@ impl Db {
                 ast_bytes, self.quotas.max_ast_bytes
             )));
         }
+        self.check_capability_stmts(&stmts)?;
         self.prepare_stmts_checked(stmts)
     }
 
@@ -1991,11 +2052,25 @@ impl Db {
             {
                 self.rollback(Undo::Full(mem_bak), Some(cat_bak), base_gen);
                 if let Some(p) = self.persist.as_mut() {
-                    let _ = p.log.set_len(saved_log_bytes);
-                    let _ = std::io::Seek::seek(
+                    // The rollback truncate must itself be durable: after a failed
+                    // fsync the kernel may already have dropped the dirty pages, so a
+                    // bare `set_len` can be lost by a subsequent crash and resurrect a
+                    // torn prefix of the failed group on replay — commits the callers
+                    // were told had failed. A truncate failure is reported, not
+                    // swallowed.
+                    if let Err(trunc_err) = crate::persist::truncate_log_with_sync(
                         &mut p.log,
-                        std::io::SeekFrom::Start(saved_log_bytes),
-                    );
+                        saved_log_bytes,
+                        crate::persist::SyncMode::Full,
+                    ) {
+                        let combined = Error::runtime(format!(
+                            "group commit sync failed ({err}); WAL rollback truncate also failed: {trunc_err}"
+                        ));
+                        for r in &mut results {
+                            *r = Err(combined.clone());
+                        }
+                        return results;
+                    }
                     p.log_bytes = saved_log_bytes;
                     p.wal_index.truncate(saved_idx_len);
                     p.writes_since_snapshot = saved_writes;
@@ -2066,9 +2141,10 @@ impl Db {
     /// nothing needs in-memory row positions: no HNSW graph to maintain. Callers must rule out
     /// unique-key changes themselves.
     pub(crate) fn disk_overlay_point_dml(&self, collection: &str) -> bool {
-        (self.persist.is_some()
-            || self.store.is_native_disk()
-            || self.cold_program_packs.is_some())
+        self.catalog.constraints.is_empty()
+            && (self.persist.is_some()
+                || self.store.is_native_disk()
+                || self.cold_program_packs.is_some())
             && self.store.can_apply_disk_overlay(collection)
     }
 
@@ -2224,6 +2300,9 @@ impl Db {
         plan: &Arc<Plan>,
         want_rows: bool,
     ) -> Result<Option<Handle>, Error> {
+        if !self.catalog.constraints.is_empty() {
+            return Ok(None);
+        }
         let t0 = Instant::now();
         // Unique constraints, composite and partial ones included, are checked against the
         // disk engine.
@@ -3048,7 +3127,10 @@ impl Db {
         base_gen: u64,
         want_rows: bool,
     ) -> Result<Option<(Handle, Option<Pack>, bool)>, Error> {
-        if stmts.is_empty() || !stmts.iter().any(dml::stmt_writes) {
+        if stmts.is_empty()
+            || !stmts.iter().any(dml::stmt_writes)
+            || !self.catalog.constraints.is_empty()
+        {
             return Ok(None);
         }
         if self.cold_program_packs.is_some() {
@@ -3306,9 +3388,19 @@ impl Db {
         });
         if let Some(err) = write_err.or_else(|| sync_res.err()) {
             if let Some(p) = self.persist.as_mut() {
-                let _ = p.log.set_len(saved_log_bytes);
-                let _ =
-                    std::io::Seek::seek(&mut p.log, std::io::SeekFrom::Start(saved_log_bytes));
+                // Same contract as `group_sync`: the rollback truncate must be durable,
+                // otherwise a crash can resurrect a torn prefix of the failed batch on
+                // replay. A truncate failure is reported, not swallowed.
+                if let Err(trunc_err) = crate::persist::truncate_log_with_sync(
+                    &mut p.log,
+                    saved_log_bytes,
+                    crate::persist::SyncMode::Full,
+                ) {
+                    self.store.r#gen = base_gen;
+                    return Err(Error::runtime(format!(
+                        "commit failed ({err}); WAL rollback truncate also failed: {trunc_err}"
+                    )));
+                }
                 p.log_bytes = saved_log_bytes;
                 p.wal_index.truncate(saved_idx_len);
                 p.writes_since_snapshot = saved_writes;
@@ -3981,6 +4073,7 @@ impl Db {
         append_facts: Option<&prepared::PreparedAppendFacts>,
         want_rows: bool,
     ) -> Result<Handle, Error> {
+        self.check_capability_stmts(stmts)?;
         if let Some(pgr) = point_graph {
             if (pgr.collection == "docs" || pgr.is_hop) && self.store.has_deferred_doc_ops() {
                 self.store.flush_fts_deferred_docs();
@@ -4113,7 +4206,9 @@ impl Db {
                 }
             }
         }
-        if let Some(pd) = point_delete {
+        if let Some(pd) = point_delete
+            && self.catalog.constraints.is_empty()
+        {
             if !pd.append_only && !pd.cas_each && pd.cas.is_none() {
                 return Err(Error::runtime("delete requires cas"));
             }
@@ -4218,7 +4313,9 @@ impl Db {
                 ms: 0.0,
             });
         }
-        if let Some(pu) = point_update {
+        if let Some(pu) = point_update
+            && self.catalog.constraints.is_empty()
+        {
             if !pu.cas_each && pu.cas.is_none() {
                 return Err(Error::runtime("update requires cas"));
             }
@@ -4537,6 +4634,7 @@ impl Db {
         schema: bool,
         want_rows: bool,
     ) -> Result<Handle, Error> {
+        self.check_capability_stmts(stmts)?;
         if self.read_only && writes {
             return Err(Error::permission_denied(
                 "read-only database: writes not allowed",
@@ -4801,6 +4899,7 @@ impl Db {
     }
 
     pub fn run_prepared_readonly(&self, prepared: &Prepared) -> Result<Handle, Error> {
+        self.check_capability_stmts(&prepared.stmts)?;
         if prepared.writes {
             return Err(Error::runtime("read-only snapshot: writes not allowed"));
         }
@@ -5147,6 +5246,9 @@ impl Db {
         fields: SmallVec<[(&str, crate::ast::Value); 8]>,
         want_rows: bool,
     ) -> Result<Handle, Error> {
+        if let Some(policy) = &self.capability_policy {
+            policy.check_stmt_allowed("insert", Some(collection))?;
+        }
         if self.store.has_deferred_doc_ops() {
             self.store.flush_fts_deferred_docs();
         }
@@ -5384,6 +5486,7 @@ impl Db {
                 ast_bytes, self.quotas.max_ast_bytes
             )));
         }
+        self.check_capability_stmts(&stmts)?;
         let writes = stmts.iter().any(stmt_writes);
         let schema = stmts.iter().any(stmt_schema);
         if !writes || schema || self.note_dml_seen(src) {
@@ -5461,6 +5564,9 @@ impl Db {
     /// embeddings, WAL, cold overlay). Null cells mean "field absent". Vector columns are
     /// rejected: embeddings are produced by the configured embedder, not supplied.
     pub fn insert_batch(&mut self, collection: &str, batch: &RecordBatch) -> Result<Done, Error> {
+        if let Some(policy) = &self.capability_policy {
+            policy.check_stmt_allowed("insert", Some(collection))?;
+        }
         if self.read_only {
             return Err(Error::permission_denied(
                 "read-only database: writes not allowed",
@@ -6502,6 +6608,31 @@ impl Db {
         }
     }
 
+    pub(crate) fn persist_schema_constraint(
+        &mut self,
+        constraint: crate::constraints::NamedConstraint,
+    ) -> Result<(), Error> {
+        let pack = Pack::SchemaConstraint {
+            constraint: constraint.clone(),
+        };
+        if let Some(p) = self.persist.as_mut() {
+            self.store.durable_commit(p, pack)?;
+        }
+        self.store
+            .extra_constraints
+            .insert(constraint.name.clone(), constraint);
+        self.catalog.refresh_hash();
+        let cat_hash = self.catalog.hash_str().to_string();
+        self.store.r#gen = self.store.r#gen.saturating_add(1);
+        if let Some(p) = self.persist.as_mut() {
+            p.catalog_hash = cat_hash;
+            self.store.maybe_checkpoint(p)?;
+        }
+        self.clear_plan_cache();
+        self.reader_cache = None;
+        Ok(())
+    }
+
     /// Register a [`crate::constraints::NamedConstraint`] on this database (`LIN-0421`, `LIN-0429`).
     ///
     /// - `Immediate` / `Deferred`: validates all existing rows in `collection` immediately.
@@ -6524,10 +6655,12 @@ impl Db {
         }
         self.catalog
             .constraints
-            .insert(constraint.name.clone(), constraint);
-        self.catalog.refresh_hash();
-        self.clear_plan_cache();
-        self.reader_cache = None;
+            .insert(constraint.name.clone(), constraint.clone());
+        if let Err(e) = self.persist_schema_constraint(constraint.clone()) {
+            self.catalog.constraints.remove(&constraint.name);
+            self.catalog.refresh_hash();
+            return Err(e);
+        }
         Ok(())
     }
 
@@ -6536,10 +6669,34 @@ impl Db {
         &mut self,
         name: &str,
     ) -> Result<crate::constraints::NamedConstraint, Error> {
+        if self.read_only || self.follower {
+            return Err(Error::permission_denied(
+                "cannot drop constraint on a read-only or follower database",
+            ));
+        }
         let removed = self.catalog.constraints.remove(name).ok_or_else(|| {
             Error::not_found(format!("unknown constraint `{name}`")).with_constraint(name)
         })?;
+        let pack = Pack::DropConstraint {
+            name: name.to_string(),
+        };
+        if let Some(p) = self.persist.as_mut()
+            && let Err(e) = self.store.durable_commit(p, pack)
+        {
+            self.catalog
+                .constraints
+                .insert(removed.name.clone(), removed);
+            self.catalog.refresh_hash();
+            return Err(e);
+        }
+        self.store.extra_constraints.remove(name);
         self.catalog.refresh_hash();
+        let cat_hash = self.catalog.hash_str().to_string();
+        self.store.r#gen = self.store.r#gen.saturating_add(1);
+        if let Some(p) = self.persist.as_mut() {
+            p.catalog_hash = cat_hash;
+            self.store.maybe_checkpoint(p)?;
+        }
         self.clear_plan_cache();
         self.reader_cache = None;
         Ok(removed)
@@ -7295,14 +7452,29 @@ impl Db {
                         }
                     }
                     #[cfg(feature = "gpu")]
-                    if self.gpu.is_some() {
+                    let right_has_filter = !q.ignore_filter
+                        && self
+                            .catalog
+                            .collection(collection)
+                            .and_then(|c| c.filter.as_ref())
+                            .is_some();
+                    #[cfg(feature = "gpu")]
+                    if self.gpu.is_some() && !right_has_filter {
                         rows = self.gpu_join_rows(&primary, rows, collection, on, *left)?;
                         if has_alloc_budget {
                             self.check_query_alloc_rows(&rows, 0, "join")?;
                         }
                         continue;
                     }
-                    rows = self.join_rows(&primary, rows, collection, on, *left)?;
+                    rows = self.join_rows(
+                        &primary,
+                        rows,
+                        collection,
+                        on,
+                        *left,
+                        q.ignore_filter,
+                        now,
+                    )?;
                     if has_alloc_budget {
                         self.check_query_alloc_rows(&rows, 0, "join")?;
                     }
@@ -8329,6 +8501,7 @@ impl ReadDb {
         let key = self.inner.query_cache_key(q);
         if let Ok(guard) = self.query_cache.read()
             && let Some(p) = guard.get(&key)
+            && matches!(&*p.stmts, [Stmt::Query(cached)] if cached == q)
         {
             return Ok(p.clone());
         }
@@ -8346,6 +8519,7 @@ impl ReadDb {
         let key = self.inner.query_cache_key(q);
         if let Ok(guard) = self.query_cache.read()
             && let Some(prepared) = guard.get(&key)
+            && matches!(&*prepared.stmts, [Stmt::Query(cached)] if cached == q)
         {
             return self.inner.run_prepared_readonly(prepared);
         }
@@ -8386,6 +8560,7 @@ impl ReadDb {
     }
 
     pub fn run_prepared_batch(&self, prepared: &Prepared) -> Result<RecordBatch, Error> {
+        self.inner.check_capability_stmts(&prepared.stmts)?;
         if prepared.writes {
             return Err(Error::runtime("run_batch is read-only"));
         }

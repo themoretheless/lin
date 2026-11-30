@@ -2,7 +2,8 @@
 //! with schema inference, field/type/default mapping, row-level reject routing, and cancellation (`D47`: `LIN-1841`..`LIN-1880`).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{BufRead, Write};
+use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::path::Path;
 use std::sync::Arc;
 
 use rustc_hash::FxHashSet;
@@ -1486,6 +1487,9 @@ pub fn import_jsonl_reader<R: BufRead>(
     on_progress: &mut dyn FnMut(u64, usize),
     is_cancelled: &dyn Fn() -> bool,
 ) -> Result<ImportReceipt, Error> {
+    if let Some(policy) = db.capability_policy() {
+        policy.check_stmt_allowed("import", Some(collection))?;
+    }
     let batch_cap = limits.batch_size.max(1);
     let mut staged: Vec<(usize, u64, Vec<u8>, Row)> = Vec::with_capacity(batch_cap.min(1024));
     let mut receipt = ImportReceipt {
@@ -1726,6 +1730,9 @@ pub fn import_csv_reader<R: BufRead>(
     on_progress: &mut dyn FnMut(u64, usize),
     is_cancelled: &dyn Fn() -> bool,
 ) -> Result<ImportReceipt, Error> {
+    if let Some(policy) = db.capability_policy() {
+        policy.check_stmt_allowed("import", Some(collection))?;
+    }
     let batch_cap = limits.batch_size.max(1);
     let mut receipt = ImportReceipt {
         imported_rows: 0,
@@ -2003,6 +2010,17 @@ pub fn export_jsonl_writer<W: Write>(
     writer: &mut W,
 ) -> Result<usize, Error> {
     let stmt = crate::parse(query)?;
+    if let Some(policy) = db.capability_policy() {
+        policy.check_stmts_allowed(std::slice::from_ref(&stmt))?;
+        let col = match &stmt {
+            Stmt::Query(q) => match &q.source {
+                Source::Collection(c) | Source::Page(c) => Some(c.as_str()),
+                Source::Catalog => None,
+            },
+            _ => None,
+        };
+        policy.check_stmt_allowed("export", col)?;
+    }
     let mut line = String::with_capacity(256);
     if let Stmt::Query(q) = &stmt
         && query_has_explicit_sort(q)
@@ -2148,6 +2166,17 @@ pub fn export_csv_writer<W: Write>(
     writer: &mut W,
 ) -> Result<usize, Error> {
     let stmt = crate::parse(query)?;
+    if let Some(policy) = db.capability_policy() {
+        policy.check_stmts_allowed(std::slice::from_ref(&stmt))?;
+        let col = match &stmt {
+            Stmt::Query(q) => match &q.source {
+                Source::Collection(c) | Source::Page(c) => Some(c.as_str()),
+                Source::Catalog => None,
+            },
+            _ => None,
+        };
+        policy.check_stmt_allowed("export", col)?;
+    }
     let mut rows = db.run(query)?.into_rows();
     if let Stmt::Query(q) = &stmt
         && !query_has_explicit_sort(q)
@@ -2277,4 +2306,100 @@ pub fn import_columnar_ipc_batches<R: BufRead>(
         out.push(batch);
     }
     Ok(out)
+}
+
+fn resolve_io_path(db: &Db, path: &Path) -> Result<std::path::PathBuf, Error> {
+    if let Some(policy) = db.capability_policy() {
+        policy.validate_sandboxed_path(path)
+    } else {
+        Ok(path.to_path_buf())
+    }
+}
+
+/// Import JSONL from `path`, enforcing [`CapabilityPolicy`](crate::security::CapabilityPolicy) path sandboxing and capabilities (`A-04`).
+pub fn import_jsonl_path(
+    db: &mut Db,
+    collection: &str,
+    path: impl AsRef<Path>,
+    limits: &ImportLimits,
+    mapping: &ImportSchemaMapping,
+) -> Result<ImportReceipt, Error> {
+    if let Some(policy) = db.capability_policy() {
+        policy.check_stmt_allowed("import", Some(collection))?;
+    }
+    let resolved = resolve_io_path(db, path.as_ref())?;
+    let file = std::fs::File::open(&resolved)
+        .map_err(|e| Error::io(format!("failed to open JSONL import file: {e}")))?;
+    let mut reader = BufReader::new(file);
+    let mut progress = |_, _| {};
+    import_jsonl_reader(
+        db,
+        collection,
+        &mut reader,
+        limits,
+        mapping,
+        None,
+        &mut progress,
+        &|| false,
+    )
+}
+
+/// Import CSV from `path`, enforcing [`CapabilityPolicy`](crate::security::CapabilityPolicy) path sandboxing and capabilities (`A-04`).
+pub fn import_csv_path(
+    db: &mut Db,
+    collection: &str,
+    path: impl AsRef<Path>,
+    limits: &ImportLimits,
+    mapping: &ImportSchemaMapping,
+) -> Result<ImportReceipt, Error> {
+    if let Some(policy) = db.capability_policy() {
+        policy.check_stmt_allowed("import", Some(collection))?;
+    }
+    let resolved = resolve_io_path(db, path.as_ref())?;
+    let file = std::fs::File::open(&resolved)
+        .map_err(|e| Error::io(format!("failed to open CSV import file: {e}")))?;
+    let mut reader = BufReader::new(file);
+    let mut progress = |_, _| {};
+    import_csv_reader(
+        db,
+        collection,
+        &mut reader,
+        limits,
+        mapping,
+        None,
+        &mut progress,
+        &|| false,
+    )
+}
+
+/// Export query results as JSONL to `path`, enforcing [`CapabilityPolicy`](crate::security::CapabilityPolicy) path sandboxing and capabilities (`A-04`).
+pub fn export_jsonl_path(
+    db: &mut Db,
+    query: &str,
+    path: impl AsRef<Path>,
+) -> Result<usize, Error> {
+    if let Some(policy) = db.capability_policy() {
+        policy.check_stmt_allowed("export", None)?;
+    }
+    let resolved = resolve_io_path(db, path.as_ref())?;
+    let file = std::fs::File::create(&resolved)
+        .map_err(|e| Error::io(format!("failed to create JSONL export file: {e}")))?;
+    let mut writer = BufWriter::new(file);
+    export_jsonl_writer(db, query, &mut writer)
+}
+
+/// Export query results as CSV to `path`, enforcing [`CapabilityPolicy`](crate::security::CapabilityPolicy) path sandboxing and capabilities (`A-04`).
+pub fn export_csv_path(
+    db: &mut Db,
+    query: &str,
+    path: impl AsRef<Path>,
+) -> Result<usize, Error> {
+    if let Some(policy) = db.capability_policy() {
+        policy.check_stmt_allowed("export", None)?;
+    }
+    let resolved = resolve_io_path(db, path.as_ref())?;
+    let file = std::fs::File::create(&resolved)
+        .map_err(|e| Error::io(format!("failed to create CSV export file: {e}")))?;
+    let mut writer = BufWriter::new(file);
+    export_csv_writer(db, query, &mut writer)
 }

@@ -362,6 +362,8 @@ struct HotVecQueryCache {
     generation: u64,
     entries: FxHashMap<u64, Arc<[(f32, Row)]>>,
     order: VecDeque<u64>,
+    sizes: FxHashMap<u64, usize>,
+    bytes: usize,
     hits: AtomicU64,
     misses: AtomicU64,
 }
@@ -450,18 +452,25 @@ impl HotTierCache {
         }
         let small_budget =
             self.cfg.max_bytes < HOT_ROW_SHARDS * 64 * 1024 || self.cfg.max_rows < HOT_ROW_SHARDS * 64;
+        let row_budget_cap = if small_budget {
+            self.cfg.max_bytes
+        } else {
+            (self.cfg.max_bytes * 5) / 8
+        };
         let (max_bytes, max_rows) = if small_budget {
-            (self.cfg.max_bytes, self.cfg.max_rows)
+            (row_budget_cap, self.cfg.max_rows)
         } else {
             (
-                self.cfg.max_bytes / HOT_ROW_SHARDS,
+                row_budget_cap / HOT_ROW_SHARDS,
                 self.cfg.max_rows / HOT_ROW_SHARDS,
             )
         };
         let h = Self::hash_table_id(table, id);
         let idx = ((h >> 32) as usize ^ (h as usize)) & (HOT_ROW_SHARDS - 1);
-        if small_budget {
-            // Enforce exact global row and byte caps across shards when configured with a tight budget.
+        let non_row_bytes = self.non_row_used_bytes();
+        let allowed_row_bytes = self.cfg.max_bytes.saturating_sub(non_row_bytes);
+        if small_budget || non_row_bytes > 0 {
+            // Enforce exact global row and combined byte caps across shards.
             loop {
                 let mut cur_bytes = 0usize;
                 let mut cur_rows = 0usize;
@@ -483,7 +492,7 @@ impl HotTierCache {
                 } else {
                     cur_rows + 1
                 };
-                if net_bytes <= self.cfg.max_bytes && net_rows <= self.cfg.max_rows {
+                if net_bytes <= allowed_row_bytes && net_rows <= self.cfg.max_rows {
                     break;
                 }
                 let mut evicted_any = false;
@@ -563,7 +572,23 @@ impl HotTierCache {
         if let Ok(mut vq) = self.vec_queries.write() {
             vq.entries.clear();
             vq.order.clear();
+            vq.sizes.clear();
+            vq.bytes = 0;
         }
+    }
+
+    #[inline]
+    fn non_row_used_bytes(&self) -> usize {
+        let mut total = 0usize;
+        for s in &self.sec_shards {
+            if let Ok(sq) = s.read() {
+                total = total.saturating_add(sq.bytes);
+            }
+        }
+        if let Ok(vq) = self.vec_queries.read() {
+            total = total.saturating_add(vq.bytes);
+        }
+        total
     }
 
     pub(super) fn clear_all(&self) {
@@ -588,6 +613,8 @@ impl HotTierCache {
         if let Ok(mut vq) = self.vec_queries.write() {
             vq.entries.clear();
             vq.order.clear();
+            vq.sizes.clear();
+            vq.bytes = 0;
         }
     }
 
@@ -721,7 +748,16 @@ impl HotTierCache {
     }
 
     pub(super) fn put_vec_query(&self, generation: u64, qhash: u64, res: Arc<[(f32, Row)]>) {
-        if !self.cfg.enabled || self.cfg.max_vec_queries == 0 {
+        if !self.cfg.enabled || self.cfg.max_vec_queries == 0 || self.cfg.max_bytes == 0 {
+            return;
+        }
+        let budget = (self.cfg.max_bytes / 8).max(1);
+        let size = res
+            .iter()
+            .map(|(_, r)| 4 + crate::store::row_byte_size(r))
+            .sum::<usize>()
+            .saturating_add(64);
+        if size > budget || size > self.cfg.max_bytes {
             return;
         }
         let Ok(mut vq) = self.vec_queries.write() else {
@@ -731,16 +767,32 @@ impl HotTierCache {
             vq.generation = generation;
             vq.entries.clear();
             vq.order.clear();
+            vq.sizes.clear();
+            vq.bytes = 0;
         }
-        if !vq.entries.contains_key(&qhash) {
-            while vq.entries.len() >= self.cfg.max_vec_queries
-                && let Some(old_k) = vq.order.pop_front()
-            {
-                vq.entries.remove(&old_k);
-            }
+        if let Some(old) = vq.sizes.remove(&qhash) {
+            vq.bytes = vq.bytes.saturating_sub(old);
+        } else {
             vq.order.push_back(qhash);
         }
         vq.entries.insert(qhash, res);
+        vq.sizes.insert(qhash, size);
+        vq.bytes = vq.bytes.saturating_add(size);
+        while (vq.entries.len() > self.cfg.max_vec_queries || vq.bytes > budget)
+            && let Some(old_k) = vq.order.pop_front()
+        {
+            if old_k == qhash {
+                vq.order.push_back(old_k);
+                if vq.order.len() == 1 {
+                    break;
+                }
+                continue;
+            }
+            vq.entries.remove(&old_k);
+            if let Some(old) = vq.sizes.remove(&old_k) {
+                vq.bytes = vq.bytes.saturating_sub(old);
+            }
+        }
     }
 
     pub fn stats(&self) -> HotCacheStats {
@@ -755,11 +807,13 @@ impl HotTierCache {
             }
         }
         if let Ok(vq) = self.vec_queries.read() {
+            st.used_bytes = st.used_bytes.saturating_add(vq.bytes);
             st.vec_query_hits = vq.hits.load(Ordering::Relaxed);
             st.vec_query_misses = vq.misses.load(Ordering::Relaxed);
         }
         for s in &self.sec_shards {
             if let Ok(sq) = s.read() {
+                st.used_bytes = st.used_bytes.saturating_add(sq.bytes);
                 st.sec_query_hits += sq.hits.load(Ordering::Relaxed);
                 st.sec_query_misses += sq.misses.load(Ordering::Relaxed);
             }

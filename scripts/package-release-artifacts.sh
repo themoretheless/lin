@@ -21,7 +21,7 @@ cargo build --manifest-path "${ROOT}/Cargo.toml" --release --locked --bin lin
 CLI_STAGE="${OUT_DIR}/lin-${VERSION}-${OS_NAME}-${ARCH_NAME}"
 mkdir -p "${CLI_STAGE}"
 cp "${ROOT}/target/release/lin" "${CLI_STAGE}/lin"
-cp "${ROOT}/README.md" "${ROOT}/CHANGELOG.md" "${ROOT}/SECURITY.md" "${CLI_STAGE}/"
+cp "${ROOT}/LICENSE" "${ROOT}/README.md" "${ROOT}/CHANGELOG.md" "${ROOT}/SECURITY.md" "${CLI_STAGE}/"
 tar -C "${OUT_DIR}" -czf "${OUT_DIR}/lin-${VERSION}-${OS_NAME}-${ARCH_NAME}.tar.gz" "lin-${VERSION}-${OS_NAME}-${ARCH_NAME}"
 rm -rf "${CLI_STAGE}"
 
@@ -48,6 +48,7 @@ if rustup target list --installed 2>/dev/null | grep -qx 'wasm32-unknown-unknown
   cp "${ROOT}/bindings/lin-wasm/target/wasm32-unknown-unknown/release/lin_wasm.wasm" "${WASM_STAGE}/lin_wasm.wasm"
   cp "${ROOT}/bindings/lin-wasm/lin_wasm.d.ts" "${WASM_STAGE}/lin_wasm.d.ts"
   cp "${ROOT}/bindings/lin-wasm/package.json" "${WASM_STAGE}/package.json"
+  cp "${ROOT}/LICENSE" "${WASM_STAGE}/LICENSE"
   tar -C "${OUT_DIR}" -czf "${OUT_DIR}/lin-wasm-${VERSION}.tar.gz" "lin-wasm-${VERSION}"
   rm -rf "${WASM_STAGE}"
 fi

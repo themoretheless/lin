@@ -162,6 +162,7 @@ fn encode_chunked_body<W: std::io::Write>(
         extra_filters: snap.extra_filters,
         extra_owned: snap.extra_owned,
         cold_collections: snap.cold_collections,
+        extra_constraints: snap.extra_constraints,
     };
     let header_bytes = rmp_serde::encode::to_vec_named(&header).map_err(io_err)?;
     writer
@@ -356,6 +357,7 @@ pub fn write_snapshot(dir: &Path, snap: &Snapshot) -> Result<(), Error> {
         extra_filters: &snap.extra_filters,
         extra_owned: &snap.extra_owned,
         cold_collections: &snap.cold_collections,
+        extra_constraints: &snap.extra_constraints,
     };
     write_snapshot_ref(dir, &snap_ref)
 }
@@ -398,6 +400,7 @@ pub fn write_backup(path: &Path, snap: &Snapshot) -> Result<(), Error> {
         extra_filters: &snap.extra_filters,
         extra_owned: &snap.extra_owned,
         cold_collections: &[],
+        extra_constraints: &snap.extra_constraints,
     };
     write_snapshot_ref_to_file(path, &snap_ref)
 }
@@ -465,6 +468,7 @@ pub(super) fn encode_snapshot_bytes(snap: &Snapshot) -> Result<Vec<u8>, Error> {
         extra_filters: &snap.extra_filters,
         extra_owned: &snap.extra_owned,
         cold_collections: &snap.cold_collections,
+        extra_constraints: &snap.extra_constraints,
     };
     encode_snapshot_ref_bytes(&snap_ref)
 }
@@ -1330,6 +1334,7 @@ fn decode_chunked_snapshot_checked(
         extra_filters: header.extra_filters,
         extra_owned: header.extra_owned,
         cold_collections: header.cold_collections,
+        extra_constraints: header.extra_constraints,
     })
 }
 

@@ -26,7 +26,7 @@ jobs:
         include:
           - label: msrv-1.88-no-default
             toolchain: "1.88.0"
-            check_args: "--lib --bin lin --no-default-features"
+            check_args: "--lib --bin lin --no-default-features --locked"
           - label: stable-default
             toolchain: "1.96.0"
             check_args: "--all-targets --locked"
@@ -53,9 +53,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ matrix.toolchain }}
-      - name: Pull latest airbug release
-        if: matrix.toolchain == '1.96.0'
-        run: cargo update "https://github.com/themoretheless/airbug"
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.label }}
@@ -93,8 +90,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.96.0"
-      - name: Pull latest airbug release
-        run: cargo update "https://github.com/themoretheless/airbug"
       - uses: Swatinem/rust-cache@v2
         with:
           cache-all-crates: true
@@ -123,8 +118,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.96.0"
-      - name: Pull latest airbug release
-        run: cargo update "https://github.com/themoretheless/airbug"
       - uses: Swatinem/rust-cache@v2
       - name: Validate WGSL shaders and Metal adapter execution
         run: |
@@ -140,8 +133,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.96.0"
-      - name: Pull latest airbug release
-        run: cargo update "https://github.com/themoretheless/airbug"
       - uses: Swatinem/rust-cache@v2
       - name: Verify zero rustdoc warnings
         env:
@@ -157,8 +148,8 @@ jobs:
           python3 scripts/sbom-and-provenance.py --output-dir target/provenance --verify
       - name: Verify cargo package file manifest
         run: |
-          cargo package -p lin-derive --list --allow-dirty
-          cargo package -p lin --list --allow-dirty --no-verify
+          cargo package -p lin-derive --list --locked --allow-dirty
+          cargo package -p lin --list --no-verify --locked --allow-dirty
       - name: Upload provenance artifacts
         uses: actions/upload-artifact@v4
         with:

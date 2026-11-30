@@ -14,7 +14,7 @@
 use std::alloc::{Layout, alloc, dealloc};
 use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
@@ -158,16 +158,92 @@ impl WasmVal {
     }
 }
 
+fn cmp_i64_f64(i: i64, f: f64) -> Option<Ordering> {
+    if f.is_nan() {
+        return None;
+    }
+    if f.is_infinite() {
+        return Some(if f.is_sign_positive() {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        });
+    }
+    const TWO_POW_63_F64: f64 = 9_223_372_036_854_775_808.0; // 2^63 exact
+    if f >= TWO_POW_63_F64 {
+        return Some(Ordering::Less);
+    }
+    if f < -TWO_POW_63_F64 {
+        return Some(Ordering::Greater);
+    }
+    let trunc = f.trunc();
+    let fi = trunc as i128;
+    let ii = i128::from(i);
+    match ii.cmp(&fi) {
+        Ordering::Less => Some(Ordering::Less),
+        Ordering::Greater => Some(Ordering::Greater),
+        Ordering::Equal => {
+            let frac = f - trunc;
+            if frac > 0.0 {
+                Some(Ordering::Less)
+            } else if frac < 0.0 {
+                Some(Ordering::Greater)
+            } else {
+                Some(Ordering::Equal)
+            }
+        }
+    }
+}
+
 fn cmp_vals(a: &WasmVal, b: &WasmVal) -> Option<Ordering> {
     match (a, b) {
         (WasmVal::Int(x), WasmVal::Int(y)) => Some(x.cmp(y)),
         (WasmVal::Float(x), WasmVal::Float(y)) => x.partial_cmp(y),
-        (WasmVal::Int(x), WasmVal::Float(y)) => (*x as f64).partial_cmp(y),
-        (WasmVal::Float(x), WasmVal::Int(y)) => x.partial_cmp(&(*y as f64)),
+        (WasmVal::Int(x), WasmVal::Float(y)) => cmp_i64_f64(*x, *y),
+        (WasmVal::Float(x), WasmVal::Int(y)) => cmp_i64_f64(*y, *x).map(Ordering::reverse),
         (WasmVal::Text(x), WasmVal::Text(y)) => Some(x.cmp(y)),
         (WasmVal::Bool(x), WasmVal::Bool(y)) => Some(x.cmp(y)),
         (WasmVal::Null, WasmVal::Null) => Some(Ordering::Equal),
         _ => None,
+    }
+}
+
+fn sort_rank(v: &WasmVal) -> u8 {
+    match v {
+        WasmVal::Null => 0,
+        WasmVal::Bool(_) => 1,
+        WasmVal::Int(_) | WasmVal::Float(_) => 2,
+        WasmVal::Text(_) => 3,
+    }
+}
+
+fn sort_cmp_vals(a: &WasmVal, b: &WasmVal) -> Ordering {
+    let ra = sort_rank(a);
+    let rb = sort_rank(b);
+    if ra != rb {
+        return ra.cmp(&rb);
+    }
+    match (a, b) {
+        (WasmVal::Null, WasmVal::Null) => Ordering::Equal,
+        (WasmVal::Bool(x), WasmVal::Bool(y)) => x.cmp(y),
+        (WasmVal::Int(x), WasmVal::Int(y)) => x.cmp(y),
+        (WasmVal::Float(x), WasmVal::Float(y)) => x.total_cmp(y),
+        (WasmVal::Int(x), WasmVal::Float(y)) => {
+            if y.is_nan() {
+                Ordering::Less
+            } else {
+                cmp_i64_f64(*x, *y).unwrap_or(Ordering::Equal)
+            }
+        }
+        (WasmVal::Float(x), WasmVal::Int(y)) => {
+            if x.is_nan() {
+                Ordering::Greater
+            } else {
+                cmp_i64_f64(*y, *x).map_or(Ordering::Equal, Ordering::reverse)
+            }
+        }
+        (WasmVal::Text(x), WasmVal::Text(y)) => x.cmp(y),
+        _ => Ordering::Equal,
     }
 }
 
@@ -323,6 +399,13 @@ impl QueryAst {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CasClause {
+    None,
+    Each,
+    Version(String),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum StmtAst {
     CreateCol {
@@ -336,13 +419,13 @@ pub enum StmtAst {
     Update {
         collection: String,
         pred: Pred,
-        cas_ok: bool,
+        cas: CasClause,
         patch: Vec<(String, WasmVal)>,
     },
     Delete {
         collection: String,
         pred: Pred,
-        cas_ok: bool,
+        cas: CasClause,
     },
     Query(QueryAst),
 }
@@ -371,16 +454,38 @@ impl StmtAst {
             StmtAst::Update {
                 collection,
                 pred,
+                cas,
                 patch,
-                ..
-            } => format!(
-                "update {collection}[{}] cas each {}",
-                pred.format_canonical(),
-                format_record(patch)
-            ),
+            } => {
+                let cas_str = match cas {
+                    CasClause::None => String::new(),
+                    CasClause::Each => " cas each".to_string(),
+                    CasClause::Version(v) => format!(
+                        " cas {}",
+                        serde_json::to_string(v).unwrap_or_else(|_| format!("\"{v}\""))
+                    ),
+                };
+                format!(
+                    "update {collection}[{}]{cas_str} {}",
+                    pred.format_canonical(),
+                    format_record(patch)
+                )
+            }
             StmtAst::Delete {
-                collection, pred, ..
-            } => format!("delete {collection}[{}] cas each", pred.format_canonical()),
+                collection,
+                pred,
+                cas,
+            } => {
+                let cas_str = match cas {
+                    CasClause::None => String::new(),
+                    CasClause::Each => " cas each".to_string(),
+                    CasClause::Version(v) => format!(
+                        " cas {}",
+                        serde_json::to_string(v).unwrap_or_else(|_| format!("\"{v}\""))
+                    ),
+                };
+                format!("delete {collection}[{}]{cas_str}", pred.format_canonical())
+            }
             StmtAst::Query(q) => q.format_canonical(),
         }
     }
@@ -433,7 +538,10 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, WasmError> {
             i += 1;
             continue;
         }
-        if b == b'#' || (b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/') {
+        if b == b'#'
+            || (b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/')
+            || (b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-')
+        {
             while i < bytes.len() && bytes[i] != b'\n' {
                 i += 1;
             }
@@ -548,7 +656,13 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, WasmError> {
                             'n' => s.push('\n'),
                             'r' => s.push('\r'),
                             't' => s.push('\t'),
-                            other => s.push(other),
+                            // Any other escape keeps its backslash, matching the core
+                            // parser (`src/parse.rs`): regex-style strings such as
+                            // `"\d+"` must mean what they say, not become `"d+"`.
+                            other => {
+                                s.push('\\');
+                                s.push(other);
+                            }
                         }
                     } else {
                         s.push(ch);
@@ -749,12 +863,12 @@ impl Parser {
             self.expect_tok(&Tok::LBracket, "update predicate")?;
             let pred = self.parse_pred()?;
             self.expect_tok(&Tok::RBracket, "update predicate")?;
-            let cas_ok = self.parse_optional_cas()?;
+            let cas = self.parse_optional_cas()?;
             let patch = self.parse_record()?;
             return Ok(StmtAst::Update {
                 collection,
                 pred,
-                cas_ok,
+                cas,
                 patch,
             });
         }
@@ -764,11 +878,11 @@ impl Parser {
             self.expect_tok(&Tok::LBracket, "delete predicate")?;
             let pred = self.parse_pred()?;
             self.expect_tok(&Tok::RBracket, "delete predicate")?;
-            let cas_ok = self.parse_optional_cas()?;
+            let cas = self.parse_optional_cas()?;
             return Ok(StmtAst::Delete {
                 collection,
                 pred,
-                cas_ok,
+                cas,
             });
         }
 
@@ -786,15 +900,15 @@ impl Parser {
         }))
     }
 
-    fn parse_optional_cas(&mut self) -> Result<bool, WasmError> {
+    fn parse_optional_cas(&mut self) -> Result<CasClause, WasmError> {
         if !self.eat_ident("cas") {
-            return Ok(false);
+            return Ok(CasClause::None);
         }
         if self.eat_ident("each") {
-            return Ok(true);
+            return Ok(CasClause::Each);
         }
         match self.next() {
-            Some(Tok::Str(_)) => Ok(true),
+            Some(Tok::Str(v)) => Ok(CasClause::Version(v)),
             other => Err(WasmError::Parse(format!(
                 "expected `each` or version string after `cas`, got {other:?}"
             ))),
@@ -1041,6 +1155,7 @@ fn default_catalog() -> BTreeMap<String, ColSchema> {
     docs.insert("uri".into(), ColType::Uri);
     docs.insert("title".into(), ColType::Text);
     docs.insert("body".into(), ColType::Text);
+    docs.insert("hash".into(), ColType::Text);
     docs.insert("wing".into(), ColType::Text);
     docs.insert("room".into(), ColType::Text);
     docs.insert("layer".into(), ColType::Text);
@@ -1186,6 +1301,7 @@ pub struct EvalEnvelope {
 pub struct WasmDb {
     catalog: BTreeMap<String, ColSchema>,
     tables: BTreeMap<String, Vec<WasmRow>>,
+    row_versions: BTreeMap<(String, String), (u64, String)>,
     r#gen: u64,
     next_id: u64,
 }
@@ -1194,6 +1310,15 @@ impl Default for WasmDb {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn wasm_body_hash(body: &str) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in body.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("fnv1a:{h:016x}")
 }
 
 impl WasmDb {
@@ -1206,6 +1331,7 @@ impl WasmDb {
         Self {
             catalog,
             tables,
+            row_versions: BTreeMap::new(),
             r#gen: 0,
             next_id: 1,
         }
@@ -1218,6 +1344,7 @@ impl WasmDb {
         let mut last_rows: Vec<WasmRow> = Vec::new();
         let mut last_explain: Option<String> = None;
         let mut mutated = false;
+        let mut written_ids: BTreeSet<(String, String)> = BTreeSet::new();
 
         for stmt in &stmts {
             match stmt {
@@ -1266,11 +1393,28 @@ impl WasmDb {
                             };
                             row.insert(k.clone(), coerced);
                         }
-                        if !row.contains_key("id") {
-                            let id_val = format!("w{:08x}", staged.next_id);
-                            staged.next_id += 1;
-                            row.insert("id".to_string(), WasmVal::Text(id_val));
+                        let row_id = match row.get("id") {
+                            Some(WasmVal::Text(id)) => id.clone(),
+                            _ => {
+                                let id_val = format!("w{:08x}", staged.next_id);
+                                staged.next_id += 1;
+                                row.insert("id".to_string(), WasmVal::Text(id_val.clone()));
+                                id_val
+                            }
+                        };
+                        if schema.fields.contains_key("hash")
+                            && !row.contains_key("hash")
+                            && let Some(WasmVal::Text(body)) = row.get("body")
+                        {
+                            row.insert("hash".to_string(), WasmVal::Text(wasm_body_hash(body)));
                         }
+                        let cas_tok = match row.get("hash") {
+                            Some(WasmVal::Text(h)) => h.clone(),
+                            _ => "v1".to_string(),
+                        };
+                        staged
+                            .row_versions
+                            .insert((collection.clone(), row_id), (1, cas_tok));
                         built.push(row);
                     }
                     let n = built.len();
@@ -1287,10 +1431,10 @@ impl WasmDb {
                 StmtAst::Update {
                     collection,
                     pred,
-                    cas_ok,
+                    cas,
                     patch,
                 } => {
-                    if !cas_ok {
+                    if *cas == CasClause::None {
                         return Err(WasmError::Check(
                             "update requires `cas` or `cas each`".to_string(),
                         ));
@@ -1307,12 +1451,74 @@ impl WasmDb {
                         })?;
                         check_val_compat(k, col_ty, v)?;
                     }
+                    let patch_has_hash = patch.iter().any(|(k, _)| k == "hash");
                     let rows = staged.tables.get_mut(collection).unwrap();
                     let mut n = 0usize;
                     for row in rows.iter_mut() {
                         if eval_pred(pred, row) {
+                            let row_id = match row.get("id") {
+                                Some(WasmVal::Text(id)) => id.clone(),
+                                _ => String::new(),
+                            };
+                            let current_tok = match row.get("hash") {
+                                Some(WasmVal::Text(h)) => h.clone(),
+                                _ => staged
+                                    .row_versions
+                                    .get(&(collection.clone(), row_id.clone()))
+                                    .map(|(_, tok)| tok.clone())
+                                    .unwrap_or_default(),
+                            };
+                            match cas {
+                                CasClause::None => unreachable!(),
+                                CasClause::Each => {
+                                    if !row_id.is_empty()
+                                        && !written_ids.insert((collection.clone(), row_id.clone()))
+                                    {
+                                        return Err(WasmError::Runtime(format!(
+                                            "cas mismatch: row {row_id} changed mid-pack"
+                                        )));
+                                    }
+                                }
+                                CasClause::Version(expected) => {
+                                    if current_tok != *expected {
+                                        return Err(WasmError::Runtime(format!(
+                                            "cas mismatch: expected {expected:?}, found {current_tok:?}"
+                                        )));
+                                    }
+                                }
+                            }
                             for (k, v) in patch {
-                                row.insert(k.clone(), v.clone());
+                                let col_ty = schema.fields.get(k).copied();
+                                let coerced = if col_ty == Some(ColType::F64)
+                                    && let WasmVal::Int(iv) = v
+                                {
+                                    WasmVal::Float(*iv as f64)
+                                } else {
+                                    v.clone()
+                                };
+                                row.insert(k.clone(), coerced);
+                            }
+                            if !row_id.is_empty() {
+                                let next_ver = staged
+                                    .row_versions
+                                    .get(&(collection.clone(), row_id.clone()))
+                                    .map_or(2, |(v, _)| v + 1);
+                                if schema.fields.contains_key("hash")
+                                    && !patch_has_hash
+                                    && let Some(WasmVal::Text(body)) = row.get("body")
+                                {
+                                    row.insert(
+                                        "hash".to_string(),
+                                        WasmVal::Text(wasm_body_hash(body)),
+                                    );
+                                }
+                                let next_tok = match row.get("hash") {
+                                    Some(WasmVal::Text(h)) => h.clone(),
+                                    _ => format!("v{next_ver}"),
+                                };
+                                staged
+                                    .row_versions
+                                    .insert((collection.clone(), row_id), (next_ver, next_tok));
                             }
                             n += 1;
                         }
@@ -1327,9 +1533,9 @@ impl WasmDb {
                 StmtAst::Delete {
                     collection,
                     pred,
-                    cas_ok,
+                    cas,
                 } => {
-                    if !cas_ok {
+                    if *cas == CasClause::None {
                         return Err(WasmError::Check(
                             "delete requires `cas` or `cas each`".to_string(),
                         ));
@@ -1339,9 +1545,51 @@ impl WasmDb {
                     })?;
                     check_pred(pred, &schema.fields)?;
                     let rows = staged.tables.get_mut(collection).unwrap();
+                    let mut to_remove_ids: Vec<String> = Vec::new();
+                    for row in rows.iter() {
+                        if eval_pred(pred, row) {
+                            let row_id = match row.get("id") {
+                                Some(WasmVal::Text(id)) => id.clone(),
+                                _ => String::new(),
+                            };
+                            let current_tok = match row.get("hash") {
+                                Some(WasmVal::Text(h)) => h.clone(),
+                                _ => staged
+                                    .row_versions
+                                    .get(&(collection.clone(), row_id.clone()))
+                                    .map(|(_, tok)| tok.clone())
+                                    .unwrap_or_default(),
+                            };
+                            match cas {
+                                CasClause::None => unreachable!(),
+                                CasClause::Each => {
+                                    if !row_id.is_empty()
+                                        && !written_ids.insert((collection.clone(), row_id.clone()))
+                                    {
+                                        return Err(WasmError::Runtime(format!(
+                                            "cas mismatch: row {row_id} changed mid-pack"
+                                        )));
+                                    }
+                                }
+                                CasClause::Version(expected) => {
+                                    if current_tok != *expected {
+                                        return Err(WasmError::Runtime(format!(
+                                            "cas mismatch: expected {expected:?}, found {current_tok:?}"
+                                        )));
+                                    }
+                                }
+                            }
+                            if !row_id.is_empty() {
+                                to_remove_ids.push(row_id);
+                            }
+                        }
+                    }
                     let before = rows.len();
                     rows.retain(|r| !eval_pred(pred, r));
                     let removed = before - rows.len();
+                    for id in to_remove_ids {
+                        staged.row_versions.remove(&(collection.clone(), id));
+                    }
                     total_affected += removed;
                     if removed > 0 {
                         mutated = true;
@@ -1519,9 +1767,7 @@ fn eval_query(q: &QueryAst, source_rows: &[WasmRow]) -> Result<Vec<WasmRow>, Was
                     .map(|mut r| {
                         let mut out = WasmRow::new();
                         for c in cols {
-                            if let Some(v) = r.remove(c) {
-                                out.insert(c.clone(), v);
-                            }
+                            out.insert(c.clone(), r.remove(c).unwrap_or(WasmVal::Null));
                         }
                         out
                     })
@@ -1538,7 +1784,7 @@ fn eval_query(q: &QueryAst, source_rows: &[WasmRow]) -> Result<Vec<WasmRow>, Was
                 rows.sort_by(|a, b| {
                     let va = a.get(field).unwrap_or(&WasmVal::Null);
                     let vb = b.get(field).unwrap_or(&WasmVal::Null);
-                    let ord = cmp_vals(va, vb).unwrap_or(Ordering::Equal);
+                    let ord = sort_cmp_vals(va, vb);
                     if *desc { ord.reverse() } else { ord }
                 });
             }
@@ -1605,25 +1851,36 @@ fn compute_group_agg(rows: &[&WasmRow], kind: AggKind, field: Option<&str>) -> W
         AggKind::Sum => {
             let fname = field.unwrap_or("");
             let mut all_int = true;
-            let mut int_sum = 0i64;
-            let mut float_sum = 0.0f64;
+            let mut int_sum: i128 = 0;
+            let mut float_sum: f64 = 0.0;
+            let mut comp: f64 = 0.0;
             for r in rows {
-                match r.get(fname) {
+                let x = match r.get(fname) {
                     Some(WasmVal::Int(n)) => {
-                        int_sum = int_sum.saturating_add(*n);
-                        float_sum += *n as f64;
+                        int_sum = int_sum.saturating_add(i128::from(*n));
+                        *n as f64
                     }
-                    Some(WasmVal::Float(x)) => {
+                    Some(WasmVal::Float(v)) => {
                         all_int = false;
-                        float_sum += *x;
+                        *v
                     }
-                    _ => {}
+                    _ => continue,
+                };
+                let t = float_sum + x;
+                if float_sum.abs() >= x.abs() {
+                    comp += (float_sum - t) + x;
+                } else {
+                    comp += (x - t) + float_sum;
                 }
+                float_sum = t;
             }
             if all_int {
-                WasmVal::Int(int_sum)
+                match i64::try_from(int_sum) {
+                    Ok(v) => WasmVal::Int(v),
+                    Err(_) => WasmVal::Float(int_sum as f64),
+                }
             } else {
-                WasmVal::Float(float_sum)
+                WasmVal::Float(float_sum + comp)
             }
         }
         AggKind::Avg => {
@@ -1702,19 +1959,19 @@ fn set_guest_err(code: i32, msg: impl Into<String>) -> i32 {
     code
 }
 
-fn alloc_guest_copy(bytes: &[u8]) -> (*mut u8, usize) {
+fn alloc_guest_copy(bytes: &[u8]) -> Result<(*mut u8, usize), ()> {
     if bytes.is_empty() {
-        return (ptr::null_mut(), 0);
+        return Ok((ptr::null_mut(), 0));
     }
     let ptr = lin_wasm_alloc(bytes.len());
     if ptr.is_null() {
-        return (ptr::null_mut(), 0);
+        return Err(());
     }
     // SAFETY: `ptr` freshly allocated for `bytes.len()` bytes.
     unsafe {
         ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
     }
-    (ptr, bytes.len())
+    Ok((ptr, bytes.len()))
 }
 
 fn read_guest_utf8<'a>(ptr: *const u8, len: usize, arg_name: &'static str) -> Result<&'a str, i32> {
@@ -1777,12 +2034,22 @@ pub extern "C" fn lin_wasm_db_create() -> u32 {
     catch_unwind(|| {
         GUEST_STATE.with(|cell| {
             let mut st = cell.borrow_mut();
-            st.next_handle = st.next_handle.wrapping_add(1).max(1);
-            let h = st.next_handle;
-            st.dbs.insert(h, WasmDb::new());
+            let mut cand = st.next_handle.wrapping_add(1).max(1);
+            let mut attempts = 0u32;
+            while st.dbs.contains_key(&cand) {
+                if attempts == u32::MAX {
+                    st.last_err_code = LIN_WASM_ERR_RUNTIME;
+                    st.last_err_msg = "WASM database handle table exhausted".to_string();
+                    return 0;
+                }
+                attempts += 1;
+                cand = cand.wrapping_add(1).max(1);
+            }
+            st.next_handle = cand;
+            st.dbs.insert(cand, WasmDb::new());
             st.last_err_code = LIN_WASM_OK;
             st.last_err_msg.clear();
-            h
+            cand
         })
     })
     .unwrap_or(0)
@@ -1842,15 +2109,20 @@ pub extern "C" fn lin_wasm_eval_json(
             Err(msg) => set_guest_err(LIN_WASM_ERR_INVALID_HANDLE, msg),
             Ok(Err(err)) => set_guest_err(err.code(), err.to_string()),
             Ok(Ok(env)) => match serde_json::to_vec(&env) {
-                Ok(bytes) => {
-                    let (buf_ptr, buf_len) = alloc_guest_copy(&bytes);
-                    unsafe {
-                        *out_ptr = buf_ptr;
-                        *out_len = buf_len;
+                Ok(bytes) => match alloc_guest_copy(&bytes) {
+                    Ok((buf_ptr, buf_len)) => {
+                        unsafe {
+                            *out_ptr = buf_ptr;
+                            *out_len = buf_len;
+                        }
+                        set_guest_ok();
+                        LIN_WASM_OK
                     }
-                    set_guest_ok();
-                    LIN_WASM_OK
-                }
+                    Err(()) => set_guest_err(
+                        LIN_WASM_ERR_RUNTIME,
+                        "guest linear memory allocation failed in `lin_wasm_eval_json`",
+                    ),
+                },
                 Err(e) => set_guest_err(LIN_WASM_ERR_RUNTIME, format!("json encode failed: {e}")),
             },
         }
@@ -1883,15 +2155,20 @@ pub extern "C" fn lin_wasm_format_query(
             Err(code) => return code,
         };
         match format_query(src) {
-            Ok(formatted) => {
-                let (buf_ptr, buf_len) = alloc_guest_copy(formatted.as_bytes());
-                unsafe {
-                    *out_ptr = buf_ptr;
-                    *out_len = buf_len;
+            Ok(formatted) => match alloc_guest_copy(formatted.as_bytes()) {
+                Ok((buf_ptr, buf_len)) => {
+                    unsafe {
+                        *out_ptr = buf_ptr;
+                        *out_len = buf_len;
+                    }
+                    set_guest_ok();
+                    LIN_WASM_OK
                 }
-                set_guest_ok();
-                LIN_WASM_OK
-            }
+                Err(()) => set_guest_err(
+                    LIN_WASM_ERR_RUNTIME,
+                    "guest linear memory allocation failed in `lin_wasm_format_query`",
+                ),
+            },
             Err(err) => set_guest_err(err.code(), err.to_string()),
         }
     }))
@@ -1910,12 +2187,20 @@ pub extern "C" fn lin_wasm_last_error(out_ptr: *mut *mut u8, out_len: *mut usize
             let st = cell.borrow();
             (st.last_err_code, st.last_err_msg.clone())
         });
-        let (buf_ptr, buf_len) = alloc_guest_copy(msg.as_bytes());
         unsafe {
-            *out_ptr = buf_ptr;
-            *out_len = buf_len;
+            *out_ptr = ptr::null_mut();
+            *out_len = 0;
         }
-        code
+        match alloc_guest_copy(msg.as_bytes()) {
+            Ok((buf_ptr, buf_len)) => {
+                unsafe {
+                    *out_ptr = buf_ptr;
+                    *out_len = buf_len;
+                }
+                code
+            }
+            Err(()) => LIN_WASM_ERR_RUNTIME,
+        }
     }))
     .unwrap_or(LIN_WASM_ERR_PANIC)
 }
@@ -2018,6 +2303,50 @@ mod tests {
         assert_eq!(lin_wasm_db_drop(db), LIN_WASM_ERR_INVALID_HANDLE);
     }
 
+    #[test]
+    fn unknown_string_escapes_keep_their_backslash() {
+        // Regression: the WASM lexer used to drop the backslash of escapes it does not
+        // recognize (`"a\db"` became `"adb"`), while the core parser keeps it on purpose
+        // so regex-style strings such as `"\d+"` mean what they say.
+        let toks = tokenize(r#""a\db \d+""#).unwrap();
+        assert_eq!(toks, vec![Tok::Str("a\\db \\d+".to_string())]);
+
+        // End-to-end through the WASM eval path: the stored value round-trips exactly.
+        let mut db = WasmDb::new();
+        db.eval(r#"insert docs { title: "id \d+ tail" }"#).unwrap();
+        let env = db.eval(r#"docs | title ~ "\d+" | { title }"#).unwrap();
+        assert_eq!(env.rows.len(), 1);
+        assert_eq!(env.rows[0]["title"], "id \\d+ tail");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn unknown_escape_semantics_match_core_parser() {
+        // The same source string must decode to the same value on both paths.
+        let src = r#"title ~ "\d+\w*""#;
+        let lin::Pred::Contains {
+            needle: core_needle, ..
+        } = lin::parse_pred(src).unwrap()
+        else {
+            panic!("core did not parse `~` as contains");
+        };
+        let toks = tokenize(&format!("docs | {src}")).unwrap();
+        let mut p = Parser::new(toks);
+        assert!(p.eat_ident("docs"));
+        p.pos += 1; // `|`
+        let step = p.parse_step().unwrap();
+        let PipeStep::Filter(Pred::Cmp {
+            op: CmpOp::Contains,
+            val: WasmVal::Text(wasm_needle),
+            ..
+        }) = step
+        else {
+            panic!("wasm did not parse `~` as contains: {step:?}");
+        };
+        assert_eq!(core_needle, wasm_needle);
+        assert_eq!(core_needle, "\\d+\\w*");
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn differential_parity_with_core_lin_engine() {
@@ -2039,5 +2368,56 @@ mod tests {
         assert_eq!(wasm_env.rows[0]["service"], "api");
         assert_eq!(wasm_env.rows[0]["latency_ms"], 88);
         assert_eq!(wasm_env.rows[1]["latency_ms"], 42);
+    }
+
+    #[test]
+    fn wasm_a28_hardening_cas_precision_comments_projection_sort_and_handles() {
+        let mut db = WasmDb::new();
+        db.eval("col nums { n: i64, f: f64, note: text }").unwrap();
+        db.eval(
+            r#"-- leading SQL comment
+insert nums [
+  { id: "r1", n: 9007199254740993, f: 1.5, note: "a" },
+  { id: "r2", n: 9007199254740992, f: 2.5 }
+]"#,
+        )
+        .unwrap();
+
+        // Exact i64 vs f64 comparison (9007199254740993 > 9007199254740992.0)
+        let gt = db
+            .eval("nums | n > 9007199254740992.0 | { id }")
+            .unwrap();
+        assert_eq!(gt.rows.len(), 1);
+        assert_eq!(gt.rows[0]["id"], "r1");
+
+        // Projection pads missing columns with null
+        let proj = db.eval("nums | sort f asc | { id, note }").unwrap();
+        assert_eq!(proj.rows.len(), 2);
+        assert!(proj.rows[1]["note"].is_null());
+
+        // i128 sum avoids i64 wrapping/saturation precision loss for large ints
+        let sum_res = db.eval("nums | sum n").unwrap();
+        assert!(sum_res.rows[0]["sum"].is_number());
+
+        // Per-row CAS version enforcement + canonical format
+        let bad_cas = db.eval(r#"update nums[id == "r1"] cas "wrong" { note: "b" }"#);
+        assert!(bad_cas.is_err());
+        let ok_cas = db
+            .eval(r#"update nums[id == "r1"] cas "v1" { note: "b" }"#)
+            .unwrap();
+        assert_eq!(ok_cas.affected, 1);
+        assert_eq!(
+            format_query(r#"update nums[id == "r1"] cas "v1" { note: "c" }"#).unwrap(),
+            r#"update nums[id == "r1"] cas "v1" { note: "c" }"#
+        );
+
+        // Distinct non-zero handles
+        let h1 = lin_wasm_db_create();
+        let h2 = lin_wasm_db_create();
+        assert_ne!(h1, 0);
+        assert_ne!(h2, 0);
+        assert_ne!(h1, h2);
+        assert_eq!(lin_wasm_db_drop(h1), LIN_WASM_OK);
+        assert_eq!(lin_wasm_db_drop(h2), LIN_WASM_OK);
     }
 }

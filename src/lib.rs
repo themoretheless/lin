@@ -9,11 +9,12 @@
 //!
 //! Breaking signature or semantic changes to these surfaces require a major version bump:
 //! - [`Db`] & concurrency: [`Db::empty`], [`Db::fixture`], [`Db::open`], [`Db::open_with`],
-//!   [`Db::open_read`], [`Db::open_follower`], [`Db::bootstrap_follower`], [`Db::close`],
+//!   [`Db::open_read`], [`Db::open_follower`], [`Db::open_follower_with`], [`Db::bootstrap_follower`], [`Db::close`],
 //!   [`Db::checkpoint`], [`Db::run`], [`Db::run_batch`], [`Db::insert_batch`], [`Db::execute`],
 //!   [`Db::execute_batch`], [`Db::execute_returning`], [`Db::scalar`], [`Db::run_group`],
 //!   [`Db::transaction`], [`Db::prepare`], [`Db::prepare_named`], [`Db::prepare_query`],
 //!   [`Db::explain_as`], [`Db::reader`], [`Db::export_backup`], [`Db::import_backup`],
+//!   [`Db::import_backup_into`],
 //!   [`Db::stats`], [`Db::with_quotas`], [`Db::with_sync_mode`], [`Db::export_wal_since`],
 //!   [`Db::apply_wal`], [`Db::with_embedder`], [`ReadDb`], [`SharedDb`], [`SharedTransaction`],
 //!   [`Transaction`]

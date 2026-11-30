@@ -595,6 +595,7 @@ pub struct Catalog {
     pub schema_mode: SchemaMode,
     pub embed_id: String,
     cached_hash_u64: u64,
+    cached_runtime_hash_u64: u64,
     cached_hash_hex: Arc<str>,
 }
 
@@ -602,6 +603,12 @@ impl Catalog {
     #[inline]
     pub fn hash_u64(&self) -> u64 {
         self.cached_hash_u64
+    }
+
+    /// Runtime catalog hash including session-scoped `fks` and `guards` (`A-10`).
+    #[inline]
+    pub fn runtime_hash_u64(&self) -> u64 {
+        self.cached_runtime_hash_u64
     }
 
     #[inline]
@@ -627,6 +634,7 @@ impl Catalog {
     pub fn refresh_hash(&mut self) {
         let u = compute_catalog_hash_u64(self);
         self.cached_hash_u64 = u;
+        self.cached_runtime_hash_u64 = compute_runtime_catalog_hash_u64(u, self);
         self.cached_hash_hex = Arc::from(format!("h:{u:016x}"));
     }
     pub fn collection(&self, name: &str) -> Option<&Collection> {
@@ -1073,10 +1081,40 @@ fn build_fixture() -> Catalog {
         schema_mode: SchemaMode::Permissive,
         embed_id: "nomic-embed-text/768".into(),
         cached_hash_u64: 0,
+        cached_runtime_hash_u64: 0,
         cached_hash_hex: Arc::from(""),
     };
     cat.refresh_hash();
     cat
+}
+
+fn compute_runtime_catalog_hash_u64(base: u64, cat: &Catalog) -> u64 {
+    use std::fmt::Write;
+    if cat.fks.iter().all(|fk| !fk.session) && cat.guards.iter().all(|g| !g.session) {
+        return base;
+    }
+    let mut h = Fnv1aWriter(base);
+    h.write_bytes(b"|session_fk:");
+    for fk in cat.fks.iter().filter(|fk| fk.session) {
+        h.write_bytes(fk.from_col.as_bytes());
+        h.write_byte(b'.');
+        h.write_bytes(fk.from_field.as_bytes());
+        h.write_bytes(b"->");
+        h.write_bytes(fk.to_col.as_bytes());
+        h.write_byte(b'.');
+        h.write_bytes(fk.to_field.as_bytes());
+        h.write_byte(b';');
+    }
+    h.write_bytes(b"|session_guard:");
+    for g in cat.guards.iter().filter(|g| g.session) {
+        h.write_bytes(g.collection.as_bytes());
+        h.write_byte(b'.');
+        h.write_bytes(g.field.as_bytes());
+        h.write_byte(b'?');
+        let _ = write!(&mut h, "{}", g.pred);
+        h.write_byte(b';');
+    }
+    h.0
 }
 
 pub fn fixture() -> Catalog {
@@ -1224,7 +1262,33 @@ fn compute_catalog_hash_u64(cat: &Catalog) -> u64 {
     if !cat.constraints.is_empty() {
         h.write_byte(b'|');
         for (cname, c) in &cat.constraints {
-            let _ = write!(&mut h, "{cname}@{}:{}:{};", c.collection, c.mode, c.validated);
+            let _ = write!(&mut h, "{cname}@{}:{}:{}:", c.collection, c.mode, c.validated);
+            match &c.kind {
+                crate::constraints::ConstraintKind::Unique {
+                    fields,
+                    null_distinctness,
+                    partial_pred,
+                } => {
+                    let _ = write!(&mut h, "U[{}]({null_distinctness})", fields.join(","));
+                    if let Some(p) = partial_pred {
+                        let _ = write!(&mut h, "?{p}");
+                    }
+                }
+                crate::constraints::ConstraintKind::Check(chk) => {
+                    let _ = write!(&mut h, "C({})", chk.expr_src);
+                }
+                crate::constraints::ConstraintKind::NotNull { field } => {
+                    let _ = write!(&mut h, "N({field})");
+                }
+                crate::constraints::ConstraintKind::ForeignKey {
+                    field,
+                    ref_collection,
+                    ref_field,
+                } => {
+                    let _ = write!(&mut h, "FK({field}->{ref_collection}.{ref_field})");
+                }
+            }
+            h.write_byte(b';');
         }
     }
     h.0

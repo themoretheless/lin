@@ -954,7 +954,7 @@ impl Error {
             let _ = write!(buf, "\n  caused by: {src}");
             cur = src.source();
         }
-        buf
+        redact_credentials(&buf)
     }
 }
 

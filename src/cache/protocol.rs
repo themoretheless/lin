@@ -395,8 +395,18 @@ pub fn read_frame_buf<R: Read, T: for<'de> Deserialize<'de>>(
     if len > MAX_FRAME_LEN {
         return Err(cache_err(format!("frame length {len} exceeds maximum")));
     }
-    buf.resize(len as usize, 0);
-    r.read_exact(buf).map_err(cache_err)?;
+    let expected = len as usize;
+    buf.clear();
+    buf.reserve(expected.min(64 * 1024));
+    let n = r
+        .take(u64::from(len))
+        .read_to_end(buf)
+        .map_err(cache_err)?;
+    if n != expected {
+        return Err(cache_err(format!(
+            "truncated frame payload: expected {expected} bytes, got {n}"
+        )));
+    }
     rmp_serde::from_slice(buf).map_err(cache_err)
 }
 

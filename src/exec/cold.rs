@@ -245,6 +245,7 @@ impl Db {
             extra_filters: &self.store.extra_filters,
             extra_owned: &self.store.extra_owned,
             cold_collections: &cold_names,
+            extra_constraints: &self.store.extra_constraints,
         };
         let mut buf = Vec::with_capacity(4096);
         crate::persist::encode_snapshot_ref_to_writer(&mut buf, &snap_ref)?;
@@ -396,25 +397,64 @@ impl Db {
         let quotas = self.quotas;
 
         if let Some((dir, sync)) = persist_info {
-            // Release all open WAL/mmap/lock handles before overwriting local files.
+            let staging_dir = if has_cold {
+                let _: crate::disk::DiskManifest = serde_json::from_slice(cold_manifest_json)
+                    .map_err(|e| Error::corrupt(format!("corrupt bootstrap cold manifest: {e}")))?;
+                let stg = dir.join(format!(
+                    ".bootstrap_staging_{}_{}",
+                    std::process::id(),
+                    new_gen
+                ));
+                if stg.exists() {
+                    let _ = std::fs::remove_dir_all(&stg);
+                }
+                let stg_res: Result<(), Error> = (|| {
+                    let stg_seg_root = stg.join(crate::disk::SEGMENTS_DIR);
+                    std::fs::create_dir_all(&stg_seg_root).map_err(crate::persist::io_err)?;
+                    std::fs::write(stg.join(crate::disk::MANIFEST_FILE), cold_manifest_json)
+                        .map_err(crate::persist::io_err)?;
+                    std::fs::write(stg.join(crate::disk::TOMBSTONES_FILE), cold_tombstones)
+                        .map_err(crate::persist::io_err)?;
+                    for (seg_id, lseg) in cold_segments {
+                        crate::disk::unpack_segment_dir(
+                            lseg,
+                            &stg_seg_root.join(format!("seg_{seg_id:08}")),
+                        )?;
+                    }
+                    let verified = DiskEngine::open_read_only(&stg)?;
+                    drop(verified);
+                    Ok(())
+                })();
+                if let Err(e) = stg_res {
+                    let _ = std::fs::remove_dir_all(&stg);
+                    return Err(e);
+                }
+                Some(stg)
+            } else {
+                None
+            };
+
+            // Release all open WAL/mmap/lock handles only AFTER staging & verification succeed.
             *self = Self::empty();
             crate::persist::ensure_dir(&dir)?;
-            if has_cold {
+            if let Some(stg) = staging_dir {
                 let seg_root = dir.join(crate::disk::SEGMENTS_DIR);
                 if seg_root.exists() {
                     let _ = std::fs::remove_dir_all(&seg_root);
                 }
-                std::fs::create_dir_all(&seg_root).map_err(crate::persist::io_err)?;
-                std::fs::write(dir.join(crate::disk::MANIFEST_FILE), cold_manifest_json)
+                std::fs::rename(stg.join(crate::disk::SEGMENTS_DIR), &seg_root)
                     .map_err(crate::persist::io_err)?;
-                std::fs::write(dir.join(crate::disk::TOMBSTONES_FILE), cold_tombstones)
-                    .map_err(crate::persist::io_err)?;
-                for (seg_id, lseg) in cold_segments {
-                    crate::disk::unpack_segment_dir(
-                        lseg,
-                        &seg_root.join(format!("seg_{seg_id:08}")),
-                    )?;
-                }
+                std::fs::rename(
+                    stg.join(crate::disk::MANIFEST_FILE),
+                    dir.join(crate::disk::MANIFEST_FILE),
+                )
+                .map_err(crate::persist::io_err)?;
+                std::fs::rename(
+                    stg.join(crate::disk::TOMBSTONES_FILE),
+                    dir.join(crate::disk::TOMBSTONES_FILE),
+                )
+                .map_err(crate::persist::io_err)?;
+                let _ = std::fs::remove_dir_all(&stg);
             }
             crate::persist::write_snapshot(&dir, &snap)?;
             crate::persist::write_head(

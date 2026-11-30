@@ -308,6 +308,7 @@ pub struct Store {
     pub extra_indexes: BTreeMap<String, IndexSnap>,
     pub extra_filters: BTreeMap<String, String>,
     pub extra_owned: BTreeMap<String, Vec<(String, String)>>,
+    pub extra_constraints: BTreeMap<String, crate::constraints::NamedConstraint>,
     pub indexes: BTreeMap<String, LiveIndex>,
     /// collection → FTS postings (fields with catalog `fts`).
     pub(crate) fts: BTreeMap<String, crate::fts::FtsIndex>,
@@ -478,6 +479,7 @@ impl Store {
             extra_indexes: BTreeMap::new(),
             extra_filters: BTreeMap::new(),
             extra_owned: BTreeMap::new(),
+            extra_constraints: BTreeMap::new(),
             indexes: BTreeMap::new(),
             fts: BTreeMap::new(),
             hnsw: BTreeMap::new(),
@@ -1037,27 +1039,33 @@ impl Store {
             .clone()
     }
 
-    /// Promote a disk-backed collection into `collections` (`Vec<Row>`) with full row maps & secondary indexes.
-    pub fn promote_disk_col(&mut self, name: &str) {
-        let Some((row_count, maybe_rows)) = (|| -> Option<(usize, Vec<Row>)> {
-            let d = self.disk.as_mut()?;
-            let lazy = d.tables.remove(name)?;
+    /// Promote a disk-backed collection into `collections` (`Vec<Row>`) with full row maps & secondary indexes,
+    /// keeping the disk table untouched if scanning fails.
+    pub fn try_promote_disk_col(&mut self, name: &str) -> Result<bool, Error> {
+        let maybe_loaded: Option<(usize, Vec<Row>)> = if let Some(d) = self.disk.as_mut()
+            && let Some(lazy) = d.tables.get_mut(name)
+        {
             let rc = lazy.row_count;
-            if let Some(lazy_rows) = lazy.materialized.into_inner() {
-                return Some((rc, lazy_rows.rows));
+            if let Some(existing) = std::mem::take(&mut lazy.materialized).into_inner() {
+                Some((rc, existing.rows))
+            } else {
+                let mut out = Vec::with_capacity(rc);
+                d.engine.scan_projected(name, None, |r| {
+                    out.push(r.clone());
+                    Ok(true)
+                })?;
+                Some((rc, out))
             }
-            let mut out = Vec::with_capacity(rc);
-            let _ = d.engine.scan_projected(name, None, |r| {
-                out.push(r.clone());
-                Ok(true)
-            });
-            Some((rc, out))
-        })() else {
-            return;
+        } else {
+            None
         };
-        let n = maybe_rows.len().max(row_count.min(maybe_rows.len()));
+        let Some((_row_count, maybe_rows)) = maybe_loaded else {
+            return Ok(false);
+        };
+        if let Some(d) = self.disk.as_mut() {
+            d.tables.remove(name);
+        }
         self.col_counts.insert(name.to_string(), maybe_rows.len());
-        let _ = n;
         self.collections.insert(name.to_string(), maybe_rows);
         self.rebuild_row_maps_collection(name);
         self.rebuild_indexes_collection(name);
@@ -1072,15 +1080,20 @@ impl Store {
             self.dirty_fts_disk.remove(name);
             let idx = if let Some(arc) = cold.index.into_inner() {
                 Arc::try_unwrap(arc).unwrap_or_else(|a| (*a).clone())
-            } else if let Ok((generation, file_rows, idx)) = crate::fts::read_fts(&cold.dir, name)
-                && generation == cold.generation
-                && file_rows == cold.expected_rows
-                && idx.fields == cold.fields
-            {
-                idx
             } else {
-                let rows = self.collection(name);
-                crate::fts::FtsIndex::build(rows, &cold.fields)
+                match crate::fts::read_fts(&cold.dir, name) {
+                    Ok((generation, file_rows, idx))
+                        if generation == cold.generation
+                            && file_rows == cold.expected_rows
+                            && idx.fields == cold.fields =>
+                    {
+                        idx
+                    }
+                    _ => {
+                        let rows = self.collection(name);
+                        crate::fts::FtsIndex::build(rows, &cold.fields)
+                    }
+                }
             };
             self.fts.insert(name.to_string(), idx);
         } else if let Some(fields) = self.dirty_fts_disk.remove(name) {
@@ -1088,6 +1101,12 @@ impl Store {
             self.fts
                 .insert(name.to_string(), crate::fts::FtsIndex::build(rows, &fields));
         }
+        Ok(true)
+    }
+
+    /// Promote a disk-backed collection into `collections` (`Vec<Row>`) with full row maps & secondary indexes.
+    pub fn promote_disk_col(&mut self, name: &str) {
+        let _ = self.try_promote_disk_col(name);
     }
 
     #[inline]
@@ -1137,6 +1156,7 @@ impl Store {
             extra_indexes: self.extra_indexes.clone(),
             extra_filters: self.extra_filters.clone(),
             extra_owned: self.extra_owned.clone(),
+            extra_constraints: self.extra_constraints.clone(),
             indexes: self
                 .indexes
                 .iter()
@@ -1303,14 +1323,18 @@ impl Store {
     }
 
     pub fn apply_pack(&mut self, pack: &Pack) {
-        self.apply_pack_inner(pack, true);
+        let _ = self.try_apply_pack_inner(pack, true);
     }
 
     pub fn apply_pack_mem_only(&mut self, pack: &Pack) {
-        self.apply_pack_inner(pack, false);
+        let _ = self.try_apply_pack_inner(pack, false);
     }
 
-    fn apply_pack_inner(&mut self, pack: &Pack, write_disk_wal: bool) {
+    pub(crate) fn try_apply_pack_mem_only(&mut self, pack: &Pack) -> Result<(), Error> {
+        self.try_apply_pack_inner(pack, false)
+    }
+
+    fn try_apply_pack_inner(&mut self, pack: &Pack, write_disk_wal: bool) -> Result<(), Error> {
         match pack {
             Pack::Insert {
                 collection,
@@ -1322,7 +1346,7 @@ impl Store {
                     for e in edges {
                         let _ = self.append_edge_parts(&e.rel, &e.from, &e.to);
                     }
-                    return;
+                    return Ok(());
                 }
                 let emb = row.get_str("embedding").and_then(|c| match c {
                     Cell::Vec(v) => Some(Arc::clone(v)),
@@ -1355,7 +1379,7 @@ impl Store {
                     for e in edges {
                         let _ = self.append_edge_parts(&e.rel, &e.from, &e.to);
                     }
-                    return;
+                    return Ok(());
                 }
                 let start = self.collection(collection).len();
                 let n = rows.len();
@@ -1387,7 +1411,7 @@ impl Store {
                     for e in edges {
                         let _ = self.append_edge_parts(&e.rel, &e.from, &e.to);
                     }
-                    return;
+                    return Ok(());
                 }
                 let n = *n as usize;
                 let rows = persist::cols_to_rows(fields, cols, n);
@@ -1425,7 +1449,7 @@ impl Store {
             Pack::Update { collection, rows } => {
                 if self.can_apply_disk_overlay(collection) {
                     self.apply_disk_upsert_rows(collection, rows.clone(), write_disk_wal);
-                    return;
+                    return Ok(());
                 }
                 let mut new_rows = 0;
                 for new in rows {
@@ -1479,12 +1503,12 @@ impl Store {
                 schema,
                 meta,
             } => {
-                let _ = self.apply_register_segment_pack(collection, schema.clone(), meta.clone());
+                self.apply_register_segment_pack(collection, schema.clone(), meta.clone())?;
             }
             Pack::Delete { collection, rows } => {
                 if self.can_apply_disk_overlay(collection) {
                     self.apply_disk_delete_rows(collection, rows, write_disk_wal);
-                    return;
+                    return Ok(());
                 }
                 let dead = self.dead_positions(collection, rows);
                 self.delete_rows_at(collection, &dead);
@@ -1563,22 +1587,36 @@ impl Store {
                 self.extra_owned.insert(name.clone(), fields.clone());
             }
             Pack::Batch { packs } => {
-                self.apply_pack_batch(packs, 0, write_disk_wal);
+                self.apply_pack_batch(packs, 0, write_disk_wal)?;
+            }
+            Pack::SchemaConstraint { constraint } => {
+                self.extra_constraints
+                    .insert(constraint.name.clone(), constraint.clone());
+            }
+            Pack::DropConstraint { name } => {
+                self.extra_constraints.remove(name);
             }
         }
+        Ok(())
     }
 
-    fn apply_pack_batch(&mut self, packs: &[Pack], depth: usize, write_disk_wal: bool) {
+    fn apply_pack_batch(
+        &mut self,
+        packs: &[Pack],
+        depth: usize,
+        write_disk_wal: bool,
+    ) -> Result<(), Error> {
         if depth > 64 {
-            return;
+            return Ok(());
         }
         for p in packs {
             if let Pack::Batch { packs: sub } = p {
-                self.apply_pack_batch(sub, depth + 1, write_disk_wal);
+                self.apply_pack_batch(sub, depth + 1, write_disk_wal)?;
             } else {
-                self.apply_pack_inner(p, write_disk_wal);
+                self.try_apply_pack_inner(p, write_disk_wal)?;
             }
         }
+        Ok(())
     }
 
     /// Snapshot memory state for rollback without promoting disk-backed collections;
@@ -1615,6 +1653,7 @@ impl Store {
             extra_indexes: self.extra_indexes.clone(),
             extra_filters: self.extra_filters.clone(),
             extra_owned: self.extra_owned.clone(),
+            extra_constraints: self.extra_constraints.clone(),
             hnsw: self.hnsw.clone(),
             disk_tables,
             fts_cold,
@@ -1648,6 +1687,7 @@ impl Store {
             extra_indexes: self.extra_indexes.clone(),
             extra_filters: self.extra_filters.clone(),
             extra_owned: self.extra_owned.clone(),
+            extra_constraints: self.extra_constraints.clone(),
             hnsw: self.hnsw.clone(),
             disk_tables: Vec::new(),
             fts_cold: BTreeMap::new(),
@@ -1668,6 +1708,7 @@ impl Store {
         self.extra_indexes = b.extra_indexes;
         self.extra_filters = b.extra_filters;
         self.extra_owned = b.extra_owned;
+        self.extra_constraints = b.extra_constraints;
         self.hnsw = b.hnsw;
         self.facts_rows_stale = false;
         if b.disk_tables.is_empty() {
@@ -2069,7 +2110,11 @@ impl Store {
     }
 
     pub fn alloc_id(&mut self) -> String {
-        let id = format!("id-{}", self.next_id);
+        use std::fmt::Write as _;
+        // "id-" plus up to 20 decimal digits of a u64: one allocation, exact capacity.
+        let mut id = String::with_capacity(23);
+        id.push_str("id-");
+        let _ = write!(id, "{}", self.next_id);
         self.next_id = self.next_id.saturating_add(1);
         id
     }
@@ -2358,16 +2403,32 @@ impl Store {
     }
 
     fn lazy_rows<'a>(d: &'a StoreDiskTier, lazy: &'a DiskColLazy, name: &str) -> &'a LazyRows {
-        lazy.materialized.get_or_init(|| {
-            let mut rows = Vec::with_capacity(lazy.row_count);
-            let _ = d.engine.scan_projected(name, None, |r| {
+        static EMPTY_LAZY_ROWS: OnceLock<LazyRows> = OnceLock::new();
+        if let Some(cached) = lazy.materialized.get() {
+            return cached;
+        }
+        let mut rows = Vec::with_capacity(lazy.row_count);
+        if d.engine
+            .scan_projected(name, None, |r| {
                 rows.push(r.clone());
                 Ok(true)
-            });
-            LazyRows {
-                rows,
+            })
+            .is_err()
+        {
+            return EMPTY_LAZY_ROWS.get_or_init(|| LazyRows {
+                rows: Vec::new(),
                 by_id: OnceLock::new(),
-            }
+            });
+        }
+        let _ = lazy.materialized.set(LazyRows {
+            rows,
+            by_id: OnceLock::new(),
+        });
+        lazy.materialized.get().unwrap_or_else(|| {
+            EMPTY_LAZY_ROWS.get_or_init(|| LazyRows {
+                rows: Vec::new(),
+                by_id: OnceLock::new(),
+            })
         })
     }
 
@@ -4991,6 +5052,7 @@ pub struct MemBackup {
     extra_indexes: BTreeMap<String, IndexSnap>,
     extra_filters: BTreeMap<String, String>,
     extra_owned: BTreeMap<String, Vec<(String, String)>>,
+    extra_constraints: BTreeMap<String, crate::constraints::NamedConstraint>,
     hnsw: BTreeMap<String, crate::embed::VectorIndex>,
     disk_tables: Vec<String>,
     fts_cold: BTreeMap<String, crate::fts::FtsIndex>,

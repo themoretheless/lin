@@ -5,10 +5,19 @@ use std::sync::Arc;
 use rustc_hash::FxHashMap;
 
 use crate::ast::{Field, Query, SearchMode, Source, Step};
-use crate::embed;
+use crate::embed::{self, Embedder};
 use crate::error::Error;
 use crate::store::row::FieldSlot;
 use crate::store::{Cell, Row, RowProjector, row_text};
+
+#[inline]
+fn embed_query_checked(emb: &dyn Embedder, query: &str) -> Result<Arc<[f32]>, Error> {
+    if emb.is_strict_remote() {
+        emb.try_embed_strict(query)
+    } else {
+        Ok(emb.embed(query))
+    }
+}
 
 use super::eval::{LexQuery, lex_score_prepared};
 #[cfg(feature = "gpu")]
@@ -205,7 +214,7 @@ impl Db {
             let Some(ref emb) = self.embedder else {
                 return Ok(Some(Vec::new()));
             };
-            let qv = emb.embed(query);
+            let qv = embed_query_checked(emb.as_ref(), query)?;
             self.check_embed_dim(emb.as_ref(), &qv)?;
             if qv.is_empty() || rank_limit == Some(0) {
                 return Ok(Some(Vec::new()));
@@ -252,7 +261,7 @@ impl Db {
         let ranked: Vec<usize> = if hybrid {
             let mut vec_leg: Vec<usize> = Vec::new();
             if let Some(emb) = self.embedder.as_ref() {
-                let qv = emb.embed(query);
+                let qv = embed_query_checked(emb.as_ref(), query)?;
                 self.check_embed_dim(emb.as_ref(), &qv)?;
                 if !qv.is_empty() {
                     let top_k = leg_limit.unwrap_or_else(|| eng.count_table(name).max(1));
@@ -571,7 +580,7 @@ impl Db {
         let Some(emb) = self.embedder.as_ref() else {
             return Ok(Vec::new());
         };
-        let qv = emb.embed(query);
+        let qv = embed_query_checked(emb.as_ref(), query)?;
         self.check_embed_dim(emb.as_ref(), &qv)?;
 
         // Fast-path: query maintained HNSW index if rows match collection
@@ -853,7 +862,7 @@ impl Db {
                 positions.insert(pos, input);
             }
             if positions.len() == rows.len() {
-                let vector = embedder.embed(query);
+                let vector = embed_query_checked(embedder.as_ref(), query)?;
                 self.check_embed_dim(embedder.as_ref(), &vector)?;
                 let max_candidates = collection_len.min(4096);
                 let mut candidates = limit.saturating_mul(2).max(64).min(max_candidates);
@@ -888,7 +897,7 @@ impl Db {
             .collect())
     }
 
-    pub(super) fn search_rows(
+    pub(crate) fn search_rows(
         &self,
         rows: &[Row],
         mode: SearchMode,

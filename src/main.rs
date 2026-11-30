@@ -1923,6 +1923,18 @@ fn cmd_serve(args: &[String], data: Option<PathBuf>, follower: bool) -> ExitCode
         Err(code) => return code,
     };
 
+    // Same exposure warning as wal-serve: serving off-loopback without TLS and/or without
+    // an auth token leaves the database reachable (and writable) by anyone on the network.
+    let is_loopback = listen.starts_with("127.") || listen.starts_with("[::1]");
+    if !is_loopback {
+        if tls.is_none() {
+            eprintln!("warning: plaintext serve on {listen}; use --tls-cert/--tls-key");
+        }
+        if token.is_none() {
+            eprintln!("warning: serve on {listen} without --token; any reachable client can read and write");
+        }
+    }
+
     let role = if follower || primary.is_some() {
         lin::NodeRole::Follower
     } else {

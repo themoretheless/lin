@@ -748,16 +748,22 @@ pub fn dry_run_migration(db: &Db, plan: &[MigrationPlan]) -> Result<MigrationDry
                         blocked = true;
                     }
                 }
-                if let Some(ref fpred) = staged_cat.collections[collection].filter
-                    && pred_mentions_field(fpred, field)
-                {
-                    dependency_conflicts.push(format!(
-                        "step {}: field `{collection}.{field}` is referenced by collection filter",
-                        step_idx + 1
-                    ));
-                    blocked = true;
-                }
-                if blocked {
+                    if let Some(ref fpred) = staged_cat.collections[collection].filter
+                        && pred_mentions_field(fpred, field)
+                    {
+                        dependency_conflicts.push(format!(
+                            "step {}: field `{collection}.{field}` is referenced by collection filter",
+                            step_idx + 1
+                        ));
+                        blocked = true;
+                    }
+                    for c in staged_cat.constraints.values() {
+                        if let Some(reason) = constraint_field_drop_conflict(c, collection, field) {
+                            dependency_conflicts.push(format!("step {}: {reason}", step_idx + 1));
+                            blocked = true;
+                        }
+                    }
+                    if blocked {
                     continue;
                 }
                 let removed = staged_cat
@@ -874,6 +880,7 @@ pub fn dry_run_migration(db: &Db, plan: &[MigrationPlan]) -> Result<MigrationDry
                         rename_field_in_pred(&mut g.pred, from, to);
                     }
                 }
+                rename_field_in_constraints(&mut staged_cat.constraints, collection, from, to);
                 if let Some(rows) = staged_rows.get_mut(collection) {
                     for r in rows.iter_mut() {
                         if let Some(val) = r.remove(from) {
@@ -891,11 +898,11 @@ pub fn dry_run_migration(db: &Db, plan: &[MigrationPlan]) -> Result<MigrationDry
                         step_idx + 1
                     )));
                 }
-                if matches!(from.as_str(), "docs" | "facts" | "catalog")
-                    || matches!(to.as_str(), "docs" | "facts" | "catalog")
+                if matches!(from.as_str(), "docs" | "facts" | "catalog" | "users" | "orders")
+                    || matches!(to.as_str(), "docs" | "facts" | "catalog" | "users" | "orders")
                 {
                     dependency_conflicts.push(format!(
-                        "step {}: cannot rename built-in system collection (`{from}` -> `{to}`)",
+                        "step {}: cannot rename built-in collection (`{from}` -> `{to}`)",
                         step_idx + 1
                     ));
                     continue;
@@ -949,6 +956,7 @@ pub fn dry_run_migration(db: &Db, plan: &[MigrationPlan]) -> Result<MigrationDry
                         g.collection = to.clone();
                     }
                 }
+                rename_collection_in_constraints(&mut staged_cat.constraints, from, to);
                 if let Some(rows) = staged_rows.remove(from) {
                     affected_rows += rows.len();
                     staged_rows.insert(to.clone(), rows);
@@ -1043,10 +1051,130 @@ pub fn dry_run_migration(db: &Db, plan: &[MigrationPlan]) -> Result<MigrationDry
     })
 }
 
+fn constraint_field_drop_conflict(
+    c: &crate::constraints::NamedConstraint,
+    collection: &str,
+    field: &str,
+) -> Option<String> {
+    use crate::constraints::ConstraintKind;
+    match &c.kind {
+        ConstraintKind::NotNull { field: cf } if c.collection == collection && cf == field => Some(format!(
+            "field `{collection}.{field}` is referenced by NOT NULL constraint `{}`",
+            c.name
+        )),
+        ConstraintKind::Check(chk)
+            if c.collection == collection && pred_mentions_field(&chk.pred, field) =>
+        {
+            Some(format!(
+                "field `{collection}.{field}` is referenced by CHECK constraint `{}`",
+                c.name
+            ))
+        }
+        ConstraintKind::Unique {
+            fields,
+            partial_pred,
+            ..
+        } if c.collection == collection
+            && (fields.iter().any(|f| f == field)
+                || partial_pred
+                    .as_ref()
+                    .is_some_and(|p| pred_mentions_field(p, field))) =>
+        {
+            Some(format!(
+                "field `{collection}.{field}` is referenced by UNIQUE constraint `{}`",
+                c.name
+            ))
+        }
+        ConstraintKind::ForeignKey {
+            field: cf,
+            ref_collection,
+            ref_field,
+        } if (c.collection == collection && cf == field)
+            || (ref_collection == collection && ref_field == field) =>
+        {
+            Some(format!(
+                "field `{collection}.{field}` is referenced by FOREIGN KEY constraint `{}`",
+                c.name
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn rename_field_in_constraints(
+    constraints: &mut BTreeMap<String, crate::constraints::NamedConstraint>,
+    collection: &str,
+    from: &str,
+    to: &str,
+) {
+    use crate::constraints::ConstraintKind;
+    for c in constraints.values_mut() {
+        match &mut c.kind {
+            ConstraintKind::NotNull { field } if c.collection == collection && field == from => {
+                *field = to.to_string();
+            }
+            ConstraintKind::Check(chk) if c.collection == collection => {
+                if pred_mentions_field(&chk.pred, from) {
+                    rename_field_in_pred(&mut chk.pred, from, to);
+                    chk.expr_src = chk.pred.to_string();
+                }
+            }
+            ConstraintKind::Unique {
+                fields,
+                partial_pred,
+                ..
+            } if c.collection == collection => {
+                for f in fields.iter_mut() {
+                    if f == from {
+                        *f = to.to_string();
+                    }
+                }
+                if let Some(p) = partial_pred
+                    && pred_mentions_field(p, from)
+                {
+                    rename_field_in_pred(p, from, to);
+                }
+            }
+            ConstraintKind::ForeignKey {
+                field,
+                ref_collection,
+                ref_field,
+            } => {
+                if c.collection == collection && field == from {
+                    *field = to.to_string();
+                }
+                if ref_collection == collection && ref_field == from {
+                    *ref_field = to.to_string();
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn rename_collection_in_constraints(
+    constraints: &mut BTreeMap<String, crate::constraints::NamedConstraint>,
+    from: &str,
+    to: &str,
+) {
+    use crate::constraints::ConstraintKind;
+    for c in constraints.values_mut() {
+        if c.collection == from {
+            c.collection = to.to_string();
+        }
+        if let ConstraintKind::ForeignKey { ref_collection, .. } = &mut c.kind
+            && ref_collection == from
+        {
+            *ref_collection = to.to_string();
+        }
+    }
+}
+
 fn sync_store_extras_from_catalog(db: &mut Db) {
     let base = crate::catalog::fixture();
     db.store.extra_collections.clear();
     for (cname, col) in &db.catalog.collections {
+        let is_builtin = base.collections.contains_key(cname);
         let needs_extra = match base.collections.get(cname) {
             None => true,
             Some(base_col) => {
@@ -1059,7 +1187,7 @@ fn sync_store_extras_from_catalog(db: &mut Db) {
             }
         };
         if needs_extra {
-            let fields = col
+            let mut fields: Vec<(String, String)> = col
                 .fields
                 .iter()
                 .map(|(fname, finfo)| {
@@ -1071,6 +1199,12 @@ fn sync_store_extras_from_catalog(db: &mut Db) {
                     (fname.clone(), tstr)
                 })
                 .collect();
+            if is_builtin {
+                fields.push(("__lin_exact__".to_string(), "1".to_string()));
+            }
+            if col.schema_mode == Some(crate::catalog::SchemaMode::Strict) {
+                fields.push(("__lin_strict__".to_string(), "1".to_string()));
+            }
             db.store.extra_collections.insert(
                 cname.clone(),
                 ColSnap {
@@ -1081,6 +1215,8 @@ fn sync_store_extras_from_catalog(db: &mut Db) {
             );
         }
     }
+
+    db.store.extra_constraints = db.catalog.constraints.clone();
 
     db.store.extra_indexes.clear();
     for (label, idx) in &db.catalog.indexes {
@@ -1232,6 +1368,11 @@ pub fn apply_migration(
                             "cannot drop `{collection}.{field}`: referenced by collection filter"
                         )));
                     }
+                    for c in db.catalog.constraints.values() {
+                        if let Some(reason) = constraint_field_drop_conflict(c, collection, field) {
+                            return Err(Error::check(reason));
+                        }
+                    }
                     let removed = db
                         .catalog
                         .collections
@@ -1331,6 +1472,7 @@ pub fn apply_migration(
                             rename_field_in_pred(&mut g.pred, from, to);
                         }
                     }
+                    rename_field_in_constraints(&mut db.catalog.constraints, collection, from, to);
                     let rows = db.store.collection_mut(collection);
                     for r in rows.iter_mut() {
                         if let Some(val) = r.remove(from) {
@@ -1345,11 +1487,11 @@ pub fn apply_migration(
                             "unknown collection `{from}`"
                         )));
                     }
-                    if matches!(from.as_str(), "docs" | "facts" | "catalog")
-                        || matches!(to.as_str(), "docs" | "facts" | "catalog")
+                    if matches!(from.as_str(), "docs" | "facts" | "catalog" | "users" | "orders")
+                        || matches!(to.as_str(), "docs" | "facts" | "catalog" | "users" | "orders")
                     {
                         return Err(Error::check(format!(
-                            "cannot rename built-in system collection (`{from}` -> `{to}`)"
+                            "cannot rename built-in collection (`{from}` -> `{to}`)"
                         )));
                     }
                     if db.catalog.collections.contains_key(to) {
@@ -1389,6 +1531,7 @@ pub fn apply_migration(
                             g.collection = to.clone();
                         }
                     }
+                    rename_collection_in_constraints(&mut db.catalog.constraints, from, to);
                     let moved_rows = db.store.collections.remove(from).unwrap_or_default();
                     rows_migrated += moved_rows.len();
                     db.store.collections.insert(to.clone(), moved_rows);
@@ -1464,6 +1607,16 @@ pub fn apply_migration(
         db.store.rebuild_row_maps();
         db.store.rebuild_fts(&db.catalog);
         db.store.refresh_col_counts();
+
+        if !db.catalog.constraints.is_empty() {
+            let now = crate::store::now_ms();
+            let constraints: Vec<crate::constraints::NamedConstraint> =
+                db.catalog.constraints.values().cloned().collect();
+            for c in &constraints {
+                crate::constraints::verify_full_constraint(db, c, now)?;
+            }
+        }
+
         db.store.r#gen = db.store.r#gen.saturating_add(1);
         db.clear_plan_cache();
         db.reader_cache = None;
@@ -1471,6 +1624,8 @@ pub fn apply_migration(
         if let Some(p) = db.persist.as_mut() {
             p.catalog_hash = db.catalog.hash_str().to_string();
             db.store.checkpoint(p)?;
+        } else if db.store.is_native_disk() {
+            db.store.rewrite_native_disk_after_migration(&db.catalog)?;
         }
         Ok(())
     })();

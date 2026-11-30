@@ -23,6 +23,7 @@ use std::collections::{BTreeMap, BinaryHeap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, RwLock};
 
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -60,6 +61,7 @@ pub const WAL_FILE: &str = "wal.log";
 pub const TOMBSTONES_FILE: &str = "tombstones.bin";
 pub const SEGMENTS_DIR: &str = "segments";
 pub const LOCK_FILE: &str = "LOCK";
+pub const DISK_LOCK_FILE: &str = "DISK_LOCK";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CompactionReport {
@@ -1586,8 +1588,105 @@ pub struct DiskEngine {
     pub(crate) wal_bytes: u64,
     sync_full: bool,
     read_only: bool,
+    disk_lock: Option<File>,
+    /// Shared with the store checkpoint: `true` while the checkpoint holds the FENCE file
+    /// exclusively. Readers are already excluded then, so obsolete segment dirs may be
+    /// removed without re-probing (a fresh flock probe would fail against our own lock).
+    fence_exclusive_held: Arc<AtomicBool>,
     pub(crate) remote_tier: Option<remote::RemoteTier>,
     join_dim_cache: Mutex<Option<CachedJoinDim>>,
+}
+
+/// RAII guard marking that the checkpoint currently holds the FENCE lock exclusively;
+/// while alive, `safe_remove_seg_dir` skips the flock probe.
+pub(crate) struct FenceExclusiveGuard {
+    flag: Arc<AtomicBool>,
+}
+
+impl Drop for FenceExclusiveGuard {
+    fn drop(&mut self) {
+        self.flag
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+impl DiskEngine {
+    /// Called by the store checkpoint right after acquiring the exclusive FENCE lock.
+    /// The returned guard owns a shared handle and must be dropped before the fence
+    /// itself is released.
+    pub(crate) fn mark_fence_exclusive_held(&self) -> FenceExclusiveGuard {
+        self.fence_exclusive_held
+            .store(true, std::sync::atomic::Ordering::Release);
+        FenceExclusiveGuard {
+            flag: Arc::clone(&self.fence_exclusive_held),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn flock_nb_file(f: &File, exclusive: bool) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    let op = if exclusive {
+        libc::LOCK_EX | libc::LOCK_NB
+    } else {
+        libc::LOCK_SH | libc::LOCK_NB
+    };
+    let rc = unsafe { libc::flock(f.as_raw_fd(), op) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(unix))]
+fn flock_nb_file(_f: &File, _exclusive: bool) -> std::io::Result<()> {
+    Ok(())
+}
+
+fn acquire_disk_writer_lock(dir: &Path) -> Result<File, Error> {
+    let path = dir.join(DISK_LOCK_FILE);
+    let f = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .map_err(io_err)?;
+    flock_nb_file(&f, true).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::WouldBlock {
+            Error::runtime("disk engine directory is already locked by another writer")
+        } else {
+            io_err(e)
+        }
+    })?;
+    Ok(f)
+}
+
+/// Safely unlink an obsolete segment directory only if no external reader holds shared `FENCE`.
+///
+/// `fence_held` means the caller (the store checkpoint) already holds the FENCE lock
+/// exclusively: no reader can be attached, so removal is unconditionally safe. Without it we
+/// probe with a fresh non-blocking exclusive flock; a failure means *someone* (possibly a
+/// reader, possibly our own checkpoint fence) holds it, and we leave the directory in place.
+fn safe_remove_seg_dir(dir: &Path, seg_id: u64, fence_held: bool) {
+    let seg_dir = dir.join(SEGMENTS_DIR).join(format!("seg_{seg_id:08}"));
+    if fence_held {
+        let _ = fs::remove_dir_all(&seg_dir);
+        return;
+    }
+    let fence_path = dir.join(crate::persist::FENCE_NAME);
+    if fence_path.exists() {
+        let Ok(f) = OpenOptions::new().read(true).write(true).open(&fence_path) else {
+            return;
+        };
+        if flock_nb_file(&f, true).is_err() {
+            return;
+        }
+        let _ = fs::remove_dir_all(&seg_dir);
+    } else {
+        let _ = fs::remove_dir_all(&seg_dir);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1616,6 +1715,7 @@ impl DiskEngine {
         let dir = dir.as_ref().to_path_buf();
         fs::create_dir_all(&dir).map_err(io_err)?;
         fs::create_dir_all(dir.join(SEGMENTS_DIR)).map_err(io_err)?;
+        let disk_lock = acquire_disk_writer_lock(&dir)?;
 
         let manifest_path = dir.join(MANIFEST_FILE);
         // Without the manifest, segments on disk are unreachable; starting a fresh, empty
@@ -1698,6 +1798,8 @@ impl DiskEngine {
             wal_bytes: 0,
             sync_full,
             read_only: false,
+            disk_lock: Some(disk_lock),
+            fence_exclusive_held: Arc::new(AtomicBool::new(false)),
             remote_tier: None,
             join_dim_cache: Mutex::new(None),
         };
@@ -1753,6 +1855,8 @@ impl DiskEngine {
             wal_bytes: 0,
             sync_full: false,
             read_only: true,
+            disk_lock: None,
+            fence_exclusive_held: Arc::new(AtomicBool::new(false)),
             remote_tier: None,
             join_dim_cache: Mutex::new(None),
         };
@@ -1795,6 +1899,8 @@ impl DiskEngine {
             wal_bytes: 0,
             sync_full: false,
             read_only: true,
+            disk_lock: None,
+            fence_exclusive_held: Arc::new(AtomicBool::new(false)),
             remote_tier: self.remote_tier.clone(),
             join_dim_cache: Mutex::new(None),
         }
@@ -1872,25 +1978,46 @@ impl DiskEngine {
                 Err(e) => return Err(io_err(e)),
             }
             if &header[0..4] != b"LWAL" {
-                break;
+                if header.iter().all(|&b| b == 0) {
+                    let mut chunk = [0u8; 4096];
+                    let mut all_zero = true;
+                    loop {
+                        match reader.read(&mut chunk) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                if chunk[..n].iter().any(|&b| b != 0) {
+                                    all_zero = false;
+                                    break;
+                                }
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(e) => return Err(io_err(e)),
+                        }
+                    }
+                    if all_zero {
+                        break;
+                    }
+                }
+                return Err(io_err("corrupt disk wal frame header"));
             }
             let payload_len = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
             if payload_len > MAX_WAL_FRAME_BYTES {
-                break;
+                return Err(io_err("corrupt disk wal frame exceeds max length"));
             }
             let expected_crc = u32::from_le_bytes(header[8..12].try_into().unwrap());
             payload.resize(payload_len, 0);
-            if reader.read_exact(&mut payload).is_err() {
-                break;
+            match reader.read_exact(&mut payload) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(e) => return Err(io_err(e)),
             }
             if crate::crc::hardware_crc32c(&payload) != expected_crc
                 && crc32fast::hash(&payload) != expected_crc
             {
-                break;
+                return Err(io_err("corrupt disk wal frame crc mismatch"));
             }
-            let Ok(frame) = rmp_serde::from_slice::<DiskWalFrame>(&payload) else {
-                break;
-            };
+            let frame = rmp_serde::from_slice::<DiskWalFrame>(&payload)
+                .map_err(|e| io_err(format!("corrupt disk wal frame decode: {e}")))?;
             if frame.generation > self.manifest.generation {
                 for op in frame.ops {
                     self.apply_op_in_memory(op);
@@ -2345,7 +2472,29 @@ impl DiskEngine {
 
     #[inline]
     pub(crate) fn can_share_snapshot_arc(&self) -> bool {
-        !self.has_any_overlay && self.active_savepoint.is_none()
+        !self.has_any_overlay && self.active_savepoint.is_none() && self.disk_lock.is_none()
+    }
+
+    pub(crate) fn registered_table_snapshots(
+        &self,
+        tables: &FxHashSet<String>,
+    ) -> Vec<(String, DiskTableSchema, Vec<SegmentMeta>)> {
+        let mut out = Vec::new();
+        for t in tables {
+            if let Some(schema) = self.manifest.tables.get(t) {
+                let segs: Vec<SegmentMeta> = self
+                    .manifest
+                    .segments
+                    .iter()
+                    .filter(|s| &s.table == t)
+                    .cloned()
+                    .collect();
+                if !segs.is_empty() {
+                    out.push((t.clone(), schema.clone(), segs));
+                }
+            }
+        }
+        out
     }
 
     #[inline]
@@ -2580,7 +2729,7 @@ impl DiskEngine {
 
     /// Reclaim segments whose every row is tombstoned (`O(1)` extent drop without rewriting
     /// live segments). Skipped while a transaction savepoint is active so rollback stays valid.
-    fn drop_fully_dead_segments(
+    fn drop_fully_dead_segments( /* SITE-A */
         &mut self,
         only_table: Option<&str>,
     ) -> Result<CompactionReport, Error> {
@@ -2647,8 +2796,7 @@ impl DiskEngine {
 
         drop(dropped_arcs);
         for &sid in &dead_ids {
-            let seg_dir = self.dir.join(SEGMENTS_DIR).join(format!("seg_{sid:08}"));
-            let _ = fs::remove_dir_all(&seg_dir);
+            safe_remove_seg_dir(&self.dir, sid, self.fence_exclusive_held.load(std::sync::atomic::Ordering::Acquire));
         }
 
         Ok(CompactionReport {
@@ -2729,8 +2877,7 @@ impl DiskEngine {
             self.hot_cache.clear_all();
             self.save_tombstones_and_manifest()?;
             for &sid in &old_seg_ids {
-                let seg_dir = self.dir.join(SEGMENTS_DIR).join(format!("seg_{sid:08}"));
-                let _ = fs::remove_dir_all(&seg_dir);
+                safe_remove_seg_dir(&self.dir, sid, self.fence_exclusive_held.load(std::sync::atomic::Ordering::Acquire));
             }
             total.tables_compacted += 1;
             total.old_segments_removed += old_seg_ids.len();
@@ -2972,8 +3119,7 @@ impl DiskEngine {
 
         drop(old_segs_snapshot);
         for sid in &old_seg_ids {
-            let seg_dir = self.dir.join(SEGMENTS_DIR).join(format!("seg_{sid:08}"));
-            let _ = fs::remove_dir_all(&seg_dir);
+            safe_remove_seg_dir(&self.dir, *sid, self.fence_exclusive_held.load(std::sync::atomic::Ordering::Acquire));
         }
 
         Ok(CompactionReport {
@@ -3102,11 +3248,17 @@ impl DiskEngine {
     /// Encodes `batch` into an immutable segment directory on disk without mutating `self`,
     /// returning `(schema, meta)` so the caller can durably log `Pack::RegisterSegment` first
     /// and then attach the segment via [`Self::attach_registered_segment`].
+    ///
+    /// The segment files and their directories are fsynced unconditionally, regardless of
+    /// the configured `SyncMode`: the caller logs `Pack::RegisterSegment` immediately after
+    /// this returns, and replaying that record requires the segment to be on stable
+    /// storage — under `SyncMode::Normal` the WAL commit could otherwise become durable
+    /// before the segment pages, so a crash would keep the registration but lose the
+    /// segment. Bulk load is not a hot path, so the extra barrier is cheap insurance.
     pub(crate) fn prepare_bulk_segment_batch(
         &self,
         table: &str,
         batch: &crate::batch::RecordBatch,
-        sync_full: bool,
     ) -> Result<(DiskTableSchema, SegmentMeta), Error> {
         let n = batch.n();
         if n == 0 {
@@ -3148,20 +3300,20 @@ impl DiskEngine {
             &schema,
             segment::SegSrc::Batch(batch),
         )?;
-        if sync_full {
-            let seg_dir = self.dir.join(SEGMENTS_DIR).join(format!("seg_{seg_id:08}"));
-            if let Ok(entries) = fs::read_dir(&seg_dir) {
-                for entry in entries.flatten() {
-                    if entry.file_type().map(|t| t.is_file()).unwrap_or(false)
-                        && let Ok(f) = File::open(entry.path())
-                    {
-                        let _ = crate::persist::durable_sync(&f).or_else(|_| f.sync_all());
-                    }
+        // Unconditional (any `SyncMode`): the WAL `RegisterSegment` commit that follows
+        // must never become durable before the segment files it points at.
+        let seg_dir = self.dir.join(SEGMENTS_DIR).join(format!("seg_{seg_id:08}"));
+        if let Ok(entries) = fs::read_dir(&seg_dir) {
+            for entry in entries.flatten() {
+                if entry.file_type().map(|t| t.is_file()).unwrap_or(false)
+                    && let Ok(f) = File::open(entry.path())
+                {
+                    let _ = crate::persist::durable_sync(&f).or_else(|_| f.sync_all());
                 }
             }
-            crate::persist::sync_dir_checked(&seg_dir)?;
-            crate::persist::sync_dir_checked(&self.dir.join(SEGMENTS_DIR))?;
         }
+        crate::persist::sync_dir_checked(&seg_dir)?;
+        crate::persist::sync_dir_checked(&self.dir.join(SEGMENTS_DIR))?;
         Ok((schema, meta))
     }
 
@@ -7156,11 +7308,7 @@ impl DiskEngine {
             for seg in segs {
                 self.tombstones.words_by_seg.remove(&seg.meta.seg_id);
                 self.tombstones.dead_counts.remove(&seg.meta.seg_id);
-                let seg_dir = self
-                    .dir
-                    .join(SEGMENTS_DIR)
-                    .join(format!("seg_{:08}", seg.meta.seg_id));
-                let _ = fs::remove_dir_all(&seg_dir);
+                safe_remove_seg_dir(&self.dir, seg.meta.seg_id, self.fence_exclusive_held.load(std::sync::atomic::Ordering::Acquire));
             }
         }
         self.manifest.segments.retain(|m| m.table != table);

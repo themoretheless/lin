@@ -9,6 +9,16 @@ use crate::store::{Cell, Row};
 const BATCH_WIRE_MAGIC: &[u8; 5] = b"LINB\x01";
 const BATCH_CRC_TAG: &[u8; 4] = b"LCRC";
 
+/// Hard upper bound on the row count accepted from a single `LINB\x01` wire frame.
+///
+/// `Column::Nulls` consumes zero payload bytes, so a ~30-byte frame can otherwise claim
+/// billions of rows and force the receiver to materialize them (e.g. in `Db::insert_batch`).
+/// The cap is absolute rather than a rows-per-byte ratio because a legitimate all-null batch
+/// has a tiny payload at any row count. The value sits comfortably above the default query
+/// `max_rows` quota (10M) so any decodable frame remains enforceable downstream, and well
+/// below anything a `MAX_FRAME_BYTES`-sized frame could make the decoder allocate.
+pub const MAX_WIRE_BATCH_ROWS: usize = 16 * 1024 * 1024;
+
 /// Bit-packed validity of a typed column: a set bit means the value is present.
 /// While no null has been pushed the mask is not materialized at all.
 #[derive(Debug, Clone, Default)]
@@ -901,11 +911,18 @@ impl Column {
                     codes: Vec::new(),
                     valid: Validity::all_valid(0),
                 },
-                Column::Cells(_) | Column::TaggedText(_) => Column::Cells(Vec::new()),
+                Column::TaggedText(_) => Column::TaggedText(Box::new(TaggedText {
+                    packed: Column::new_text_with_capacity(0, 0),
+                    arc_tags: Vec::new(),
+                })),
+                Column::Cells(_) => Column::Cells(Vec::new()),
             };
         }
         match self {
-            Self::TaggedText(_) => Column::Cells(indices.iter().map(|&i| self.get(i as usize)).collect()),
+            Self::TaggedText(t) => Column::TaggedText(Box::new(TaggedText {
+                packed: t.packed.gather_u32(indices),
+                arc_tags: indices.iter().map(|&i| t.arc_tags[i as usize]).collect(),
+            })),
             Column::Nulls { .. } => Column::Nulls { n, cap: n },
             Column::Int { vals, valid } => Column::Int {
                 vals: indices.iter().map(|&i| vals[i as usize]).collect(),
@@ -1358,7 +1375,14 @@ impl Column {
         let end = range.end.min(len);
         let n = end.saturating_sub(start);
         match self {
-            Self::TaggedText(_) => Column::Cells((start..end).map(|i| self.get(i)).collect()),
+            Self::TaggedText(t) => Column::TaggedText(Box::new(TaggedText {
+                packed: t.packed.slice_range(start..end),
+                arc_tags: if n == 0 {
+                    Vec::new()
+                } else {
+                    t.arc_tags[start..end].to_vec()
+                },
+            })),
             Column::Nulls { .. } => Column::Nulls { n, cap: n },
             Column::Int { vals, valid } => Column::Int {
                 vals: if n == 0 { Vec::new() } else { vals[start..end].to_vec() },
@@ -3154,6 +3178,11 @@ impl RecordBatch {
         let row_count_u64 = read_u64_le(&mut cur)?;
         let row_count = usize::try_from(row_count_u64)
             .map_err(|_| Error::runtime("batch: row count overflow"))?;
+        if row_count > MAX_WIRE_BATCH_ROWS {
+            return Err(Error::runtime(format!(
+                "batch: wire row count {row_count} exceeds max {MAX_WIRE_BATCH_ROWS}"
+            )));
+        }
         if col_count.saturating_mul(4) > cur.len() {
             return Err(Error::runtime("batch: truncated column headers"));
         }
@@ -3361,6 +3390,9 @@ impl RecordBatch {
         }
         Ok(())
     }
+}
+
+impl RecordBatch {
 
     /// Verify internal structural invariants across schema, column lengths, validity masks,
     /// text offsets, UTF-8 buffers, and dictionary codes (`LIN-0714`..`LIN-0716`).
@@ -3381,7 +3413,35 @@ impl RecordBatch {
                 )));
             }
             match col {
-                Column::Nulls { .. } | Column::TaggedText(_) | Column::Cells(_) => {}
+                Column::Nulls { .. } | Column::Cells(_) => {}
+                Column::TaggedText(t) => {
+                    if t.arc_tags.len() != clen {
+                        return Err(Error::corrupt(format!(
+                            "batch consistency: tagged text column `{name}` arc_tags.len() {} != {clen}",
+                            t.arc_tags.len()
+                        )));
+                    }
+                    if t.packed.len() != clen {
+                        return Err(Error::corrupt(format!(
+                            "batch consistency: tagged text column `{name}` packed.len() {} != {clen}",
+                            t.packed.len()
+                        )));
+                    }
+                    match &t.packed {
+                        Column::Text {
+                            offsets,
+                            data,
+                            valid,
+                        } => {
+                            inspect_text_column_invariants(name, clen, offsets, data, valid)?;
+                        }
+                        _ => {
+                            return Err(Error::corrupt(format!(
+                                "batch consistency: tagged text column `{name}` packed payload is not Text"
+                            )));
+                        }
+                    }
+                }
                 Column::Int { vals, valid } | Column::Time { vals, valid } => {
                     inspect_validity_invariants(name, vals.len(), valid)?;
                 }
@@ -3396,37 +3456,7 @@ impl RecordBatch {
                     data,
                     valid,
                 } => {
-                    inspect_validity_invariants(name, clen, valid)?;
-                    if offsets.len() != clen + 1 {
-                        return Err(Error::corrupt(format!(
-                            "batch consistency: text column `{name}` offsets.len() {} != {}",
-                            offsets.len(),
-                            clen + 1
-                        )));
-                    }
-                    if offsets.first().copied() != Some(0) {
-                        return Err(Error::corrupt(format!(
-                            "batch consistency: text column `{name}` offsets[0] != 0"
-                        )));
-                    }
-                    if offsets.last().copied().unwrap_or(0) as usize != data.len() {
-                        return Err(Error::corrupt(format!(
-                            "batch consistency: text column `{name}` last offset != data.len()"
-                        )));
-                    }
-                    for w in offsets.windows(2) {
-                        if w[0] > w[1] {
-                            return Err(Error::corrupt(format!(
-                                "batch consistency: text column `{name}` non-monotonic offsets {} > {}",
-                                w[0], w[1]
-                            )));
-                        }
-                        if std::str::from_utf8(&data[w[0] as usize..w[1] as usize]).is_err() {
-                            return Err(Error::corrupt(format!(
-                                "batch consistency: text column `{name}` invalid UTF-8 slice"
-                            )));
-                        }
-                    }
+                    inspect_text_column_invariants(name, clen, offsets, data, valid)?;
                 }
                 Column::Dict {
                     values,
@@ -3447,6 +3477,50 @@ impl RecordBatch {
         }
         Ok(())
     }
+}
+
+fn inspect_text_column_invariants(
+    name: &str,
+    clen: usize,
+    offsets: &[u32],
+    data: &[u8],
+    valid: &Validity,
+) -> Result<(), Error> {
+    inspect_validity_invariants(name, clen, valid)?;
+    if offsets.len() != clen + 1 {
+        return Err(Error::corrupt(format!(
+            "batch consistency: text column `{name}` offsets.len() {} != {}",
+            offsets.len(),
+            clen + 1
+        )));
+    }
+    if offsets.first().copied() != Some(0) {
+        return Err(Error::corrupt(format!(
+            "batch consistency: text column `{name}` offsets[0] != 0"
+        )));
+    }
+    if offsets.last().copied().unwrap_or(0) as usize != data.len() {
+        return Err(Error::corrupt(format!(
+            "batch consistency: text column `{name}` last offset != data.len()"
+        )));
+    }
+    for w in offsets.windows(2) {
+        if w[0] > w[1] {
+            return Err(Error::corrupt(format!(
+                "batch consistency: text column `{name}` non-monotonic offsets {} > {}",
+                w[0], w[1]
+            )));
+        }
+        if std::str::from_utf8(&data[w[0] as usize..w[1] as usize]).is_err() {
+            return Err(Error::corrupt(format!(
+                "batch consistency: text column `{name}` invalid UTF-8 slice"
+            )));
+        }
+    }
+    Ok(())
+}
+
+impl RecordBatch {
 
     /// Describe this batch's Arrow C Data Interface struct schema and ownership/release contract
     /// without invoking `unsafe` FFI (`LIN-0709`..`LIN-0712`).

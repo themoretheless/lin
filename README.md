@@ -11,7 +11,7 @@ Lin — язык и движок БД (встраиваемый локально
 
 ## Стабильный API (1.0 SemVer)
 
-Публичный контракт: `Db::{empty,fixture,open,open_with,open_read,open_follower,open_follower_with,bootstrap_follower,close,checkpoint,run,run_batch,insert_batch,execute,execute_batch,execute_returning,scalar,run_group,transaction,prepare,prepare_named,explain_as,reader,export_backup,import_backup,import_backup_into,export_wal_since,apply_wal,stats,with_quotas,with_sync_mode,with_embedder}`, `ReadDb::{run,prepare,stats,clone}`, `SharedDb` / `SharedTransaction` / `Transaction`, `Quotas`, `SyncMode`, `OpenOpts`, `Embedder` / `HashingEmbedder`, плюс `parse` / `parse_statement_batch` / `compile` / `run` / `explain*`, типы `Handle` / `Done` / `Prepared` / `PreparedNamed` / `Error` / `Row` / `RowExt` / `ProjectedRow` / `RecordBatch` / `Column` / `Cell` / `Store` / `Plan` / `Stats` / `ReopenPhases` / `VERSION`.
+Публичный контракт: `Db::{empty,fixture,open,open_with,open_read,open_follower,open_follower_with,bootstrap_follower,close,checkpoint,run,run_batch,insert_batch,execute,execute_batch,execute_returning,scalar,run_group,transaction,prepare,prepare_named,prepare_query,explain_as,reader,export_backup,import_backup,import_backup_into,export_wal_since,apply_wal,stats,with_quotas,with_sync_mode,with_embedder}`, `ReadDb::{run,prepare,stats,clone}`, `SharedDb` / `SharedTransaction` / `Transaction`, `Quotas`, `SyncMode`, `OpenOpts`, `Embedder` / `HashingEmbedder`, плюс `parse` / `parse_statement_batch` / `compile` / `run` / `explain*`, типы `Handle` / `Done` / `Prepared` / `PreparedNamed` / `Error` / `Row` / `RowExt` / `ProjectedRow` / `RecordBatch` / `Column` / `Cell` / `Store` / `Plan` / `Stats` / `ReopenPhases` / `VERSION`.
 
 **Также stable:** `Queryable` / `BoundQueryable` / `query::pred`, `QueryCursor`, `FromRow` / `LinRow` / `FromCell` / `ToCell` / `map_rows` / `cell_get` / `cell_opt`, `Db::execute` / `scalar`, `Queryable::{first,first_or,first_typed,single,scalar,cursor,buffered}`, `QueryCursor::next_typed`, feature `async` (default-on): `AsyncDb` / `AsyncReadDb` / `to_vec_async` / `stream_*` (`spawn_blocking`, не async storage).
 
@@ -97,7 +97,7 @@ Features: `derive`, `async` — в `default` (часть `1.0` контракт�
 | Exclusive `LOCK` (writer↔writer) + `SharedDb` group-commit | SQL-совместимый парсер (свой пайп-диалект) |
 | Shared `FENCE` — `open_read`∥writer; lock-free `ReadDb` снимки | Полный распределённый 2PC между шардами |
 | Сетевой TCP/TLS `LinServer`, `ReplicaPoolClient`, `ShardedCluster` | |
-| Холодный уровень (`DiskEngine` `mmap` + zone maps + S3/FS `ColdObjectStore`) | |
+| Холодный уровень (`DiskEngine` `mmap` + zone maps + S3/FS `ColdObjectStore`) | Линеаризуемая консенсус-репликация в `CacheNode` (gossip/RAFT в `lin::cache` — **experimental best-effort**) |
 | FTS postings (`FtsSeek` + BM25 + фразы) и HNSW / `SQ8` векторный поиск | |
 | Quotas, `CapabilityPolicy`, телеметрия Prometheus/OTel, C/Python/WASM биндинги | |
 

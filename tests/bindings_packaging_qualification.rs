@@ -56,7 +56,7 @@ fn ensure_lin_ffi_built() -> PathBuf {
         .get_or_init(|| {
             let manifest = repo_root().join("bindings/lin-ffi/Cargo.toml");
             let output = Command::new("cargo")
-                .args(["build", "--manifest-path"])
+                .args(["build", "--locked", "--manifest-path"])
                 .arg(&manifest)
                 .arg("--release")
                 .env("RUSTFLAGS", "-D warnings")
@@ -471,7 +471,7 @@ fn lin_1951_wasm_package_split_symbol_parity_and_binary_verification() {
 
     // 2. Run native `cargo test` on `bindings/lin-wasm` with `-D warnings`
     let test_out = Command::new("cargo")
-        .args(["test", "--manifest-path"])
+        .args(["test", "--locked", "--manifest-path"])
         .arg(&manifest_path)
         .env("RUSTFLAGS", "-D warnings")
         .output()
@@ -496,6 +496,7 @@ fn lin_1951_wasm_package_split_symbol_parity_and_binary_verification() {
         let wasm_build = Command::new("cargo")
             .args([
                 "build",
+                "--locked",
                 "--manifest-path",
                 manifest_path.to_str().unwrap(),
                 "--target",

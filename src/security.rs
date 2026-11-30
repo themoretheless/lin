@@ -349,8 +349,12 @@ impl CapabilityPolicy {
     pub fn check_extension_trust(&self, boundary: ExtensionTrustBoundary) -> Result<(), Error> {
         match boundary {
             ExtensionTrustBoundary::BuiltinVerified => Ok(()),
-            ExtensionTrustBoundary::Sandboxed if !self.deny_unsafe_ops || !self.read_only => Ok(()),
-            ExtensionTrustBoundary::Sandboxed | ExtensionTrustBoundary::Untrusted => {
+            ExtensionTrustBoundary::Sandboxed if !self.deny_unsafe_ops && !self.read_only => Ok(()),
+            ExtensionTrustBoundary::Sandboxed => Err(Error::permission_denied(
+                "permission denied: sandboxed extension blocked by capability policy",
+            )
+            .with_operation("load_extension")),
+            ExtensionTrustBoundary::Untrusted => {
                 if self.deny_unsafe_ops {
                     Err(Error::permission_denied(
                         "permission denied: untrusted extension blocked by `deny_unsafe_ops` boundary",
@@ -361,6 +365,88 @@ impl CapabilityPolicy {
                 }
             }
         }
+    }
+
+    /// Enforce capability checks across a parsed statement program (`A-04`).
+    pub fn check_stmts_allowed(&self, stmts: &[crate::ast::Stmt]) -> Result<(), Error> {
+        for stmt in stmts {
+            self.check_ast_stmt_allowed(stmt)?;
+        }
+        Ok(())
+    }
+
+    fn check_ast_stmt_allowed(&self, stmt: &crate::ast::Stmt) -> Result<(), Error> {
+        use crate::ast::{Decl, Stmt};
+        match stmt {
+            Stmt::Query(q) => self.check_query_allowed(q),
+            Stmt::Let { query, .. } | Stmt::IdbSlice { query } => self.check_query_allowed(query),
+            Stmt::Insert { collection, .. } | Stmt::InsertRows { collection, .. } => {
+                self.check_stmt_allowed("insert", Some(collection.as_str()))
+            }
+            Stmt::AppendFacts { .. } => self.check_stmt_allowed("insert", Some("facts")),
+            Stmt::AppendEdges { .. } => self.check_stmt_allowed("insert", None),
+            Stmt::Update { collection, .. } => {
+                self.check_stmt_allowed("update", Some(collection.as_str()))
+            }
+            Stmt::Delete { collection, .. } => {
+                self.check_stmt_allowed("delete", Some(collection.as_str()))
+            }
+            Stmt::DeleteEdge { .. } => self.check_stmt_allowed("delete", None),
+            Stmt::Reembed { collection, .. } => {
+                self.check_stmt_allowed("ddl", Some(collection.as_str()))
+            }
+            Stmt::Decl(decl) => match decl {
+                Decl::Col { name, .. } => self.check_stmt_allowed("ddl", Some(name.as_str())),
+                Decl::Fk {
+                    from_col, to_col, ..
+                } => {
+                    self.check_stmt_allowed("ddl", Some(from_col.as_str()))?;
+                    self.check_stmt_allowed("ddl", Some(to_col.as_str()))
+                }
+                Decl::Guard { collection, .. }
+                | Decl::Filter { collection, .. }
+                | Decl::Index { collection, .. } => {
+                    self.check_stmt_allowed("ddl", Some(collection.as_str()))
+                }
+                Decl::Constraint(nc) => {
+                    self.check_stmt_allowed("ddl", Some(nc.collection.as_str()))
+                }
+                Decl::Rel { .. } | Decl::RelReverse { .. } | Decl::Owned { .. } => {
+                    self.check_stmt_allowed("ddl", None)
+                }
+            },
+            Stmt::Snapshot { .. }
+            | Stmt::Restore { .. }
+            | Stmt::Pin { .. }
+            | Stmt::Unpin { .. }
+            | Stmt::IdbPull { .. }
+            | Stmt::IdbPush => self.check_stmt_allowed("query", None),
+        }
+    }
+
+    fn check_query_allowed(&self, q: &crate::ast::Query) -> Result<(), Error> {
+        use crate::ast::{Source, Step};
+        let src_col = match &q.source {
+            Source::Collection(c) | Source::Page(c) => Some(c.as_str()),
+            Source::Catalog => None,
+        };
+        if q.explain.is_some() {
+            self.check_stmt_allowed("explain", src_col)?;
+        } else {
+            self.check_stmt_allowed("query", src_col)?;
+        }
+        for step in &q.steps {
+            match step {
+                Step::Join { collection, .. } => {
+                    self.check_stmt_allowed("query", Some(collection.as_str()))?;
+                }
+                Step::Union(rhs) => {
+                    self.check_query_allowed(rhs)?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     /// Validates an import/export path against NUL bytes, `..` traversal, backslash traversal,
@@ -446,7 +532,19 @@ fn lexical_normalize_no_parent(path: &Path) -> PathBuf {
 
 /// Canonicalizes the deepest existing filesystem prefix of `target` and appends any not-yet-created
 /// normal child segments so both non-existent output files and symlink escape attacks are resolved accurately.
+const MAX_SYMLINK_RESOLVE_DEPTH: usize = 32;
+
 fn resolve_with_existing_ancestor(target: &Path) -> Result<PathBuf, Error> {
+    resolve_with_existing_ancestor_depth(target, 0)
+}
+
+fn resolve_with_existing_ancestor_depth(target: &Path, depth: usize) -> Result<PathBuf, Error> {
+    if depth > MAX_SYMLINK_RESOLVE_DEPTH {
+        return Err(Error::permission_denied(
+            "sandboxed path validation failed: symlink resolution depth exceeded",
+        )
+        .with_operation("validate_sandboxed_path"));
+    }
     let normalized = lexical_normalize_no_parent(target);
     let mut cur: &Path = &normalized;
     let mut tail_rev: Vec<&std::ffi::OsStr> = Vec::new();
@@ -485,7 +583,7 @@ fn resolve_with_existing_ancestor(target: &Path) -> Result<PathBuf, Error> {
             } else {
                 cur.parent().unwrap_or_else(|| Path::new("")).join(link_target)
             };
-            let mut base = resolve_with_existing_ancestor(&rebased)?;
+            let mut base = resolve_with_existing_ancestor_depth(&rebased, depth + 1)?;
             for seg in tail_rev.into_iter().rev() {
                 base.push(seg);
             }

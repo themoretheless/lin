@@ -158,10 +158,11 @@ impl OllamaEmbedder {
         } else if v.is_empty() {
             Err(Error::corrupt("ollama embed: empty embedding vector returned"))
         } else {
-            let mut out = vec![0f32; self.dim];
-            let n = v.len().min(self.dim);
-            out[..n].copy_from_slice(&v[..n]);
-            Ok(Arc::from(out))
+            Err(Error::corrupt(format!(
+                "ollama embed: dimension mismatch (expected {}, got {})",
+                self.dim,
+                v.len()
+            )))
         }
     }
 

@@ -2552,6 +2552,13 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_type_expr(&mut self) -> Result<TypeExpr, Error> {
+        self.enter_depth()?;
+        let res = self.parse_type_expr_inner();
+        self.leave_depth();
+        res
+    }
+
+    fn parse_type_expr_inner(&mut self) -> Result<TypeExpr, Error> {
         let base = if self.eat_char('(') {
             let inner = self.parse_type_expr()?;
             self.expect_char(')')?;

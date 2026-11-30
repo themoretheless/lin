@@ -313,7 +313,17 @@ impl MmapTextCol {
                     {
                         return Ok(v);
                     }
-                    zstd::decode_all(&slice[1..]).map_err(io_err)
+                    const MAX_ZSTD_TEXT_BLOCK_BYTES: u64 = 64 * 1024 * 1024;
+                    let dec = zstd::stream::read::Decoder::new(&slice[1..]).map_err(io_err)?;
+                    let mut out = Vec::new();
+                    let mut limited = std::io::Read::take(dec, MAX_ZSTD_TEXT_BLOCK_BYTES + 1);
+                    std::io::Read::read_to_end(&mut limited, &mut out).map_err(io_err)?;
+                    if out.len() as u64 > MAX_ZSTD_TEXT_BLOCK_BYTES {
+                        return Err(io_err(format!(
+                            "compressed text block exceeds {MAX_ZSTD_TEXT_BLOCK_BYTES} byte limit"
+                        )));
+                    }
+                    Ok(out)
                 })?
             }
             #[cfg(not(feature = "compress-zstd"))]

@@ -963,6 +963,14 @@ fn try_disk_join(db: &CursorDb<'_>, q: &Query) -> Option<DiskJoinCursor> {
         }
     }
     let (left_join, right_col, on) = join?;
+    if !q.ignore_filter
+        && catalog
+            .collection(right_col)
+            .and_then(|c| c.filter.as_ref())
+            .is_some()
+    {
+        return None;
+    }
     let to_field = catalog
         .find_fk(name, on, right_col)
         .map(|fk| fk.to_field.as_str())
@@ -2960,8 +2968,15 @@ fn try_lazy_join_soa<'a>(db: &CursorDb<'a>, q: &Query) -> Result<Option<LazyJoin
     if !is_orders_users_id_email_total_fields(fields) {
         return Ok(None);
     }
-
     let (store, catalog) = db.store_catalog();
+    if !q.ignore_filter
+        && catalog
+            .collection(right_col)
+            .and_then(|c| c.filter.as_ref())
+            .is_some()
+    {
+        return Ok(None);
+    }
     if !store.orders_soa_ready() || !store.users_soa_ready() {
         return Ok(None);
     }
@@ -3094,6 +3109,14 @@ fn try_lazy_join(db: &CursorDb<'_>, q: &Query) -> Result<Option<LazyJoinCursor>,
     };
 
     let (store, catalog) = db.store_catalog();
+    if !q.ignore_filter
+        && catalog
+            .collection(&right_col)
+            .and_then(|c| c.filter.as_ref())
+            .is_some()
+    {
+        return Ok(None);
+    }
     if store.is_disk_backed(name) {
         return Ok(None);
     }

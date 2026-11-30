@@ -1013,7 +1013,7 @@ pub(super) fn replay_from(
     if start >= file_len {
         return Ok(start);
     }
-    let cap = (file_len - start).clamp(4096, 128 * 1024) as usize;
+    let cap = (file_len - start).clamp(4096, 1024 * 1024) as usize;
     let mut reader = io::BufReader::with_capacity(cap, log);
     let skip_up_to = (min_gen > 0).then_some(min_gen);
     let mut pos = start;
@@ -1065,6 +1065,22 @@ pub(super) fn read_one(log: &mut File, file_len: u64, pos: u64, buf: &mut Vec<u8
     read_one_reader(log, file_len, pos, None, buf)
 }
 
+fn remaining_bytes_all_zero<R: Read>(reader: &mut R) -> Result<bool, Error> {
+    let mut chunk = [0u8; 4096];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => return Ok(true),
+            Ok(n) => {
+                if chunk[..n].iter().any(|&b| b != 0) {
+                    return Ok(false);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(io_err(e)),
+        }
+    }
+}
+
 pub(super) fn read_one_reader<R: Read>(
     log: &mut R,
     file_len: u64,
@@ -1090,11 +1106,21 @@ pub(super) fn read_one_reader<R: Read>(
             Err(e) => return ReadOne::Io(io_err(e)),
         }
         let len = u32::from_le_bytes(len_buf);
-        if len == 0 || len > MAX_RECORD {
-            return if u64::from(len) > file_len.saturating_sub(pos + 8) || len == 0 {
+        if len > MAX_RECORD {
+            // Torn tail after a crash can decode to an absurd length; if the
+            // record cannot possibly fit in the remaining file, it is a
+            // truncated tail, not mid-log corruption.
+            return if u64::from(len) > file_len.saturating_sub(pos + 8) {
                 ReadOne::Truncated
             } else {
                 ReadOne::Corrupt
+            };
+        }
+        if len == 0 {
+            return match remaining_bytes_all_zero(log) {
+                Ok(true) => ReadOne::Truncated,
+                Ok(false) => ReadOne::Corrupt,
+                Err(e) => ReadOne::Io(e),
             };
         }
         let need = u64::from(len);
@@ -1138,14 +1164,23 @@ pub(super) fn read_one_reader<R: Read>(
             next: pos + 8 + need,
         };
     }
-    // Legacy JSON: first 4 bytes were the length.
+    // Zero-filled fallocate padding at the tail starts with `head == [0; 4]`: verify zero tail.
     let len = u32::from_le_bytes(head);
-    if len == 0 || len > MAX_RECORD {
-        let remaining = file_len.saturating_sub(pos + 4);
-        if u64::from(len) > remaining || len == 0 {
-            return ReadOne::Truncated;
-        }
-        return ReadOne::Corrupt;
+    if len == 0 {
+        return match remaining_bytes_all_zero(log) {
+            Ok(true) => ReadOne::Truncated,
+            Ok(false) => ReadOne::Corrupt,
+            Err(e) => ReadOne::Io(e),
+        };
+    }
+    if len > MAX_RECORD {
+        // Same torn-tail heuristic as the framed branch: an absurd length that
+        // cannot fit in the remaining file means truncated tail, not corruption.
+        return if u64::from(len) > file_len.saturating_sub(pos + 4) {
+            ReadOne::Truncated
+        } else {
+            ReadOne::Corrupt
+        };
     }
     let need = u64::from(len);
     if pos + 4 + need > file_len {
@@ -1296,7 +1331,7 @@ pub fn export_wal_since(dir: &Path, since_gen: u64) -> Result<Vec<u8>, Error> {
     if file_len == 0 {
         return Ok(Vec::new());
     }
-    let cap = file_len.clamp(4096, 128 * 1024) as usize;
+    let cap = file_len.clamp(4096, 1024 * 1024) as usize;
     let mut reader = io::BufReader::with_capacity(cap, log);
     let skip_up_to = (since_gen > 0).then_some(since_gen);
     let mut out = Vec::with_capacity(file_len.min(64 * 1024) as usize);

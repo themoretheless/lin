@@ -29,5 +29,7 @@ Please **do not** open public GitHub issues with exploit payloads for unpatched 
   - Connection URIs, `Bearer` tokens, `password=`/`token=`/`secret=` parameters, and host home paths are redacted before entering error attachments, telemetry spans, or slow-query ring buffers (`LIN-1570`, `LIN-1572`, `LIN-1619`).
 - **Replication Transport (`lin::ship`):**
   - Supports TLS (`rustls` + `ring`) and constant-time bearer-token verification with bounded frame headers and handshake failure categorization (`LIN-1373`..`LIN-1387`).
+- **Distributed Cache (`lin::cache::CacheNode`):**
+  - Experimental best-effort gossip membership and async replication; enforces frame length caps, socket read/write timeouts, AST read-only classification, and peer address scope validation (`A-05`), and is **not** a substitute for linearizable primary/follower WAL replication (`A-22`).
 - **Supply Chain & Provenance (`LIN-1795`, `LIN-1945`..`LIN-1948`):**
   - `python3 scripts/sbom-and-provenance.py --verify` validates dependency licenses, optional feature isolation, and SHA-256 artifact manifests from `cargo metadata --locked`.

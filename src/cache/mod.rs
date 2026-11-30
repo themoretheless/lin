@@ -4,9 +4,13 @@
 //! 1. **In-Memory Data Structures + LRU Eviction + TTL** (Strings, Hashes, Lists, Sets)
 //!    with durable persistence into `lin::Db` (`col cache_kv`) and direct Lin query execution (`LIN <query>`).
 //! 2. **Consistent Hashing Ring** with virtual nodes (`CRC32`) for automatic key sharding and transparent routing across cluster nodes.
-//! 3. **Gossip Protocol** for peer discovery, membership heartbeats, failure detection, and cluster-wide **Pub/Sub** (`PUBLISH` / `SUBSCRIBE`).
-//! 4. **Raft Consensus & WAL Replication** (Leader Election, Term, Log Replication, Commit Index, plus `lin` WAL frame shipping).
-//! 5. **Custom Binary TCP Protocol** (`LINC\x01` + `u32` LE length + MessagePack payload) and interactive CLI client (`lin cache cli`).
+//! 3. **Experimental Best-Effort Gossip & Replication**: Peer discovery, membership
+//!    heartbeats, failure detection, Pub/Sub (`PUBLISH` / `SUBSCRIBE`), and best-effort
+//!    log/WAL shipping (`CacheConfig::raft_replication`).
+//!    > **Status notice:** `CacheNode` cluster membership and replication are **experimental
+//!    > best-effort gossip** mechanisms — they do **not** provide strongly consistent
+//!    > linearizable consensus across network partitions or split-brain failures.
+//! 4. **Custom Binary TCP Protocol** (`LINC\x01` + `u32` LE length + MessagePack payload) and interactive CLI client (`lin cache cli`).
 
 use std::time::{SystemTime, UNIX_EPOCH};
 

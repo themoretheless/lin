@@ -172,6 +172,13 @@ impl CacheNode {
         incoming_members: Vec<NodeMember>,
         pubsub_events: Vec<PubSubEvent>,
     ) -> CacheResponse {
+        if let Err(msg) = self.validate_peer_addr(&sender_addr) {
+            return CacheResponse::Error(msg);
+        }
+        let filtered_members: Vec<NodeMember> = incoming_members
+            .into_iter()
+            .filter(|m| self.validate_peer_addr(&m.addr).is_ok())
+            .collect();
         let now = unix_ms();
         let (role, term) = {
             let raft = self.raft.lock().unwrap();
@@ -181,7 +188,7 @@ impl CacheNode {
         let members = {
             let mut cl = self.cluster.write().unwrap();
             cl.ring.add_node(&sender_id, &sender_addr);
-            cl.merge_gossip_members(&self.cfg.node_id, incoming_members, now);
+            cl.merge_gossip_members(&self.cfg.node_id, filtered_members, now);
             self.sync_has_peers(&cl);
             cl.sync_local_member(&self.cfg.node_id, true, role, term, now);
             cl.members.values().cloned().collect()

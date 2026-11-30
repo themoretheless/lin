@@ -66,6 +66,28 @@ fn hostile_nesting_and_size_fail_cleanly() {
 }
 
 #[test]
+fn deep_type_expr_nesting_fails_cleanly() {
+    // Regression: `parse_type_expr` recursed on `(` without going through the parser
+    // depth guard, so `col c { f: (((…))) }` with a huge nesting depth overflowed the
+    // stack and aborted the process instead of returning a parse error.
+    let handle = std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            for depth in [1usize, 32, 200, 100_000] {
+                let src = format!("col c {{ f: {}text{} }}", "(".repeat(depth), ")".repeat(depth));
+                let r = no_panic("deep type parens", || lin::parse(&src));
+                if depth <= 32 {
+                    assert!(r.is_ok(), "type nesting depth {depth}: {r:?}");
+                } else {
+                    assert!(r.is_err(), "type nesting depth {depth} accepted");
+                }
+            }
+        })
+        .unwrap();
+    handle.join().expect("parser thread crashed");
+}
+
+#[test]
 fn literals_overflow_and_odd_bytes() {
     let mut db = Db::empty();
     db.run("col n { id: text, a: i64, f: f64 }").unwrap();
