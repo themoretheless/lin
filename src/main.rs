@@ -42,6 +42,16 @@ fn main() -> ExitCode {
         Some("config") => cmd_config(&rest[1..], data, follower),
         Some("completions") => cmd_completions(&rest[1..]),
         Some("repl") => cmd_repl(&rest[1..], data, follower),
+        Some("mcp") | Some("--mcp") => cmd_mcp(&rest[1..], data, follower),
+        Some("opencli") | Some("--opencli") | Some("spec") => {
+            cmd_opencli_dispatch("opencli", &rest[1..], data, follower)
+        }
+        Some("tools") => cmd_opencli_dispatch("tools", &rest[1..], data, follower),
+        Some("call") => cmd_opencli_dispatch("call", &rest[1..], data, follower),
+        Some("rpc") => cmd_opencli_dispatch("rpc", &rest[1..], data, follower),
+        Some("codemode") | Some("exec") => {
+            cmd_opencli_dispatch("codemode", &rest[1..], data, follower)
+        }
         Some("version") | Some("--version") => cmd_version(&rest[1..]),
         _ => usage(2),
     }
@@ -551,6 +561,12 @@ fn usage(code: u8) -> ExitCode {
          lin [--data <dir>] health | readiness\n  \
          lin [--data <dir>] config effective\n  \
          lin [--data <dir>] repl [--format table|json|jsonl]\n  \
+         lin [--data <dir>] [--cold] [--follower] mcp [--codemode | --no-codemode] [--http 127.0.0.1:PORT | --http-port PORT] [--read-only] [--empty]\n  \
+         lin opencli [-o <opencli.json> | --check <opencli.json>] [--compact]\n  \
+         lin tools [<query>] [--domain query|dml|search|schema|inspect|ops] [--dts] [--linql] [--schemas] [--read-only] [--limit N]\n  \
+         lin [--data <dir>] call <tool> [--args '{...}' | --args-file <path>] [--set key=val]... [--read-only]\n  \
+         lin [--data <dir>] rpc <domain> <tool> [--flag val]...\n  \
+         lin [--data <dir>] codemode [-e '<code>' | -f <script>] [--lang auto|typescript|javascript|linql|pipeline] [--input '{...}'] [--read-only]\n  \
          lin completions bash|zsh|fish\n  \
          lin --data <dir> wal-serve [--listen HOST:PORT] [--sinks N] [--token TOKEN] [--tls-cert PEM --tls-key PEM]\n  \
          lin --data <dir> follower status|bootstrap|sync …\n  \
@@ -3221,7 +3237,7 @@ fn cmd_completions(args: &[String]) -> ExitCode {
     COMPREPLY=()
     cur="${{COMP_WORDS[COMP_CWORD]}}"
     prev="${{COMP_WORDS[COMP_CWORD-1]}}"
-    cmds="run explain import export inspect health readiness backup config completions repl stats cluster compact serve client shard remote follower wal-serve apply-wal cache recover repair-catalog-hash version"
+    cmds="run explain mcp opencli spec tools call rpc codemode exec import export inspect health readiness backup config completions repl stats cluster compact serve client shard remote follower wal-serve apply-wal cache recover repair-catalog-hash version"
     if [[ ${{COMP_CWORD}} -eq 1 ]]; then
         COMPREPLY=( $(compgen -W "${{cmds}} --data --cold --follower --json-errors" -- "${{cur}}") )
         return 0
@@ -3255,6 +3271,12 @@ _lin() {{
         'config:Show effective runtime configuration'
         'completions:Generate shell completion scripts'
         'repl:Start interactive multiline LinQL shell'
+        'mcp:Start Lin MCP server over stdio or loopback HTTP'
+        'opencli:Emit or verify OpenCLI 1.0.0-alpha.16 specification'
+        'tools:Search Lin MCP tools and TypeScript/LinQL SDK declarations'
+        'call:Invoke a Lin MCP tool directly with JSON or --set arguments'
+        'rpc:Invoke schema-typed domain RPC command'
+        'codemode:Execute a sandboxed TypeScript, LinQL, or Pipeline Code Mode script'
         'stats:Show database counters'
         'version:Show version and build capabilities'
     )
@@ -3279,7 +3301,7 @@ _lin "$@""#
 complete -c lin -l cold -d 'Enable disk tier'
 complete -c lin -l follower -d 'Open as read-only follower'
 complete -c lin -l json-errors -d 'Emit structured JSON errors'
-for cmd in run explain import export inspect health readiness backup config completions repl stats cluster compact serve client shard remote follower wal-serve apply-wal cache recover repair-catalog-hash version
+for cmd in run explain mcp opencli spec tools call rpc codemode exec import export inspect health readiness backup config completions repl stats cluster compact serve client shard remote follower wal-serve apply-wal cache recover repair-catalog-hash version
     complete -c lin -n '__fish_use_subcommand' -a $cmd
 end"#
             );
@@ -3497,6 +3519,102 @@ fn cmd_repl(args: &[String], data: Option<PathBuf>, follower: bool) -> ExitCode 
         && !interactive
     {
         return ExitCode::from(exit_code_for_error(&e));
+    }
+    ExitCode::SUCCESS
+}
+
+fn cmd_opencli_dispatch(
+    subcommand: &str,
+    args: &[String],
+    data: Option<PathBuf>,
+    follower: bool,
+) -> ExitCode {
+    let opts = lin::mcp::LinMcpOptions {
+        data_dir: data,
+        cold: COLD.load(Ordering::Relaxed),
+        follower,
+        read_only: false,
+        empty: false,
+        page_size: None,
+    };
+    ExitCode::from(lin::mcp::run_opencli_subcommand(subcommand, args, opts))
+}
+
+fn cmd_mcp(args: &[String], data: Option<PathBuf>, follower: bool) -> ExitCode {
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!(
+            "Lin MCP Server {} (MCP {} / OpenCLI {})\n\n\
+             Usage:\n  \
+               lin [--data <dir>] [--cold] [--follower] mcp [--codemode | --no-codemode] [--http 127.0.0.1:PORT | --http-port PORT] [--read-only] [--empty] [--page-size N]\n\n\
+             Environment:\n  \
+               LIN_MCP_CODEMODE=1          Start in 2-tool Code Mode (`lin_code_search` + `lin_code_execute`)\n  \
+               LIN_MCP_MODE=code|tools     Select Code Mode (`code`) or full 27-tool mode (`tools`)",
+            lin::VERSION,
+            lin::mcp::LATEST_PROTOCOL_VERSION,
+            lin::mcp::OPENCLI_SPEC_VERSION
+        );
+        return ExitCode::SUCCESS;
+    }
+
+    let (transport, codemode, rest) = match lin::mcp::parse_mcp_transport_args(args.iter().cloned()) {
+        Ok(parsed) => parsed,
+        Err(err) => return emit_usage_error(&err),
+    };
+
+    let mut data_dir = data;
+    let mut read_only = false;
+    let mut empty = false;
+    let mut page_size = None;
+    let mut i = 0usize;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--read-only" => {
+                read_only = true;
+                i += 1;
+            }
+            "--empty" => {
+                empty = true;
+                i += 1;
+            }
+            "--data" => {
+                i += 1;
+                let Some(p) = rest.get(i) else {
+                    return emit_usage_error("--data requires a directory path");
+                };
+                data_dir = Some(PathBuf::from(p));
+                i += 1;
+            }
+            "--page-size" => {
+                i += 1;
+                let Some(Ok(n)) = rest.get(i).map(|s| s.parse::<usize>()) else {
+                    return emit_usage_error("--page-size requires a positive integer");
+                };
+                page_size = Some(n.max(1));
+                i += 1;
+            }
+            other => {
+                return emit_usage_error(&format!("unknown mcp option {other:?}"));
+            }
+        }
+    }
+
+    let opts = lin::mcp::LinMcpOptions {
+        data_dir,
+        cold: COLD.load(Ordering::Relaxed),
+        follower,
+        read_only,
+        empty,
+        page_size,
+    };
+    let server = match lin::mcp::LinMcpServer::open(opts) {
+        Ok(s) => std::sync::Arc::new(s),
+        Err(e) => return emit_lin_error(&e),
+    };
+    let serve_res = lin::mcp::serve_mcp(std::sync::Arc::clone(&server), transport, codemode);
+    let _ = server.close_cleanly();
+    if let Err(err) = serve_res {
+        eprintln!("mcp transport error: {err}");
+        return ExitCode::from(1);
     }
     ExitCode::SUCCESS
 }

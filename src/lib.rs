@@ -86,6 +86,7 @@ pub mod cache;
 pub mod cluster;
 pub mod constraints;
 pub mod io_formats;
+pub mod mcp;
 pub mod migration;
 pub mod query;
 pub mod row;

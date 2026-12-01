@@ -7,7 +7,7 @@ Lin — язык и движок БД (встраиваемый локально
 2. Горизонтальный шардинг (`ShardRouter` / `ShardedCluster`): Jump Consistent Hash, прунинг шардов по предикатам, параллельные DML/DDL и `insert_batch` (`Column::gather`), двухфазные распределённые `summarize` (HLL `dcount`, t-digest `percentile`, `arg_max`/`arg_min`), whole-row `ArgExtremum` и top-k pushdown (`sort | skip | take | window`).
 3. Холодный уровень в Object Storage (`ColdObjectStore`, `FsObjectStore`, HTTP/1.1 + `rustls` SigV4 `S3HttpObjectStore`): `.lseg` CRC32C-бандлы, манифест `LRMF\x01`, lazy 1-GET открытие (`RemoteCacheConfig`), гидратация таблиц по требованию (`run_remote`) и табличный LRU-кэш (`evict_cold_cache_to`).
 
-Сейчас в репозитории есть парсер, typecheck, cost-based IR плана, in-memory/cold columnar store (один писатель на шард/узел, lock-free `ReadDb`), WAL+snapshot с compaction и CRC32C-верификацией, сетевой RPC, шардированный кластер, S3/FS cold offload, CLI-подкоманды (`serve`, `client`, `shard`, `remote`, `import`, `export`, `inspect`, `health`, `readiness`, `repl`), а также C99/C11 FFI (`lin-ffi`), Python wheels (`lin-py`) и `wasm32-unknown-unknown` пакет (`@lin-db/wasm`). Multi-master записи в один и тот же шард нет.
+Сейчас в репозитории есть парсер, typecheck, cost-based IR плана, in-memory/cold columnar store (один писатель на шард/узел, lock-free `ReadDb`), WAL+snapshot с compaction и CRC32C-верификацией, сетевой RPC, шардированный кластер, S3/FS cold offload, CLI-подкоманды (`serve`, `client`, `shard`, `remote`, `import`, `export`, `inspect`, `health`, `readiness`, `repl`, `mcp`, `opencli`, `tools`, `call`, `rpc`, `codemode`), стек **MCP + Code Mode + OpenCLI** (`lin::mcp`, `.mcp.json`, `integrations/opencli/`), а также C99/C11 FFI (`lin-ffi`), Python wheels (`lin-py`) и `wasm32-unknown-unknown` пакет (`@lin-db/wasm`). Multi-master записи в один и тот же шард нет.
 
 ## Стабильный API (1.0 SemVer)
 
@@ -737,4 +737,27 @@ CLI:
 lin --data ./hot_cold --cold remote push --store ./obj --prefix prod/cluster1 --prune
 lin --data ./cold_cache remote run --store ./obj --prefix prod/cluster1 --lazy 'events | take 10'
 lin --data ./cold_cache remote evict --store ./obj --prefix prod/cluster1 --max-cache-bytes 1048576
+```
+
+### 4. MCP, Code Mode и OpenCLI (`src/mcp/`, `integrations/opencli/`)
+
+Lin включает встроенный стек **MCP (`2025-11-25` / `2025-06-18`)**, **Code Mode** и **OpenCLI (`1.0.0-alpha.16`)**:
+- **MCP-сервер (`lin mcp`)**: транспорты `stdio` и loopback `Streamable HTTP` + SSE (`--http-port <port>`), 27 типизированных инструментов по доменам `query`, `dml`, `search`, `schema`, `inspect`, `ops`, ресурсы `lin://language`, `lin://catalog`, `lin://stats`, `lin://health`, шаблоны `lin://collections/{name}`.
+- **Code Mode (`lin mcp --codemode` / `LIN_MCP_CODEMODE=1`)**: сжимает витрину инструментов до двух мета-инструментов (`lin_code_search` + `lin_code_execute`) с генерацией `.d.ts` SDK, сессионным LRU-хранилищем `SessionStash` и тремя режимами исполнения: изолированный `node:vm` async TypeScript/JavaScript (`lin.query(...)`, `tools.*`, `lin.stash`), in-process `linql` без субпроцессов и JSON-пайплайны `steps`.
+- **OpenCLI (`lin opencli | tools | call | rpc | codemode`)**: детерминированный JSON-вывод, экспорт/проверка спецификации `integrations/opencli/opencli.json` и готовые адаптеры `@jackwener/opencli` в `integrations/opencli/clis/lin/`.
+
+```sh
+# Запуск MCP-сервера (полный каталог или 2-инструментный Code Mode)
+lin --data .lin mcp --codemode
+lin --data .lin mcp --codemode --http-port 8788
+
+# Генерация и проверка OpenCLI 1.0.0-alpha.16 манифеста
+lin opencli -o integrations/opencli/opencli.json
+lin opencli --check integrations/opencli/opencli.json
+
+# Поиск инструментов (.d.ts SDK), прямой вызов и Code Mode из CLI
+lin tools search --dts
+lin --data .lin call lin_query --set 'query=docs | { id, title } | take 5'
+lin --data .lin rpc query scalar --query 'docs | count'
+lin codemode -e 'const total = await lin.scalar("docs | count"); return { total };'
 ```

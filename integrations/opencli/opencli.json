@@ -1,0 +1,2836 @@
+{
+  "opencli": "1.0.0-alpha.16",
+  "info": {
+    "title": "Lin Pipe Database Engine OpenCLI & MCP",
+    "version": "1.0.0",
+    "description": "Typed pipe-dialect database engine, distributed RPC/shard/cold-tier CLI, MCP server (stdio + loopback Streamable HTTP), and Code Mode runner (TypeScript/JS + LinQL + JSON Pipelines).",
+    "binary": "lin"
+  },
+  "conventions": {
+    "groupOptions": false,
+    "optionArgumentSeparator": " "
+  },
+  "options": [
+    {
+      "name": "data",
+      "description": "Durable database directory (omit for in-memory fixture)",
+      "required": false,
+      "persistent": true,
+      "arity": {
+        "min": 1,
+        "max": 1
+      },
+      "acceptedTypes": [
+        "string"
+      ]
+    },
+    {
+      "name": "cold",
+      "aliases": [
+        "no-cold"
+      ],
+      "description": "Open `--data` directory with the mmap/S3 cold tier enabled",
+      "required": false,
+      "persistent": true,
+      "arity": {
+        "min": 0,
+        "max": 1
+      },
+      "acceptedTypes": [
+        "boolean"
+      ]
+    },
+    {
+      "name": "follower",
+      "aliases": [
+        "no-follower"
+      ],
+      "description": "Open `--data` directory as a read-only hot-standby follower",
+      "required": false,
+      "persistent": true,
+      "arity": {
+        "min": 0,
+        "max": 1
+      },
+      "acceptedTypes": [
+        "boolean"
+      ]
+    },
+    {
+      "name": "json-errors",
+      "aliases": [
+        "no-json-errors"
+      ],
+      "description": "Emit structured JSON diagnostics on stderr with stable exit codes",
+      "required": false,
+      "persistent": true,
+      "arity": {
+        "min": 0,
+        "max": 1
+      },
+      "acceptedTypes": [
+        "boolean"
+      ]
+    }
+  ],
+  "commands": [
+    {
+      "name": "run",
+      "description": "Execute a LinQL query, DML, or DDL statement",
+      "options": [
+        {
+          "name": "format",
+          "description": "Output format",
+          "required": false,
+          "arity": {
+            "min": 1,
+            "max": 1
+          },
+          "acceptedTypes": [
+            "string"
+          ],
+          "choices": [
+            {
+              "value": "compact"
+            },
+            {
+              "value": "table"
+            },
+            {
+              "value": "json"
+            },
+            {
+              "value": "jsonl"
+            }
+          ]
+        },
+        {
+          "name": "file",
+          "description": "Read LinQL program from file path",
+          "required": false,
+          "arity": {
+            "min": 1,
+            "max": 1
+          },
+          "acceptedTypes": [
+            "string"
+          ]
+        },
+        {
+          "name": "explain",
+          "aliases": [
+            "no-explain"
+          ],
+          "description": "Append compiled query plan after results",
+          "required": false,
+          "arity": {
+            "min": 0,
+            "max": 1
+          },
+          "acceptedTypes": [
+            "boolean"
+          ]
+        },
+        {
+          "name": "gpu",
+          "aliases": [
+            "no-gpu"
+          ],
+          "description": "Enable hardware WGSL compute acceleration (`--features gpu`)",
+          "required": false,
+          "arity": {
+            "min": 0,
+            "max": 1
+          },
+          "acceptedTypes": [
+            "boolean"
+          ]
+        }
+      ],
+      "arguments": [
+        {
+          "name": "query",
+          "description": "Inline LinQL statement or `-` for stdin",
+          "required": false,
+          "ordinal": 0,
+          "arity": {
+            "min": 0,
+            "max": 1
+          },
+          "acceptedTypes": [
+            "string"
+          ]
+        }
+      ],
+      "examples": [
+        "lin run --format json 'docs | wing == \"rag\" | { id, title } | take 5'",
+        "lin --data .lin run 'insert docs [{ id: \"d1\", title: \"Hello\", body: \"World\" }]'"
+      ],
+      "exitCodes": {
+        "0": "Success",
+        "1": "Tool, server, or operational error",
+        "2": "Compile-time LinQL error or invalid CLI usage",
+        "3": "Runtime execution or readiness error",
+        "4": "I/O, storage format, or checksum corruption error"
+      }
+    },
+    {
+      "name": "explain",
+      "description": "Compile and explain a LinQL query plan",
+      "options": [
+        {
+          "name": "graph",
+          "description": "Graph plan format",
+          "required": false,
+          "arity": {
+            "min": 1,
+            "max": 1
+          },
+          "acceptedTypes": [
+            "string"
+          ],
+          "choices": [
+            {
+              "value": "mermaid"
+            },
+            {
+              "value": "dot"
+            }
+          ]
+        }
+      ],
+      "arguments": [
+        {
+          "name": "query",
+          "description": "LinQL query to explain",
+          "required": true,
+          "ordinal": 0,
+          "arity": {
+            "min": 1,
+            "max": 1
+          },
+          "acceptedTypes": [
+            "string"
+          ]
+        }
+      ],
+      "examples": [
+        "lin explain 'docs | search \"wal\" | take 5'"
+      ],
+      "exitCodes": {
+        "0": "Success",
+        "1": "Tool, server, or operational error",
+        "2": "Compile-time LinQL error or invalid CLI usage",
+        "3": "Runtime execution or readiness error",
+        "4": "I/O, storage format, or checksum corruption error"
+      }
+    },
+    {
+      "name": "mcp",
+      "description": "Start the Lin MCP server over stdio or loopback Streamable HTTP (`--codemode` or full tools)",
+      "options": [
+        {
+          "name": "codemode",
+          "aliases": [
+            "no-codemode"
+          ],
+          "description": "Expose 2-tool Code Mode surface (`lin_code_search` + `lin_code_execute`)",
+          "required": false,
+          "arity": {
+            "min": 0,
+            "max": 1
+          },
+          "acceptedTypes": [
+            "boolean"
+          ]
+        },
+        {
+          "name": "no-codemode",
+          "aliases": [
+            "no-no-codemode"
+          ],
+          "description": "Expose all 27 individual Lin MCP tools directly",
+          "required": false,
+          "arity": {
+            "min": 0,
+            "max": 1
+          },
+          "acceptedTypes": [
+            "boolean"
+          ]
+        },
+        {
+          "name": "http",
+          "description": "Bind loopback Streamable HTTP address (`127.0.0.1:port`)",
+          "required": false,
+          "arity": {
+            "min": 1,
+            "max": 1
+          },
+          "acceptedTypes": [
+            "string"
+          ]
+        },
+        {
+          "name": "http-port",
+          "description": "Bind loopback Streamable HTTP on `127.0.0.1:<port>`",
+          "required": false,
+          "arity": {
+            "min": 1,
+            "max": 1
+          },
+          "acceptedTypes": [
+            "integer"
+          ]
+        },
+        {
+          "name": "read-only",
+          "aliases": [
+            "no-read-only"
+          ],
+          "description": "Block all mutating tools and DML/DDL writes",
+          "required": false,
+          "arity": {
+            "min": 0,
+            "max": 1
+          },
+          "acceptedTypes": [
+            "boolean"
+          ]
+        },
+        {
+          "name": "empty",
+          "aliases": [
+            "no-empty"
+          ],
+          "description": "Start with an empty in-memory catalog instead of fixture data when `--data` is omitted",
+          "required": false,
+          "arity": {
+            "min": 0,
+            "max": 1
+          },
+          "acceptedTypes": [
+            "boolean"
+          ]
+        },
+        {
+          "name": "page-size",
+          "description": "Cursor pagination page size for `*/list`",
+          "required": false,
+          "arity": {
+            "min": 1,
+            "max": 1
+          },
+          "acceptedTypes": [
+            "integer"
+          ]
+        }
+      ],
+      "examples": [
+        "lin --data .lin mcp --codemode",
+        "lin mcp --codemode --http-port 8788"
+      ],
+      "exitCodes": {
+        "0": "Success",
+        "1": "Tool, server, or operational error",
+        "2": "Compile-time LinQL error or invalid CLI usage",
+        "3": "Runtime execution or readiness error",
+        "4": "I/O, storage format, or checksum corruption error"
+      },
+      "interactive": true
+    },
+    {
+      "name": "opencli",
+      "aliases": [
+        "spec"
+      ],
+      "description": "Emit, write, or verify the OpenCLI 1.0.0-alpha.16 specification document",
+      "options": [
+        {
+          "name": "output",
+          "aliases": [
+            "o"
+          ],
+          "description": "Write generated opencli.json to path",
+          "required": false,
+          "arity": {
+            "min": 1,
+            "max": 1
+          },
+          "acceptedTypes": [
+            "string"
+          ]
+        },
+        {
+          "name": "check",
+          "description": "Verify existing opencli.json matches generated specification",
+          "required": false,
+          "arity": {
+            "min": 1,
+            "max": 1
+          },
+          "acceptedTypes": [
+            "string"
+          ]
+        },
+        {
+          "name": "compact",
+          "aliases": [
+            "no-compact"
+          ],
+          "description": "Emit compact single-line JSON",
+          "required": false,
+          "arity": {
+            "min": 0,
+            "max": 1
+          },
+          "acceptedTypes": [
+            "boolean"
+          ]
+        }
+      ],
+      "examples": [
+        "lin opencli -o integrations/opencli/opencli.json",
+        "lin opencli --check integrations/opencli/opencli.json"
+      ],
+      "exitCodes": {
+        "0": "Success",
+        "1": "Tool, server, or operational error",
+        "2": "Compile-time LinQL error or invalid CLI usage",
+        "3": "Runtime execution or readiness error",
+        "4": "I/O, storage format, or checksum corruption error"
+      }
+    },
+    {
+      "name": "tools",
+      "description": "Progressive discovery over Lin MCP tools, domains, JSON schemas, and TypeScript `.d.ts` SDK",
+      "options": [
+        {
+          "name": "domain",
+          "description": "Filter by tool domain",
+          "required": false,
+          "arity": {
+            "min": 1,
+            "max": 1
+          },
+          "acceptedTypes": [
+            "string"
+          ],
+          "choices": [
+            {
+              "value": "query"
+            },
+            {
+              "value": "dml"
+            },
+            {
+              "value": "search"
+            },
+            {
+              "value": "schema"
+            },
+            {
+              "value": "inspect"
+            },
+            {
+              "value": "ops"
+            }
+          ]
+        },
+        {
+          "name": "dts",
+          "aliases": [
+            "no-dts"
+          ],
+          "description": "Include compact TypeScript `.d.ts` SDK declarations",
+          "required": false,
+          "arity": {
+            "min": 0,
+            "max": 1
+          },
+          "acceptedTypes": [
+            "boolean"
+          ]
+        },
+        {
+          "name": "linql",
+          "aliases": [
+            "no-linql"
+          ],
+          "description": "Include zero-subprocess LinQL & Pipeline Code Mode reference",
+          "required": false,
+          "arity": {
+            "min": 0,
+            "max": 1
+          },
+          "acceptedTypes": [
+            "boolean"
+          ]
+        },
+        {
+          "name": "schemas",
+          "aliases": [
+            "no-schemas"
+          ],
+          "description": "Include full JSON input/output schemas",
+          "required": false,
+          "arity": {
+            "min": 0,
+            "max": 1
+          },
+          "acceptedTypes": [
+            "boolean"
+          ]
+        },
+        {
+          "name": "read-only",
+          "aliases": [
+            "no-read-only"
+          ],
+          "description": "Return only read-only tools",
+          "required": false,
+          "arity": {
+            "min": 0,
+            "max": 1
+          },
+          "acceptedTypes": [
+            "boolean"
+          ]
+        },
+        {
+          "name": "limit",
+          "description": "Maximum tools returned (1..=100)",
+          "required": false,
+          "arity": {
+            "min": 1,
+            "max": 1
+          },
+          "acceptedTypes": [
+            "integer"
+          ]
+        },
+        {
+          "name": "compact",
+          "aliases": [
+            "no-compact"
+          ],
+          "description": "Emit single-line compact JSON",
+          "required": false,
+          "arity": {
+            "min": 0,
+            "max": 1
+          },
+          "acceptedTypes": [
+            "boolean"
+          ]
+        }
+      ],
+      "arguments": [
+        {
+          "name": "query",
+          "description": "Optional keyword filter",
+          "required": false,
+          "ordinal": 0,
+          "arity": {
+            "min": 0,
+            "max": 1
+          },
+          "acceptedTypes": [
+            "string"
+          ]
+        }
+      ],
+      "examples": [
+        "lin tools search --dts",
+        "lin tools --domain schema --schemas"
+      ],
+      "exitCodes": {
+        "0": "Success",
+        "1": "Tool, server, or operational error",
+        "2": "Compile-time LinQL error or invalid CLI usage",
+        "3": "Runtime execution or readiness error",
+        "4": "I/O, storage format, or checksum corruption error"
+      }
+    },
+    {
+      "name": "call",
+      "description": "Invoke any Lin MCP tool directly in-process with `--args`, `--args-file`, or dot-path `--set` (`@file`, `@json:file`, `@base64:file`)",
+      "options": [
+        {
+          "name": "args",
+          "aliases": [
+            "a"
+          ],
+          "description": "Inline JSON object of tool arguments",
+          "required": false,
+          "arity": {
+            "min": 1,
+            "max": 1
+          },
+          "acceptedTypes": [
+            "string"
+          ]
+        },
+        {
+          "name": "args-file",
+          "description": "Path to JSON file containing tool arguments",
+          "required": false,
+          "arity": {
+            "min": 1,
+            "max": 1
+          },
+          "acceptedTypes": [
+            "string"
+          ]
+        },
+        {
+          "name": "set",
+          "aliases": [
+            "s"
+          ],
+          "description": "Repeatable dot-path assignment `key.sub=value`",
+          "required": false,
+          "arity": {
+            "min": 1,
+            "max": 1
+          },
+          "acceptedTypes": [
+            "string"
+          ]
+        },
+        {
+          "name": "output",
+          "aliases": [
+            "o"
+          ],
+          "description": "Save first returned binary attachment to disk",
+          "required": false,
+          "arity": {
+            "min": 1,
+            "max": 1
+          },
+          "acceptedTypes": [
+            "string"
+          ]
+        },
+        {
+          "name": "read-only",
+          "aliases": [
+            "no-read-only"
+          ],
+          "description": "Open database in read-only mode",
+          "required": false,
+          "arity": {
+            "min": 0,
+            "max": 1
+          },
+          "acceptedTypes": [
+            "boolean"
+          ]
+        },
+        {
+          "name": "empty",
+          "aliases": [
+            "no-empty"
+          ],
+          "description": "Use empty database when `--data` is omitted",
+          "required": false,
+          "arity": {
+            "min": 0,
+            "max": 1
+          },
+          "acceptedTypes": [
+            "boolean"
+          ]
+        },
+        {
+          "name": "compact",
+          "aliases": [
+            "no-compact"
+          ],
+          "description": "Emit single-line compact JSON",
+          "required": false,
+          "arity": {
+            "min": 0,
+            "max": 1
+          },
+          "acceptedTypes": [
+            "boolean"
+          ]
+        }
+      ],
+      "arguments": [
+        {
+          "name": "tool",
+          "description": "Registered MCP tool name (e.g. `lin_query`, `lin_catalog`, `lin_search`)",
+          "required": true,
+          "ordinal": 0,
+          "arity": {
+            "min": 1,
+            "max": 1
+          },
+          "acceptedTypes": [
+            "string"
+          ]
+        }
+      ],
+      "examples": [
+        "lin call lin_stats",
+        "lin --data .lin call lin_query --set 'query=docs | take 3'"
+      ],
+      "exitCodes": {
+        "0": "Success",
+        "1": "Tool, server, or operational error",
+        "2": "Compile-time LinQL error or invalid CLI usage",
+        "3": "Runtime execution or readiness error",
+        "4": "I/O, storage format, or checksum corruption error"
+      }
+    },
+    {
+      "name": "codemode",
+      "aliases": [
+        "exec"
+      ],
+      "description": "Execute a sandboxed Code Mode script (async TypeScript/JS, in-process `linql`, or JSON `pipeline`) chaining multiple Lin operations",
+      "options": [
+        {
+          "name": "eval",
+          "aliases": [
+            "e"
+          ],
+          "description": "Inline TypeScript/JS, LinQL, or JSON pipeline source",
+          "required": false,
+          "arity": {
+            "min": 1,
+            "max": 1
+          },
+          "acceptedTypes": [
+            "string"
+          ]
+        },
+        {
+          "name": "file",
+          "aliases": [
+            "f"
+          ],
+          "description": "Path to `.ts`, `.js`, `.linql`, or `.json` script file",
+          "required": false,
+          "arity": {
+            "min": 1,
+            "max": 1
+          },
+          "acceptedTypes": [
+            "string"
+          ]
+        },
+        {
+          "name": "lang",
+          "description": "Execution language",
+          "required": false,
+          "arity": {
+            "min": 1,
+            "max": 1
+          },
+          "acceptedTypes": [
+            "string"
+          ],
+          "choices": [
+            {
+              "value": "auto"
+            },
+            {
+              "value": "typescript"
+            },
+            {
+              "value": "javascript"
+            },
+            {
+              "value": "linql"
+            },
+            {
+              "value": "pipeline"
+            }
+          ]
+        },
+        {
+          "name": "input",
+          "aliases": [
+            "i"
+          ],
+          "description": "JSON object exposed as `input` / `:param` bindings",
+          "required": false,
+          "arity": {
+            "min": 1,
+            "max": 1
+          },
+          "acceptedTypes": [
+            "string"
+          ]
+        },
+        {
+          "name": "read-only",
+          "aliases": [
+            "no-read-only"
+          ],
+          "description": "Block all mutating tools, DML/DDL, and stash writes",
+          "required": false,
+          "arity": {
+            "min": 0,
+            "max": 1
+          },
+          "acceptedTypes": [
+            "boolean"
+          ]
+        },
+        {
+          "name": "empty",
+          "aliases": [
+            "no-empty"
+          ],
+          "description": "Use empty database when `--data` is omitted",
+          "required": false,
+          "arity": {
+            "min": 0,
+            "max": 1
+          },
+          "acceptedTypes": [
+            "boolean"
+          ]
+        },
+        {
+          "name": "timeout-ms",
+          "description": "Execution wall-clock timeout in milliseconds",
+          "required": false,
+          "arity": {
+            "min": 1,
+            "max": 1
+          },
+          "acceptedTypes": [
+            "integer"
+          ]
+        },
+        {
+          "name": "max-calls",
+          "description": "Maximum backend tool calls allowed",
+          "required": false,
+          "arity": {
+            "min": 1,
+            "max": 1
+          },
+          "acceptedTypes": [
+            "integer"
+          ]
+        },
+        {
+          "name": "compact",
+          "aliases": [
+            "no-compact"
+          ],
+          "description": "Emit single-line compact JSON",
+          "required": false,
+          "arity": {
+            "min": 0,
+            "max": 1
+          },
+          "acceptedTypes": [
+            "boolean"
+          ]
+        }
+      ],
+      "examples": [
+        "lin codemode -e 'const s = await tools.lin_stats(); const top = await lin.query(\"docs | take 2\"); return { gen: s.gen, n: top.returned_rows };'",
+        "lin codemode --lang linql --input '{\"w\":\"rag\"}' -e 'docs | wing == :w | { id, title } | take 3'"
+      ],
+      "exitCodes": {
+        "0": "Success",
+        "1": "Tool, server, or operational error",
+        "2": "Compile-time LinQL error or invalid CLI usage",
+        "3": "Runtime execution or readiness error",
+        "4": "I/O, storage format, or checksum corruption error"
+      }
+    },
+    {
+      "name": "import",
+      "description": "Stream-import JSONL or CSV rows into a collection",
+      "options": [
+        {
+          "name": "collection",
+          "aliases": [
+            "c"
+          ],
+          "description": "Target collection name",
+          "required": true,
+          "arity": {
+            "min": 1,
+            "max": 1
+          },
+          "acceptedTypes": [
+            "string"
+          ]
+        },
+        {
+          "name": "format",
+          "description": "Input format",
+          "required": false,
+          "arity": {
+            "min": 1,
+            "max": 1
+          },
+          "acceptedTypes": [
+            "string"
+          ],
+          "choices": [
+            {
+              "value": "jsonl"
+            },
+            {
+              "value": "csv"
+            }
+          ]
+        },
+        {
+          "name": "file",
+          "aliases": [
+            "in"
+          ],
+          "description": "Input file path (omit for stdin)",
+          "required": false,
+          "arity": {
+            "min": 1,
+            "max": 1
+          },
+          "acceptedTypes": [
+            "string"
+          ]
+        },
+        {
+          "name": "reject-file",
+          "description": "Path to write rejected rows",
+          "required": false,
+          "arity": {
+            "min": 1,
+            "max": 1
+          },
+          "acceptedTypes": [
+            "string"
+          ]
+        },
+        {
+          "name": "batch-size",
+          "description": "Rows per commit batch",
+          "required": false,
+          "arity": {
+            "min": 1,
+            "max": 1
+          },
+          "acceptedTypes": [
+            "integer"
+          ]
+        }
+      ],
+      "exitCodes": {
+        "0": "Success",
+        "1": "Tool, server, or operational error",
+        "2": "Compile-time LinQL error or invalid CLI usage",
+        "3": "Runtime execution or readiness error",
+        "4": "I/O, storage format, or checksum corruption error"
+      }
+    },
+    {
+      "name": "export",
+      "description": "Stream-export query results to JSONL or CSV",
+      "options": [
+        {
+          "name": "query",
+          "aliases": [
+            "q"
+          ],
+          "description": "LinQL query to export",
+          "required": true,
+          "arity": {
+            "min": 1,
+            "max": 1
+          },
+          "acceptedTypes": [
+            "string"
+          ]
+        },
+        {
+          "name": "format",
+          "description": "Export format",
+          "required": false,
+          "arity": {
+            "min": 1,
+            "max": 1
+          },
+          "acceptedTypes": [
+            "string"
+          ],
+          "choices": [
+            {
+              "value": "jsonl"
+            },
+            {
+              "value": "csv"
+            }
+          ]
+        },
+        {
+          "name": "out",
+          "aliases": [
+            "o"
+          ],
+          "description": "Output file path (omit for stdout)",
+          "required": false,
+          "arity": {
+            "min": 1,
+            "max": 1
+          },
+          "acceptedTypes": [
+            "string"
+          ]
+        }
+      ],
+      "exitCodes": {
+        "0": "Success",
+        "1": "Tool, server, or operational error",
+        "2": "Compile-time LinQL error or invalid CLI usage",
+        "3": "Runtime execution or readiness error",
+        "4": "I/O, storage format, or checksum corruption error"
+      }
+    },
+    {
+      "name": "inspect",
+      "description": "Non-mutating inspection of `storage`, `wal`, `indexes`, or `locks`",
+      "arguments": [
+        {
+          "name": "target",
+          "description": "`storage` | `wal` | `indexes` | `locks`",
+          "required": true,
+          "ordinal": 0,
+          "arity": {
+            "min": 1,
+            "max": 1
+          },
+          "acceptedTypes": [
+            "string"
+          ]
+        }
+      ],
+      "exitCodes": {
+        "0": "Success",
+        "1": "Tool, server, or operational error",
+        "2": "Compile-time LinQL error or invalid CLI usage",
+        "3": "Runtime execution or readiness error",
+        "4": "I/O, storage format, or checksum corruption error"
+      }
+    },
+    {
+      "name": "health",
+      "description": "Report database health JSON",
+      "exitCodes": {
+        "0": "Success",
+        "1": "Tool, server, or operational error",
+        "2": "Compile-time LinQL error or invalid CLI usage",
+        "3": "Runtime execution or readiness error",
+        "4": "I/O, storage format, or checksum corruption error"
+      }
+    },
+    {
+      "name": "readiness",
+      "description": "Report database readiness JSON",
+      "exitCodes": {
+        "0": "Success",
+        "1": "Tool, server, or operational error",
+        "2": "Compile-time LinQL error or invalid CLI usage",
+        "3": "Runtime execution or readiness error",
+        "4": "I/O, storage format, or checksum corruption error"
+      }
+    },
+    {
+      "name": "stats",
+      "description": "Show database counters and generation",
+      "exitCodes": {
+        "0": "Success",
+        "1": "Tool, server, or operational error",
+        "2": "Compile-time LinQL error or invalid CLI usage",
+        "3": "Runtime execution or readiness error",
+        "4": "I/O, storage format, or checksum corruption error"
+      }
+    },
+    {
+      "name": "backup",
+      "description": "Export, import, or verify portable `LIN\\x04` backups",
+      "arguments": [
+        {
+          "name": "action",
+          "description": "`export` | `import` | `verify`",
+          "required": true,
+          "ordinal": 0,
+          "arity": {
+            "min": 1,
+            "max": 1
+          },
+          "acceptedTypes": [
+            "string"
+          ]
+        },
+        {
+          "name": "path",
+          "description": "Backup file path",
+          "required": true,
+          "ordinal": 1,
+          "arity": {
+            "min": 1,
+            "max": 1
+          },
+          "acceptedTypes": [
+            "string"
+          ]
+        }
+      ],
+      "exitCodes": {
+        "0": "Success",
+        "1": "Tool, server, or operational error",
+        "2": "Compile-time LinQL error or invalid CLI usage",
+        "3": "Runtime execution or readiness error",
+        "4": "I/O, storage format, or checksum corruption error"
+      }
+    },
+    {
+      "name": "serve",
+      "description": "Start networked TCP/TLS primary/replica `LinServer`",
+      "options": [
+        {
+          "name": "listen",
+          "description": "Bind `HOST:PORT`",
+          "required": false,
+          "arity": {
+            "min": 1,
+            "max": 1
+          },
+          "acceptedTypes": [
+            "string"
+          ]
+        },
+        {
+          "name": "token",
+          "description": "Shared bearer token",
+          "required": false,
+          "arity": {
+            "min": 1,
+            "max": 1
+          },
+          "acceptedTypes": [
+            "string"
+          ]
+        },
+        {
+          "name": "primary",
+          "description": "Upstream primary `HOST:PORT` for replica mode",
+          "required": false,
+          "arity": {
+            "min": 1,
+            "max": 1
+          },
+          "acceptedTypes": [
+            "string"
+          ]
+        }
+      ],
+      "exitCodes": {
+        "0": "Success",
+        "1": "Tool, server, or operational error",
+        "2": "Compile-time LinQL error or invalid CLI usage",
+        "3": "Runtime execution or readiness error",
+        "4": "I/O, storage format, or checksum corruption error"
+      },
+      "interactive": true
+    },
+    {
+      "name": "client",
+      "description": "Execute LinQL against a remote `LinServer` or replica pool",
+      "options": [
+        {
+          "name": "connect",
+          "description": "Primary `HOST:PORT`",
+          "required": true,
+          "arity": {
+            "min": 1,
+            "max": 1
+          },
+          "acceptedTypes": [
+            "string"
+          ]
+        },
+        {
+          "name": "consistency",
+          "description": "Read consistency",
+          "required": false,
+          "arity": {
+            "min": 1,
+            "max": 1
+          },
+          "acceptedTypes": [
+            "string"
+          ],
+          "choices": [
+            {
+              "value": "weak"
+            },
+            {
+              "value": "session"
+            },
+            {
+              "value": "strong"
+            }
+          ]
+        }
+      ],
+      "exitCodes": {
+        "0": "Success",
+        "1": "Tool, server, or operational error",
+        "2": "Compile-time LinQL error or invalid CLI usage",
+        "3": "Runtime execution or readiness error",
+        "4": "I/O, storage format, or checksum corruption error"
+      }
+    },
+    {
+      "name": "shard",
+      "description": "Route distributed LinQL queries or DML across `ShardedCluster` nodes",
+      "options": [
+        {
+          "name": "shards",
+          "description": "Comma-separated `H1:P1,H2:P2` shard endpoints",
+          "required": true,
+          "arity": {
+            "min": 1,
+            "max": 1
+          },
+          "acceptedTypes": [
+            "string"
+          ]
+        },
+        {
+          "name": "strategy",
+          "description": "Sharding hash strategy",
+          "required": false,
+          "arity": {
+            "min": 1,
+            "max": 1
+          },
+          "acceptedTypes": [
+            "string"
+          ],
+          "choices": [
+            {
+              "value": "jump"
+            },
+            {
+              "value": "mod"
+            }
+          ]
+        }
+      ],
+      "exitCodes": {
+        "0": "Success",
+        "1": "Tool, server, or operational error",
+        "2": "Compile-time LinQL error or invalid CLI usage",
+        "3": "Runtime execution or readiness error",
+        "4": "I/O, storage format, or checksum corruption error"
+      }
+    },
+    {
+      "name": "remote",
+      "description": "Push, pull, hydrate, or evict cold segments in `fs://` or `s3://` Object Storage",
+      "options": [
+        {
+          "name": "store",
+          "description": "`fs://<dir>` or `s3://<bucket>[/<prefix>]`",
+          "required": true,
+          "arity": {
+            "min": 1,
+            "max": 1
+          },
+          "acceptedTypes": [
+            "string"
+          ]
+        }
+      ],
+      "arguments": [
+        {
+          "name": "action",
+          "description": "`push` | `pull` | `hydrate` | `evict`",
+          "required": true,
+          "ordinal": 0,
+          "arity": {
+            "min": 1,
+            "max": 1
+          },
+          "acceptedTypes": [
+            "string"
+          ]
+        }
+      ],
+      "exitCodes": {
+        "0": "Success",
+        "1": "Tool, server, or operational error",
+        "2": "Compile-time LinQL error or invalid CLI usage",
+        "3": "Runtime execution or readiness error",
+        "4": "I/O, storage format, or checksum corruption error"
+      }
+    },
+    {
+      "name": "repl",
+      "description": "Start interactive multiline LinQL shell",
+      "options": [
+        {
+          "name": "format",
+          "description": "Output format",
+          "required": false,
+          "arity": {
+            "min": 1,
+            "max": 1
+          },
+          "acceptedTypes": [
+            "string"
+          ],
+          "choices": [
+            {
+              "value": "compact"
+            },
+            {
+              "value": "table"
+            },
+            {
+              "value": "json"
+            },
+            {
+              "value": "jsonl"
+            }
+          ]
+        }
+      ],
+      "exitCodes": {
+        "0": "Success",
+        "1": "Tool, server, or operational error",
+        "2": "Compile-time LinQL error or invalid CLI usage",
+        "3": "Runtime execution or readiness error",
+        "4": "I/O, storage format, or checksum corruption error"
+      },
+      "interactive": true
+    },
+    {
+      "name": "config",
+      "description": "Show effective runtime quotas and environment configuration (`lin config effective`)",
+      "arguments": [
+        {
+          "name": "subcommand",
+          "description": "`effective`",
+          "required": true,
+          "ordinal": 0,
+          "arity": {
+            "min": 1,
+            "max": 1
+          },
+          "acceptedTypes": [
+            "string"
+          ]
+        }
+      ],
+      "exitCodes": {
+        "0": "Success",
+        "1": "Tool, server, or operational error",
+        "2": "Compile-time LinQL error or invalid CLI usage",
+        "3": "Runtime execution or readiness error",
+        "4": "I/O, storage format, or checksum corruption error"
+      }
+    },
+    {
+      "name": "completions",
+      "description": "Generate shell completion scripts (`bash`, `zsh`, `fish`)",
+      "arguments": [
+        {
+          "name": "shell",
+          "description": "`bash` | `zsh` | `fish`",
+          "required": true,
+          "ordinal": 0,
+          "arity": {
+            "min": 1,
+            "max": 1
+          },
+          "acceptedTypes": [
+            "string"
+          ]
+        }
+      ],
+      "exitCodes": {
+        "0": "Success",
+        "1": "Tool, server, or operational error",
+        "2": "Compile-time LinQL error or invalid CLI usage",
+        "3": "Runtime execution or readiness error",
+        "4": "I/O, storage format, or checksum corruption error"
+      }
+    },
+    {
+      "name": "version",
+      "description": "Print crate version or full build/codec capabilities JSON",
+      "options": [
+        {
+          "name": "capabilities",
+          "aliases": [
+            "no-capabilities"
+          ],
+          "description": "Emit JSON build features and codec matrix",
+          "required": false,
+          "arity": {
+            "min": 0,
+            "max": 1
+          },
+          "acceptedTypes": [
+            "boolean"
+          ]
+        }
+      ],
+      "exitCodes": {
+        "0": "Success",
+        "1": "Tool, server, or operational error",
+        "2": "Compile-time LinQL error or invalid CLI usage",
+        "3": "Runtime execution or readiness error",
+        "4": "I/O, storage format, or checksum corruption error"
+      }
+    },
+    {
+      "name": "rpc",
+      "description": "Schema-typed domain commands generated 1:1 from Lin MCP `ToolDef` JSON Schemas",
+      "commands": [
+        {
+          "name": "dml",
+          "description": "Generated `dml` MCP tool wrappers",
+          "commands": [
+            {
+              "name": "execute",
+              "aliases": [
+                "lin_execute"
+              ],
+              "description": "Execute any LinQL statement or semicolon-separated program (DML `insert`/`update`/`delete`/`append`, DDL `col`/`index`/`rel`/`constraint`, or queries) and return rows, affected count, and new generation.",
+              "options": [
+                {
+                  "name": "params",
+                  "description": "Optional named parameter bindings.",
+                  "required": false,
+                  "arity": {
+                    "min": 1,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "json"
+                  ],
+                  "metadata": {
+                    "jsonField": "params"
+                  }
+                },
+                {
+                  "name": "returning",
+                  "aliases": [
+                    "no-returning"
+                  ],
+                  "description": "When true on single DML mutations, return pre-mutation `old_rows` and post-mutation `new_rows`.",
+                  "required": false,
+                  "arity": {
+                    "min": 0,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "boolean"
+                  ],
+                  "metadata": {
+                    "default": false,
+                    "jsonField": "returning"
+                  }
+                },
+                {
+                  "name": "statement",
+                  "description": "LinQL statement or semicolon-separated program.",
+                  "required": true,
+                  "arity": {
+                    "min": 1,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "string"
+                  ],
+                  "metadata": {
+                    "jsonField": "statement"
+                  }
+                }
+              ],
+              "examples": [
+                "lin call lin_execute"
+              ],
+              "metadata": {
+                "domain": "dml",
+                "idempotentHint": false,
+                "mcpTool": "lin_execute",
+                "readOnlyHint": false
+              }
+            },
+            {
+              "name": "insert-rows",
+              "aliases": [
+                "lin_insert_rows"
+              ],
+              "description": "Bulk-insert structured JSON row objects into a Lin collection using typed catalog validation and single-commit WAL group batching.",
+              "options": [
+                {
+                  "name": "collection",
+                  "description": "Target collection name (e.g. `docs`, `orders`, `users`, or custom catalog collection).",
+                  "required": true,
+                  "arity": {
+                    "min": 1,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "string"
+                  ],
+                  "metadata": {
+                    "jsonField": "collection"
+                  }
+                },
+                {
+                  "name": "rows",
+                  "description": "Array of row objects mapping field names to JSON values.",
+                  "required": true,
+                  "arity": {
+                    "min": 1,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "json"
+                  ],
+                  "metadata": {
+                    "jsonField": "rows"
+                  }
+                }
+              ],
+              "examples": [
+                "lin call lin_insert_rows"
+              ],
+              "metadata": {
+                "domain": "dml",
+                "idempotentHint": false,
+                "mcpTool": "lin_insert_rows",
+                "readOnlyHint": false
+              }
+            },
+            {
+              "name": "transaction",
+              "aliases": [
+                "lin_transaction"
+              ],
+              "description": "Execute an array of LinQL statements inside an atomic all-or-nothing transaction (`Db::transaction`), rolling back all catalog, index, FTS, and row changes on error or `dry_run: true`.",
+              "options": [
+                {
+                  "name": "dry-run",
+                  "aliases": [
+                    "no-dry-run"
+                  ],
+                  "description": "Execute and validate every statement, capture receipts, then roll back before committing.",
+                  "required": false,
+                  "arity": {
+                    "min": 0,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "boolean"
+                  ],
+                  "metadata": {
+                    "default": false,
+                    "jsonField": "dry_run"
+                  }
+                },
+                {
+                  "name": "statements",
+                  "description": "Ordered list of LinQL statements executed atomically.",
+                  "required": true,
+                  "arity": {
+                    "min": 1,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "json"
+                  ],
+                  "metadata": {
+                    "jsonField": "statements"
+                  }
+                }
+              ],
+              "examples": [
+                "lin call lin_transaction"
+              ],
+              "metadata": {
+                "domain": "dml",
+                "idempotentHint": false,
+                "mcpTool": "lin_transaction",
+                "readOnlyHint": false
+              }
+            }
+          ]
+        },
+        {
+          "name": "inspect",
+          "description": "Generated `inspect` MCP tool wrappers",
+          "commands": [
+            {
+              "name": "health",
+              "aliases": [
+                "lin_health"
+              ],
+              "description": "Report database health, readiness, durable lock status, and crash-recovery dry-run state.",
+              "examples": [
+                "lin call lin_health"
+              ],
+              "metadata": {
+                "domain": "inspect",
+                "idempotentHint": true,
+                "mcpTool": "lin_health",
+                "readOnlyHint": true
+              }
+            },
+            {
+              "name": "inspect-storage",
+              "aliases": [
+                "lin_inspect_storage"
+              ],
+              "description": "Non-mutating inspection of a durable Lin data directory (`head`, `snapshot` `LIN\\x04`+`LCRC`, `log` WAL frames, and crash-recovery dry-run plan).",
+              "options": [
+                {
+                  "name": "dir",
+                  "description": "Optional explicit data directory path (defaults to active durable data_dir).",
+                  "required": false,
+                  "arity": {
+                    "min": 1,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "string"
+                  ],
+                  "metadata": {
+                    "jsonField": "dir"
+                  }
+                }
+              ],
+              "examples": [
+                "lin call lin_inspect_storage"
+              ],
+              "metadata": {
+                "domain": "inspect",
+                "idempotentHint": true,
+                "mcpTool": "lin_inspect_storage",
+                "readOnlyHint": true
+              }
+            },
+            {
+              "name": "inspect-wal",
+              "aliases": [
+                "lin_inspect_wal"
+              ],
+              "description": "Non-mutating byte-level inspection of a durable WAL file (`log`), reporting frame codecs, generations, byte offsets, and CRC32C validity.",
+              "options": [
+                {
+                  "name": "max-frames",
+                  "description": "Maximum frame entries to include.",
+                  "required": false,
+                  "arity": {
+                    "min": 1,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "integer"
+                  ],
+                  "metadata": {
+                    "default": 200,
+                    "jsonField": "max_frames"
+                  }
+                },
+                {
+                  "name": "path",
+                  "description": "Optional explicit WAL file path (defaults to `<data_dir>/log` when durable).",
+                  "required": false,
+                  "arity": {
+                    "min": 1,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "string"
+                  ],
+                  "metadata": {
+                    "jsonField": "path"
+                  }
+                }
+              ],
+              "examples": [
+                "lin call lin_inspect_wal"
+              ],
+              "metadata": {
+                "domain": "inspect",
+                "idempotentHint": true,
+                "mcpTool": "lin_inspect_wal",
+                "readOnlyHint": true
+              }
+            },
+            {
+              "name": "stats",
+              "aliases": [
+                "lin_stats"
+              ],
+              "description": "Return database runtime statistics: generation `gen`, row/fact/edge counts, WAL bytes, reopen phase timings, quotas, sync mode, and cold-tier status.",
+              "examples": [
+                "lin call lin_stats"
+              ],
+              "metadata": {
+                "domain": "inspect",
+                "idempotentHint": true,
+                "mcpTool": "lin_stats",
+                "readOnlyHint": true
+              }
+            }
+          ]
+        },
+        {
+          "name": "ops",
+          "description": "Generated `ops` MCP tool wrappers",
+          "commands": [
+            {
+              "name": "backup-export",
+              "aliases": [
+                "lin_backup_export"
+              ],
+              "description": "Export a self-contained portable backup (`LIN\\x04` MessagePack + CRC32C) to a file path.",
+              "options": [
+                {
+                  "name": "path",
+                  "description": "Destination backup file path.",
+                  "required": true,
+                  "arity": {
+                    "min": 1,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "string"
+                  ],
+                  "metadata": {
+                    "jsonField": "path"
+                  }
+                }
+              ],
+              "examples": [
+                "lin call lin_backup_export"
+              ],
+              "metadata": {
+                "domain": "ops",
+                "idempotentHint": true,
+                "mcpTool": "lin_backup_export",
+                "readOnlyHint": false
+              }
+            },
+            {
+              "name": "backup-verify",
+              "aliases": [
+                "lin_backup_verify"
+              ],
+              "description": "Verify a portable backup file's magic header, MessagePack integrity, CRC32C checksum, generation, and collection counts without modifying the active database.",
+              "options": [
+                {
+                  "name": "path",
+                  "description": "Backup file path to verify.",
+                  "required": true,
+                  "arity": {
+                    "min": 1,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "string"
+                  ],
+                  "metadata": {
+                    "jsonField": "path"
+                  }
+                }
+              ],
+              "examples": [
+                "lin call lin_backup_verify"
+              ],
+              "metadata": {
+                "domain": "ops",
+                "idempotentHint": true,
+                "mcpTool": "lin_backup_verify",
+                "readOnlyHint": true
+              }
+            },
+            {
+              "name": "checkpoint",
+              "aliases": [
+                "lin_checkpoint"
+              ],
+              "description": "Force a durable snapshot checkpoint (`LIN\\x04` + `LCRC` trailer) and compact the write-ahead log.",
+              "examples": [
+                "lin call lin_checkpoint"
+              ],
+              "metadata": {
+                "domain": "ops",
+                "idempotentHint": true,
+                "mcpTool": "lin_checkpoint",
+                "readOnlyHint": false
+              }
+            },
+            {
+              "name": "cold-cluster",
+              "aliases": [
+                "lin_cold_cluster"
+              ],
+              "description": "Read, set, or clear the cold-tier zone-map clustering key for a collection (`--cold` durable mode).",
+              "options": [
+                {
+                  "name": "clear",
+                  "aliases": [
+                    "no-clear"
+                  ],
+                  "description": "Clear the active cluster key when true.",
+                  "required": false,
+                  "arity": {
+                    "min": 0,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "boolean"
+                  ],
+                  "metadata": {
+                    "default": false,
+                    "jsonField": "clear"
+                  }
+                },
+                {
+                  "name": "collection",
+                  "description": "Collection name.",
+                  "required": true,
+                  "arity": {
+                    "min": 1,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "string"
+                  ],
+                  "metadata": {
+                    "jsonField": "collection"
+                  }
+                },
+                {
+                  "name": "field",
+                  "description": "Field name to cluster cold segments by (omit to inspect current cluster key).",
+                  "required": false,
+                  "arity": {
+                    "min": 1,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "string"
+                  ],
+                  "metadata": {
+                    "jsonField": "field"
+                  }
+                }
+              ],
+              "examples": [
+                "lin call lin_cold_cluster"
+              ],
+              "metadata": {
+                "domain": "ops",
+                "idempotentHint": true,
+                "mcpTool": "lin_cold_cluster",
+                "readOnlyHint": false
+              }
+            },
+            {
+              "name": "cold-compact",
+              "aliases": [
+                "lin_cold_compact"
+              ],
+              "description": "Compact cold-tier `mmap` segments for a collection, rewriting sorted zone maps and pruning tombstones (`--cold` durable mode).",
+              "options": [
+                {
+                  "name": "collection",
+                  "description": "Collection name to compact.",
+                  "required": true,
+                  "arity": {
+                    "min": 1,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "string"
+                  ],
+                  "metadata": {
+                    "jsonField": "collection"
+                  }
+                }
+              ],
+              "examples": [
+                "lin call lin_cold_compact"
+              ],
+              "metadata": {
+                "domain": "ops",
+                "idempotentHint": true,
+                "mcpTool": "lin_cold_compact",
+                "readOnlyHint": false
+              }
+            },
+            {
+              "name": "export-rows",
+              "aliases": [
+                "lin_export_rows"
+              ],
+              "description": "Execute a read-only LinQL query and export results as JSONL or RFC-4180 CSV (returned inline or written to `path`).",
+              "options": [
+                {
+                  "name": "format",
+                  "description": "Target export format.",
+                  "required": true,
+                  "arity": {
+                    "min": 1,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "string"
+                  ],
+                  "choices": [
+                    {
+                      "value": "jsonl"
+                    },
+                    {
+                      "value": "csv"
+                    }
+                  ],
+                  "metadata": {
+                    "jsonField": "format"
+                  }
+                },
+                {
+                  "name": "path",
+                  "description": "Optional destination file path. When omitted, returns formatted text inline (bounded to 1 MiB).",
+                  "required": false,
+                  "arity": {
+                    "min": 1,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "string"
+                  ],
+                  "metadata": {
+                    "jsonField": "path"
+                  }
+                },
+                {
+                  "name": "query",
+                  "description": "Read-only LinQL query to export.",
+                  "required": true,
+                  "arity": {
+                    "min": 1,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "string"
+                  ],
+                  "metadata": {
+                    "jsonField": "query"
+                  }
+                }
+              ],
+              "examples": [
+                "lin call lin_export_rows"
+              ],
+              "metadata": {
+                "domain": "ops",
+                "idempotentHint": true,
+                "mcpTool": "lin_export_rows",
+                "readOnlyHint": true
+              }
+            },
+            {
+              "name": "import-rows",
+              "aliases": [
+                "lin_import_rows"
+              ],
+              "description": "Stream-import JSONL or RFC-4180 CSV data (from inline `content` or `path`) into a collection with bounded batch commits.",
+              "options": [
+                {
+                  "name": "batch-size",
+                  "description": "Rows per commit batch.",
+                  "required": false,
+                  "arity": {
+                    "min": 1,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "integer"
+                  ],
+                  "metadata": {
+                    "default": 1024,
+                    "jsonField": "batch_size"
+                  }
+                },
+                {
+                  "name": "collection",
+                  "description": "Target collection name.",
+                  "required": true,
+                  "arity": {
+                    "min": 1,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "string"
+                  ],
+                  "metadata": {
+                    "jsonField": "collection"
+                  }
+                },
+                {
+                  "name": "content",
+                  "description": "Inline JSONL or CSV text (used when `path` is omitted).",
+                  "required": false,
+                  "arity": {
+                    "min": 1,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "string"
+                  ],
+                  "metadata": {
+                    "jsonField": "content"
+                  }
+                },
+                {
+                  "name": "format",
+                  "description": "Input data format.",
+                  "required": true,
+                  "arity": {
+                    "min": 1,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "string"
+                  ],
+                  "choices": [
+                    {
+                      "value": "jsonl"
+                    },
+                    {
+                      "value": "csv"
+                    }
+                  ],
+                  "metadata": {
+                    "jsonField": "format"
+                  }
+                },
+                {
+                  "name": "path",
+                  "description": "Filesystem path to JSONL or CSV input file.",
+                  "required": false,
+                  "arity": {
+                    "min": 1,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "string"
+                  ],
+                  "metadata": {
+                    "jsonField": "path"
+                  }
+                }
+              ],
+              "examples": [
+                "lin call lin_import_rows"
+              ],
+              "metadata": {
+                "domain": "ops",
+                "idempotentHint": false,
+                "mcpTool": "lin_import_rows",
+                "readOnlyHint": false
+              }
+            }
+          ]
+        },
+        {
+          "name": "query",
+          "description": "Generated `query` MCP tool wrappers",
+          "commands": [
+            {
+              "name": "batch",
+              "aliases": [
+                "lin_batch"
+              ],
+              "description": "Execute a read-only LinQL analytical query over the vectorized columnar `RecordBatch` engine, returning column names, physical representations, null counts, and columnar values.",
+              "options": [
+                {
+                  "name": "max-rows",
+                  "description": "Maximum rows to serialize per column.",
+                  "required": false,
+                  "arity": {
+                    "min": 1,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "integer"
+                  ],
+                  "metadata": {
+                    "default": 1000,
+                    "jsonField": "max_rows"
+                  }
+                },
+                {
+                  "name": "query",
+                  "description": "Read-only analytical LinQL query.",
+                  "required": true,
+                  "arity": {
+                    "min": 1,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "string"
+                  ],
+                  "metadata": {
+                    "jsonField": "query"
+                  }
+                }
+              ],
+              "examples": [
+                "lin call lin_batch"
+              ],
+              "metadata": {
+                "domain": "query",
+                "idempotentHint": true,
+                "mcpTool": "lin_batch",
+                "readOnlyHint": true
+              }
+            },
+            {
+              "name": "check-syntax",
+              "aliases": [
+                "lin_check_syntax"
+              ],
+              "description": "Parse, typecheck, and inspect the static output schema and read/write classification of a LinQL statement or batch without executing it.",
+              "options": [
+                {
+                  "name": "source",
+                  "description": "LinQL statement or semicolon-separated program.",
+                  "required": true,
+                  "arity": {
+                    "min": 1,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "string"
+                  ],
+                  "metadata": {
+                    "jsonField": "source"
+                  }
+                }
+              ],
+              "examples": [
+                "lin call lin_check_syntax"
+              ],
+              "metadata": {
+                "domain": "query",
+                "idempotentHint": true,
+                "mcpTool": "lin_check_syntax",
+                "readOnlyHint": true
+              }
+            },
+            {
+              "name": "explain",
+              "aliases": [
+                "lin_explain"
+              ],
+              "description": "Compile and explain a LinQL query or statement plan as text, Mermaid flowchart, or Graphviz DOT without mutating the database.",
+              "options": [
+                {
+                  "name": "format",
+                  "description": "Plan output format.",
+                  "required": false,
+                  "arity": {
+                    "min": 1,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "string"
+                  ],
+                  "choices": [
+                    {
+                      "value": "text"
+                    },
+                    {
+                      "value": "mermaid"
+                    },
+                    {
+                      "value": "dot"
+                    }
+                  ],
+                  "metadata": {
+                    "default": "text",
+                    "jsonField": "format"
+                  }
+                },
+                {
+                  "name": "query",
+                  "description": "LinQL query or statement to compile and explain.",
+                  "required": true,
+                  "arity": {
+                    "min": 1,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "string"
+                  ],
+                  "metadata": {
+                    "jsonField": "query"
+                  }
+                }
+              ],
+              "examples": [
+                "lin call lin_explain"
+              ],
+              "metadata": {
+                "domain": "query",
+                "idempotentHint": true,
+                "mcpTool": "lin_explain",
+                "readOnlyHint": true
+              }
+            },
+            {
+              "name": "query",
+              "aliases": [
+                "lin_query"
+              ],
+              "description": "Execute a read-only LinQL pipe query (with optional `:param` / `$param` bindings) and return projected rows, generation `gen`, and execution latency.",
+              "options": [
+                {
+                  "name": "explain",
+                  "aliases": [
+                    "no-explain"
+                  ],
+                  "description": "Include compiled query execution plan alongside rows.",
+                  "required": false,
+                  "arity": {
+                    "min": 0,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "boolean"
+                  ],
+                  "metadata": {
+                    "default": false,
+                    "jsonField": "explain"
+                  }
+                },
+                {
+                  "name": "limit",
+                  "description": "Maximum rows returned in JSON response.",
+                  "required": false,
+                  "arity": {
+                    "min": 1,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "integer"
+                  ],
+                  "metadata": {
+                    "default": 500,
+                    "jsonField": "limit"
+                  }
+                },
+                {
+                  "name": "params",
+                  "description": "Optional map of named parameter bindings (`:name` or `$name` in query).",
+                  "required": false,
+                  "arity": {
+                    "min": 1,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "json"
+                  ],
+                  "metadata": {
+                    "jsonField": "params"
+                  }
+                },
+                {
+                  "name": "query",
+                  "description": "Read-only LinQL pipe query (e.g. `docs | wing == \"rag\" | { id, title } | take 10`).",
+                  "required": true,
+                  "arity": {
+                    "min": 1,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "string"
+                  ],
+                  "metadata": {
+                    "jsonField": "query"
+                  }
+                }
+              ],
+              "examples": [
+                "lin call lin_query"
+              ],
+              "metadata": {
+                "domain": "query",
+                "idempotentHint": true,
+                "mcpTool": "lin_query",
+                "readOnlyHint": true
+              }
+            },
+            {
+              "name": "scalar",
+              "aliases": [
+                "lin_scalar"
+              ],
+              "description": "Evaluate a read-only LinQL scalar/aggregation query (`count`, `sum`, `avg`, `min`, `max`, or 1x1 projection) and return the single scalar value.",
+              "options": [
+                {
+                  "name": "params",
+                  "description": "Optional named parameter bindings.",
+                  "required": false,
+                  "arity": {
+                    "min": 1,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "json"
+                  ],
+                  "metadata": {
+                    "jsonField": "params"
+                  }
+                },
+                {
+                  "name": "query",
+                  "description": "Read-only LinQL query producing a single 1-row, 1-column scalar (e.g. `docs | count`).",
+                  "required": true,
+                  "arity": {
+                    "min": 1,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "string"
+                  ],
+                  "metadata": {
+                    "jsonField": "query"
+                  }
+                }
+              ],
+              "examples": [
+                "lin call lin_scalar"
+              ],
+              "metadata": {
+                "domain": "query",
+                "idempotentHint": true,
+                "mcpTool": "lin_scalar",
+                "readOnlyHint": true
+              }
+            }
+          ]
+        },
+        {
+          "name": "schema",
+          "description": "Generated `schema` MCP tool wrappers",
+          "commands": [
+            {
+              "name": "catalog",
+              "aliases": [
+                "lin_catalog"
+              ],
+              "description": "Introspect the full typed database catalog: schema hash, active embedder, collections, fields, scalar indexes, FTS fields, graph relations, and foreign keys.",
+              "examples": [
+                "lin call lin_catalog"
+              ],
+              "metadata": {
+                "domain": "schema",
+                "idempotentHint": true,
+                "mcpTool": "lin_catalog",
+                "readOnlyHint": true
+              }
+            },
+            {
+              "name": "collection-info",
+              "aliases": [
+                "lin_collection_info"
+              ],
+              "description": "Inspect detailed schema, field types, unique constraints, FTS configuration, indexes, cluster key, and optional sample rows for a single collection.",
+              "options": [
+                {
+                  "name": "collection",
+                  "description": "Collection name.",
+                  "required": true,
+                  "arity": {
+                    "min": 1,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "string"
+                  ],
+                  "metadata": {
+                    "jsonField": "collection"
+                  }
+                },
+                {
+                  "name": "sample-rows",
+                  "description": "Number of sample rows to include.",
+                  "required": false,
+                  "arity": {
+                    "min": 1,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "integer"
+                  ],
+                  "metadata": {
+                    "default": 5,
+                    "jsonField": "sample_rows"
+                  }
+                }
+              ],
+              "examples": [
+                "lin call lin_collection_info"
+              ],
+              "metadata": {
+                "domain": "schema",
+                "idempotentHint": true,
+                "mcpTool": "lin_collection_info",
+                "readOnlyHint": true
+              }
+            },
+            {
+              "name": "collections",
+              "aliases": [
+                "lin_collections"
+              ],
+              "description": "List all collections in the database with row counts, append-only mode, cold-tier cluster keys, FTS fields, and secondary index counts.",
+              "examples": [
+                "lin call lin_collections"
+              ],
+              "metadata": {
+                "domain": "schema",
+                "idempotentHint": true,
+                "mcpTool": "lin_collections",
+                "readOnlyHint": true
+              }
+            },
+            {
+              "name": "indexes",
+              "aliases": [
+                "lin_indexes"
+              ],
+              "description": "List all scalar B-tree indexes, unique indexes, partial indexes, and full-text search (FTS) configurations.",
+              "options": [
+                {
+                  "name": "collection",
+                  "description": "Optional collection name filter.",
+                  "required": false,
+                  "arity": {
+                    "min": 1,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "string"
+                  ],
+                  "metadata": {
+                    "jsonField": "collection"
+                  }
+                }
+              ],
+              "examples": [
+                "lin call lin_indexes"
+              ],
+              "metadata": {
+                "domain": "schema",
+                "idempotentHint": true,
+                "mcpTool": "lin_indexes",
+                "readOnlyHint": true
+              }
+            },
+            {
+              "name": "relations",
+              "aliases": [
+                "lin_relations"
+              ],
+              "description": "List all declared graph edge relations (`rel`), inverse relations, and relational foreign keys (`fk`).",
+              "examples": [
+                "lin call lin_relations"
+              ],
+              "metadata": {
+                "domain": "schema",
+                "idempotentHint": true,
+                "mcpTool": "lin_relations",
+                "readOnlyHint": true
+              }
+            }
+          ]
+        },
+        {
+          "name": "search",
+          "description": "Generated `search` MCP tool wrappers",
+          "commands": [
+            {
+              "name": "graph-edges",
+              "aliases": [
+                "lin_graph_edges"
+              ],
+              "description": "List stored graph edges (`from`, `rel`, `to`) filtered by relation, source vertex, or target vertex.",
+              "options": [
+                {
+                  "name": "from",
+                  "description": "Optional source vertex ID filter.",
+                  "required": false,
+                  "arity": {
+                    "min": 1,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "string"
+                  ],
+                  "metadata": {
+                    "jsonField": "from"
+                  }
+                },
+                {
+                  "name": "limit",
+                  "description": "Maximum edges to return.",
+                  "required": false,
+                  "arity": {
+                    "min": 1,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "integer"
+                  ],
+                  "metadata": {
+                    "default": 200,
+                    "jsonField": "limit"
+                  }
+                },
+                {
+                  "name": "rel",
+                  "description": "Optional relation name filter.",
+                  "required": false,
+                  "arity": {
+                    "min": 1,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "string"
+                  ],
+                  "metadata": {
+                    "jsonField": "rel"
+                  }
+                },
+                {
+                  "name": "to",
+                  "description": "Optional target vertex ID filter.",
+                  "required": false,
+                  "arity": {
+                    "min": 1,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "string"
+                  ],
+                  "metadata": {
+                    "jsonField": "to"
+                  }
+                }
+              ],
+              "examples": [
+                "lin call lin_graph_edges"
+              ],
+              "metadata": {
+                "domain": "search",
+                "idempotentHint": true,
+                "mcpTool": "lin_graph_edges",
+                "readOnlyHint": true
+              }
+            },
+            {
+              "name": "graph-hop",
+              "aliases": [
+                "lin_graph_hop"
+              ],
+              "description": "Traverse graph edges (`hop` depth `1..=6`, forward or reverse) starting from a seed document/vertex ID or filter predicate.",
+              "options": [
+                {
+                  "name": "collection",
+                  "description": "Starting vertex collection (defaults to `docs`).",
+                  "required": false,
+                  "arity": {
+                    "min": 1,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "string"
+                  ],
+                  "metadata": {
+                    "default": "docs",
+                    "jsonField": "collection"
+                  }
+                },
+                {
+                  "name": "depth",
+                  "description": "Maximum hop traversal depth.",
+                  "required": false,
+                  "arity": {
+                    "min": 1,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "integer"
+                  ],
+                  "metadata": {
+                    "default": 1,
+                    "jsonField": "depth"
+                  }
+                },
+                {
+                  "name": "fields",
+                  "description": "Optional projected fields on reached target rows.",
+                  "required": false,
+                  "arity": {
+                    "min": 1,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "json"
+                  ],
+                  "metadata": {
+                    "jsonField": "fields"
+                  }
+                },
+                {
+                  "name": "filter",
+                  "description": "Starting LinQL predicate when traversing from multiple seeds.",
+                  "required": false,
+                  "arity": {
+                    "min": 1,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "string"
+                  ],
+                  "metadata": {
+                    "jsonField": "filter"
+                  }
+                },
+                {
+                  "name": "limit",
+                  "description": "Maximum reached vertices to return.",
+                  "required": false,
+                  "arity": {
+                    "min": 1,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "integer"
+                  ],
+                  "metadata": {
+                    "default": 100,
+                    "jsonField": "limit"
+                  }
+                },
+                {
+                  "name": "rel",
+                  "description": "Edge relation name (e.g. `wikilink`, `cites`, `parent`).",
+                  "required": true,
+                  "arity": {
+                    "min": 1,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "string"
+                  ],
+                  "metadata": {
+                    "jsonField": "rel"
+                  }
+                },
+                {
+                  "name": "reverse",
+                  "aliases": [
+                    "no-reverse"
+                  ],
+                  "description": "Traverse incoming (`<-`) edges instead of outgoing (`->`).",
+                  "required": false,
+                  "arity": {
+                    "min": 0,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "boolean"
+                  ],
+                  "metadata": {
+                    "default": false,
+                    "jsonField": "reverse"
+                  }
+                },
+                {
+                  "name": "start-id",
+                  "description": "Exact starting `id` value (mutually optional with `filter`).",
+                  "required": false,
+                  "arity": {
+                    "min": 1,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "string"
+                  ],
+                  "metadata": {
+                    "jsonField": "start_id"
+                  }
+                }
+              ],
+              "examples": [
+                "lin call lin_graph_hop"
+              ],
+              "metadata": {
+                "domain": "search",
+                "idempotentHint": true,
+                "mcpTool": "lin_graph_hop",
+                "readOnlyHint": true
+              }
+            },
+            {
+              "name": "search",
+              "aliases": [
+                "lin_search"
+              ],
+              "description": "Run full-text BM25 (`lex`), cosine vector/HNSW (`vec`), or Reciprocal Rank Fusion (`hybrid`) search on a collection with optional LinQL filter and field projection.",
+              "options": [
+                {
+                  "name": "collection",
+                  "description": "Collection to search (defaults to `docs`).",
+                  "required": false,
+                  "arity": {
+                    "min": 1,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "string"
+                  ],
+                  "metadata": {
+                    "default": "docs",
+                    "jsonField": "collection"
+                  }
+                },
+                {
+                  "name": "fields",
+                  "description": "Optional list of fields to project.",
+                  "required": false,
+                  "arity": {
+                    "min": 1,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "json"
+                  ],
+                  "metadata": {
+                    "jsonField": "fields"
+                  }
+                },
+                {
+                  "name": "filter",
+                  "description": "Optional LinQL predicate filter applied before/with search (e.g. `wing == \"rag\"`).",
+                  "required": false,
+                  "arity": {
+                    "min": 1,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "string"
+                  ],
+                  "metadata": {
+                    "jsonField": "filter"
+                  }
+                },
+                {
+                  "name": "limit",
+                  "description": "Maximum top-ranked hits to return.",
+                  "required": false,
+                  "arity": {
+                    "min": 1,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "integer"
+                  ],
+                  "metadata": {
+                    "default": 10,
+                    "jsonField": "limit"
+                  }
+                },
+                {
+                  "name": "mode",
+                  "description": "Search ranking mode.",
+                  "required": false,
+                  "arity": {
+                    "min": 1,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "string"
+                  ],
+                  "choices": [
+                    {
+                      "value": "hybrid"
+                    },
+                    {
+                      "value": "lex"
+                    },
+                    {
+                      "value": "vec"
+                    }
+                  ],
+                  "metadata": {
+                    "default": "hybrid",
+                    "jsonField": "mode"
+                  }
+                },
+                {
+                  "name": "query",
+                  "description": "Search text query.",
+                  "required": true,
+                  "arity": {
+                    "min": 1,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "string"
+                  ],
+                  "metadata": {
+                    "jsonField": "query"
+                  }
+                }
+              ],
+              "examples": [
+                "lin call lin_search"
+              ],
+              "metadata": {
+                "domain": "search",
+                "idempotentHint": true,
+                "mcpTool": "lin_search",
+                "readOnlyHint": true
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "metadata": {
+    "codeModeSupported": true,
+    "mcpProtocolVersion": "2025-11-25",
+    "totalMcpTools": 27
+  }
+}
