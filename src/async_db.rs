@@ -661,7 +661,7 @@ impl AsyncDb {
                     g.r#gen(),
                     g.store.docs_epoch,
                     g.store.collections.len(),
-                    g.store.edges.len(),
+                    g.store.edges.epoch(),
                     g.store.facts_len(),
                 );
                 let (out, pending_sync) = defer_db_write_op(&mut g, &sync_group, op);
@@ -669,7 +669,7 @@ impl AsyncDb {
                     g.r#gen(),
                     g.store.docs_epoch,
                     g.store.collections.len(),
-                    g.store.edges.len(),
+                    g.store.edges.epoch(),
                     g.store.facts_len(),
                 );
                 if after != before || pending_sync.is_some() {

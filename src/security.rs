@@ -233,6 +233,40 @@ impl CapabilityPolicy {
         self
     }
 
+    /// Intersect two policies into the most restrictive combination (used by the network
+    /// server's per-token roles, where `self` is the operator-configured base policy and
+    /// `other` is the role-derived policy): `read_only` / `deny_unsafe_ops` are OR-ed,
+    /// `allow_network_models` is AND-ed, `allowed_import_root` keeps the base (`self`) root
+    /// when one is configured (the operator setting wins) and otherwise takes `other`'s,
+    /// and `per_collection` entries are merged — a collection present in both policies keeps
+    /// only the capabilities granted by both (bitwise AND via [`CollectionCapability::intersection`]).
+    pub fn intersect(&self, other: &Self) -> Self {
+        let mut per_collection: FxHashMap<String, CollectionCapability> =
+            FxHashMap::with_capacity_and_hasher(
+                self.per_collection.len().max(other.per_collection.len()),
+                Default::default(),
+            );
+        for (col, cap) in &self.per_collection {
+            per_collection.insert(col.clone(), *cap);
+        }
+        for (col, cap) in &other.per_collection {
+            per_collection
+                .entry(col.clone())
+                .and_modify(|existing| *existing = existing.intersection(*cap))
+                .or_insert(*cap);
+        }
+        Self {
+            read_only: self.read_only || other.read_only,
+            deny_unsafe_ops: self.deny_unsafe_ops || other.deny_unsafe_ops,
+            allow_network_models: self.allow_network_models && other.allow_network_models,
+            allowed_import_root: self
+                .allowed_import_root
+                .clone()
+                .or_else(|| other.allowed_import_root.clone()),
+            per_collection,
+        }
+    }
+
     /// Checks whether `stmt_kind` on optional `collection` is permitted by this policy (`LIN-1777`, `LIN-1778`, `LIN-1786`).
     pub fn check_stmt_allowed(
         &self,

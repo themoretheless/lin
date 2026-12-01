@@ -125,7 +125,7 @@ pub use cluster::{
 pub use server::{
     ClientOpts, Consistency, ExecutionReceipt, FollowerSyncOpts, LinServer, NodeRole,
     PullSyncPayload, ReplicaPoolClient, ReplicaStatus, ServerClient, ServerConfig, ServerHandle,
-    WorkloadGroup,
+    ServerRole, WorkloadGroup,
 };
 pub use ship::{
     LiveServeOpts, PullOpts, ShipPullResult, ShipPullStatus, ShipReplicaStatus, ShipWalHub,
@@ -163,7 +163,10 @@ pub use scalars::{
     FieldInternerStats, InternPolicy, InternResult, InternedSymbol, RowVersionMeta,
     RowVersionTable, ScalarKind, TypedFieldTable, UuidVal, cas_version,
 };
-pub use store::{Cell, InlineStr, Row, RowExt, RowShape, Store};
+pub use store::{
+    Cell, CsrGraph, DiskGraphSegment, Edge, EdgeList, GraphView, InlineStr, RelCsr, RelId, Row,
+    RowExt, RowShape, Store, Vid, VisitedBitset,
+};
 
 #[cfg(feature = "async")]
 pub use async_db::{AsyncDb, AsyncReadDb};

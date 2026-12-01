@@ -3,6 +3,7 @@
 pub mod checkpoint;
 pub mod columnar;
 pub mod edges;
+pub mod graph_csr;
 pub mod row;
 pub mod rowmap;
 pub mod value;
@@ -11,7 +12,8 @@ pub mod value;
 pub use crate::catalog::catalog_hash;
 pub(crate) use checkpoint::StoreOpenPhases;
 pub use columnar::DictColumn;
-pub use edges::Edge;
+pub use edges::{Edge, EdgeList};
+pub use graph_csr::{CsrGraph, DiskGraphSegment, GraphView, RelCsr, RelId, Vid, VisitedBitset};
 #[allow(unused_imports)]
 pub(crate) use value::{
     cell_arc_or_empty, empty_arc_str, intern_wing, shape_id, shape_id_title, take_general_rows,
@@ -302,7 +304,7 @@ pub struct Store {
     pub embed_id: String,
     pub next_id: u64,
     pub collections: rowmap::RowMap,
-    pub edges: Vec<Edge>,
+    pub edges: EdgeList,
     pub extra_collections: BTreeMap<String, ColSnap>,
     pub extra_rels: BTreeMap<String, RelSnap>,
     pub extra_indexes: BTreeMap<String, IndexSnap>,
@@ -321,12 +323,10 @@ pub struct Store {
     pub(crate) docs_by_uri: FxHashMap<Arc<str>, usize>,
     /// facts (s,p,o) → row index — O(1) append idempotency.
     pub(crate) facts_by_spo: FxHashMap<FactKey, usize>,
-    /// edge (rel,from,to) set — O(1) append/delete edge.
-    pub(crate) edge_keys: FxHashSet<(Arc<str>, Arc<str>, Arc<str>)>,
-    /// rel → from → target node keys (zero-alloc outgoing adjacency index).
-    pub(crate) edges_out: edges::AdjacencyMap,
-    /// rel → to → source node keys (zero-alloc incoming adjacency index).
-    pub(crate) edges_in: edges::AdjacencyMap,
+    /// O(1) Copy-on-Write dynamic edge set and forward/reverse adjacency index.
+    pub(crate) graph_adj: edges::GraphAdjIndex,
+    /// Optional zero-copy memory-mapped cold CSR+CSC graph segment (`LGRF\x01`).
+    pub(crate) cold_graph: Option<Arc<DiskGraphSegment>>,
 
     // Hot collection metadata — always accessed during scans
     /// Count of rows per collection for quick bounds checking
@@ -468,12 +468,14 @@ impl Store {
             })
             .clone();
 
+        let edges = EdgeList::new();
+        let init_graph_epoch = edges.epoch();
         Self {
             r#gen: 0,
             embed_id: embed_id.into(),
             next_id: 1,
             collections: rowmap::RowMap::from_arc(empty_cols),
-            edges: Vec::new(),
+            edges,
             extra_collections: BTreeMap::new(),
             extra_rels: BTreeMap::new(),
             extra_indexes: BTreeMap::new(),
@@ -487,9 +489,8 @@ impl Store {
             by_id: BTreeMap::new(),
             docs_by_uri: FxHashMap::default(),
             facts_by_spo: FxHashMap::default(),
-            edge_keys: FxHashSet::default(),
-            edges_out: FxHashMap::default(),
-            edges_in: FxHashMap::default(),
+            graph_adj: edges::GraphAdjIndex::empty_at(init_graph_epoch),
+            cold_graph: None,
             col_counts,
             docs_id: Vec::new(),
             docs_title: Vec::new(),
@@ -972,8 +973,7 @@ impl Store {
         if let Some(len) = self.overlay_savepoint_edges.take()
             && self.edges.len() > len
         {
-            self.edges.truncate(len);
-            self.rebuild_edge_keys();
+            self.rollback_edges_to(len);
         }
         let Some(d) = self.disk.as_mut() else {
             return;
@@ -1168,9 +1168,8 @@ impl Store {
             by_id: self.by_id.clone(),
             docs_by_uri: self.docs_by_uri.clone(),
             facts_by_spo: self.facts_by_spo.clone(),
-            edge_keys: self.edge_keys.clone(),
-            edges_out: self.edges_out.clone(),
-            edges_in: self.edges_in.clone(),
+            graph_adj: self.graph_adj.clone(),
+            cold_graph: self.cold_graph.clone(),
             col_counts: self.col_counts.clone(),
             docs_id: self.docs_id.clone(),
             docs_title: self.docs_title.clone(),
@@ -1441,7 +1440,7 @@ impl Store {
             Pack::AppendEdgesBulk { rel, from, to } => {
                 let n = rel.len().min(from.len()).min(to.len());
                 self.edges.reserve(n);
-                self.edge_keys.reserve(n);
+                self.graph_adj.reserve(n);
                 for i in 0..n {
                     let _ = self.append_edge_parts(&rel[i], &from[i], &to[i]);
                 }
@@ -1648,6 +1647,7 @@ impl Store {
             next_id: self.next_id,
             collections: self.collections.share_arc(),
             edges: self.edges.clone(),
+            cold_graph: self.cold_graph.clone(),
             extra_collections: self.extra_collections.clone(),
             extra_rels: self.extra_rels.clone(),
             extra_indexes: self.extra_indexes.clone(),
@@ -1676,12 +1676,14 @@ impl Store {
         for name in disk_names {
             self.promote_disk_col(&name);
         }
+        self.promote_cold_graph();
         MemBackup {
             r#gen: self.r#gen,
             embed_id: self.embed_id.clone(),
             next_id: self.next_id,
             collections: self.collections.share_arc(),
             edges: self.edges.clone(),
+            cold_graph: self.cold_graph.clone(),
             extra_collections: self.extra_collections.clone(),
             extra_rels: self.extra_rels.clone(),
             extra_indexes: self.extra_indexes.clone(),
@@ -1703,6 +1705,7 @@ impl Store {
         self.next_id = b.next_id;
         self.collections = rowmap::RowMap::from_arc(b.collections);
         self.edges = b.edges;
+        self.cold_graph = b.cold_graph;
         self.extra_collections = b.extra_collections;
         self.extra_rels = b.extra_rels;
         self.extra_indexes = b.extra_indexes;
@@ -1813,51 +1816,7 @@ impl Store {
         self.next_id = mark.next_id;
 
         // 1. O(delta) edge rollback
-        if self.edges.len() > mark.edge_len {
-            if self.edge_keys.len() == self.edges.len() {
-                for idx in (mark.edge_len..self.edges.len()).rev() {
-                    let e = &self.edges[idx];
-                    if let Some((rel_arc, out_by_node)) = self.edges_out.get_key_value(e.rel.as_str())
-                        && let Some((from_arc, _)) = out_by_node.get_key_value(e.from.as_str())
-                        && let Some((to_arc, _)) = self
-                            .edges_in
-                            .get(e.rel.as_str())
-                            .and_then(|m| m.get_key_value(e.to.as_str()))
-                    {
-                        let probe = std::mem::ManuallyDrop::new(unsafe {
-                            (
-                                std::ptr::read(rel_arc),
-                                std::ptr::read(from_arc),
-                                std::ptr::read(to_arc),
-                            )
-                        });
-                        self.edge_keys.remove(&*probe);
-                    }
-                    if let Some(by_node) = self.edges_out.get_mut(e.rel.as_str())
-                        && let Some(list) = by_node.get_mut(e.from.as_str())
-                    {
-                        if list.last().is_some_and(|x| x.as_ref() == e.to) {
-                            list.pop();
-                        } else {
-                            list.retain(|x| x.as_ref() != e.to);
-                        }
-                    }
-                    if let Some(by_node) = self.edges_in.get_mut(e.rel.as_str())
-                        && let Some(list) = by_node.get_mut(e.to.as_str())
-                    {
-                        if list.last().is_some_and(|x| x.as_ref() == e.from) {
-                            list.pop();
-                        } else {
-                            list.retain(|x| x.as_ref() != e.from);
-                        }
-                    }
-                }
-                self.edges.truncate(mark.edge_len);
-            } else {
-                self.edges.truncate(mark.edge_len);
-                self.rebuild_edge_keys();
-            }
-        }
+        self.rollback_edges_to(mark.edge_len);
 
         // 2. O(delta) facts rollback
         self.truncate_facts_to(mark.facts_len);
@@ -2154,7 +2113,7 @@ impl Store {
             excess * std::mem::size_of::<T>()
         }
 
-        freed = freed.saturating_add(shrink_vec(&mut self.edges));
+        freed = freed.saturating_add(self.edges.shrink_to_fit());
         freed = freed.saturating_add(shrink_vec(&mut self.docs_id));
         freed = freed.saturating_add(shrink_vec(&mut self.docs_title));
         freed = freed.saturating_add(shrink_vec(&mut self.orders_id));
@@ -2180,9 +2139,7 @@ impl Store {
         freed = freed.saturating_add(spo_ex * std::mem::size_of::<(FactKey, usize)>());
         self.facts_by_spo.shrink_to_fit();
 
-        self.edge_keys.shrink_to_fit();
-        self.edges_out.shrink_to_fit();
-        self.edges_in.shrink_to_fit();
+        self.graph_adj.shrink_to_fit();
         freed
     }
 
@@ -2718,7 +2675,6 @@ impl Store {
         self.by_id.retain(|k, _| self.collections.contains_key(k));
         self.docs_by_uri.clear();
         self.facts_by_spo.clear();
-        self.edge_keys.clear();
         let names: smallvec::SmallVec<[String; 4]> = self.collections.keys().cloned().collect();
         for name in &names {
             self.rebuild_row_maps_collection(name);
@@ -5046,7 +5002,8 @@ pub struct MemBackup {
     embed_id: String,
     next_id: u64,
     collections: Arc<BTreeMap<String, Vec<Row>>>,
-    edges: Vec<Edge>,
+    edges: EdgeList,
+    cold_graph: Option<Arc<DiskGraphSegment>>,
     extra_collections: BTreeMap<String, ColSnap>,
     extra_rels: BTreeMap<String, RelSnap>,
     extra_indexes: BTreeMap<String, IndexSnap>,

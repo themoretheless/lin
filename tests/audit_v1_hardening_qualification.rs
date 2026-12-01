@@ -1,5 +1,6 @@
 //! Comprehensive regression & qualification suite covering v1.0.x audit findings
-//! (`A-02`, `A-04`, `A-05`, `A-06`, `A-09`..`A-14`, `A-22`, `A-25`..`A-31`).
+//! (`A-02`, `A-04`, `A-05`, `A-06`, `A-09`..`A-14`, `A-22`, `A-25`..`A-31`) and
+//! post-1.0.0 re-audit regressions (`R-04`).
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -286,6 +287,53 @@ fn a04_capability_policy_runtime_enforcement_and_redaction() {
         let loop_err = policy.validate_sandboxed_path(&prev).unwrap_err();
         assert_eq!(loop_err.code(), ErrorCode::PermissionDenied);
     }
+}
+
+#[test]
+fn r04_capability_policy_enforced_on_typed_add_drop_constraint() {
+    // Regression for R-04: typed DDL entry points (`add_constraint` / `drop_constraint`)
+    // must honor the CapabilityPolicy exactly like the query-language DDL path.
+    let scoped_policy = || {
+        CapabilityPolicy::new()
+            .with_collection_capability("users", CollectionCapability::read_only())
+            .with_collection_capability("logs", CollectionCapability::all())
+    };
+
+    // `DbBuilder` seeds a demo `users` collection; declare only `logs` up front
+    // (the scoped policy would deny that DDL for `users`), then attach the policy.
+    let mut db = DbBuilder::new().build().unwrap();
+    db.execute("col logs { id: text }").unwrap();
+    db.set_capability_policy(Some(scoped_policy()));
+
+    // add_constraint denied on a collection whose capability lacks `ddl`.
+    let denied_add = db
+        .add_constraint(NamedConstraint::not_null("nn_users_id", "users", "id"))
+        .unwrap_err();
+    assert_eq!(denied_add.code(), ErrorCode::PermissionDenied);
+    // Denied add must not have registered the constraint in the catalog.
+    db.set_capability_policy(None);
+    assert_eq!(
+        db.drop_constraint("nn_users_id").unwrap_err().code(),
+        ErrorCode::NotFound
+    );
+    db.set_capability_policy(Some(scoped_policy()));
+
+    // Positive control: `ddl` granted on `logs` -> add + drop both succeed.
+    db.add_constraint(NamedConstraint::not_null("nn_logs_id", "logs", "id"))
+        .unwrap();
+    db.drop_constraint("nn_logs_id").unwrap();
+
+    // drop_constraint denied once a policy revoking `ddl` is attached, even for an
+    // already-registered constraint (check happens before catalog removal).
+    db.set_capability_policy(None);
+    db.add_constraint(NamedConstraint::not_null("nn_users_email", "users", "email"))
+        .unwrap();
+    db.set_capability_policy(Some(scoped_policy()));
+    let denied_drop = db.drop_constraint("nn_users_email").unwrap_err();
+    assert_eq!(denied_drop.code(), ErrorCode::PermissionDenied);
+    // Constraint survives the denied drop and can still be removed without the policy.
+    db.set_capability_policy(None);
+    db.drop_constraint("nn_users_email").unwrap();
 }
 
 #[test]

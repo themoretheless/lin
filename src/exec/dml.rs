@@ -390,7 +390,7 @@ impl Db {
                     0
                 };
                 self.store.edges.reserve(n);
-                self.store.edge_keys.reserve(n);
+                self.store.graph_adj.reserve(n);
                 let mut rows = if ctx.want_rows {
                     Vec::with_capacity(n)
                 } else {
@@ -1180,7 +1180,7 @@ impl Db {
             if !edges.is_empty() {
                 let from_id = row_text(&row, "id").unwrap_or("");
                 self.store.edges.reserve(edges.len());
-                self.store.edge_keys.reserve(edges.len());
+                self.store.graph_adj.reserve(edges.len());
                 for e in edges {
                     let to = match &e.target {
                         EdgeTarget::Page(uri) => self
@@ -1441,7 +1441,7 @@ impl Db {
         {
             let from_id = row_text(first, "id").unwrap_or("");
             self.store.edges.reserve(edges.len());
-            self.store.edge_keys.reserve(edges.len());
+            self.store.graph_adj.reserve(edges.len());
             for e in edges {
                 let to = match &e.target {
                     EdgeTarget::Page(uri) => self

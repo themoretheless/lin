@@ -649,20 +649,33 @@ impl Db {
                 seed_strs.push(key);
             }
         }
-        let edges: Vec<_> = self
-            .store
-            .edges
-            .iter()
-            .filter(|edge| edge.rel == relation)
-            .collect();
+        let csr = self.store.csr_graph_ref();
+        let canonical_edges: Vec<(&str, &str)> = match csr.rel_by_name(relation) {
+            Some(rc) => {
+                let mut pairs = Vec::with_capacity(rc.edge_count);
+                for u in 0..csr.num_vertices() as u32 {
+                    let src_s = csr.vertex_str(u);
+                    for &v in rc.neighbors(u, reverse) {
+                        let dst_s = csr.vertex_str(v);
+                        if reverse {
+                            pairs.push((dst_s, src_s));
+                        } else {
+                            pairs.push((src_s, dst_s));
+                        }
+                    }
+                }
+                pairs
+            }
+            None => Vec::new(),
+        };
         let (keys, reached) =
-            self.gpu_walk_state_borrowed(&edges, &seed_strs, reverse, depth, graph)?;
+            self.gpu_walk_state_borrowed(relation, &canonical_edges, &seed_strs, reverse, depth, graph)?;
         if graph {
             return Ok(reached
                 .into_iter()
                 .map(|i| {
-                    let edge = edges[i];
-                    edge_row(&edge.rel, &edge.from, &edge.to)
+                    let (from_s, to_s) = canonical_edges[i];
+                    edge_row(relation, from_s, to_s)
                 })
                 .collect());
         }
@@ -678,19 +691,34 @@ impl Db {
         relation: &str,
         reverse: bool,
     ) -> Result<Vec<String>, Error> {
-        let edges: Vec<_> = self
-            .store
-            .edges
-            .iter()
-            .filter(|edge| edge.rel == relation)
-            .collect();
+        let csr = self.store.csr_graph_ref();
+        let canonical_edges: Vec<(&str, &str)> = match csr.rel_by_name(relation) {
+            Some(rc) => {
+                let mut pairs = Vec::with_capacity(rc.edge_count);
+                for u in 0..csr.num_vertices() as u32 {
+                    let src_s = csr.vertex_str(u);
+                    for &v in rc.neighbors(u, reverse) {
+                        let dst_s = csr.vertex_str(v);
+                        if reverse {
+                            pairs.push((dst_s, src_s));
+                        } else {
+                            pairs.push((src_s, dst_s));
+                        }
+                    }
+                }
+                pairs
+            }
+            None => Vec::new(),
+        };
         let seed_strs: Vec<&str> = seeds.iter().map(String::as_str).collect();
-        let (keys, reached) = self.gpu_walk_state_borrowed(&edges, &seed_strs, reverse, 1, false)?;
+        let (keys, reached) =
+            self.gpu_walk_state_borrowed(relation, &canonical_edges, &seed_strs, reverse, 1, false)?;
         Ok(reached.into_iter().map(|i| keys[i].to_owned()).collect())
     }
     fn gpu_walk_state_borrowed<'a>(
         &self,
-        edges: &[&'a crate::store::Edge],
+        _relation: &str,
+        edges: &[(&'a str, &'a str)],
         seeds: &[&'a str],
         reverse: bool,
         depth: i64,
@@ -698,9 +726,9 @@ impl Db {
     ) -> Result<(Vec<&'a str>, Vec<usize>), Error> {
         let mut keys: Vec<&'a str> = Vec::with_capacity(seeds.len() + edges.len() * 2);
         keys.extend_from_slice(seeds);
-        for edge in edges {
-            keys.push(edge.from.as_str());
-            keys.push(edge.to.as_str());
+        for &(from_s, to_s) in edges {
+            keys.push(from_s);
+            keys.push(to_s);
         }
         keys.sort_unstable();
         keys.dedup();
@@ -713,15 +741,13 @@ impl Db {
             FxHashMap::with_capacity_and_hasher(edges.len(), Default::default());
         let encoded: Vec<[u32; 4]> = edges
             .iter()
-            .map(|edge| {
+            .map(|&(from_s, to_s)| {
                 let next = identities.len() as u32;
-                let identity = *identities
-                    .entry((edge.from.as_str(), edge.to.as_str()))
-                    .or_insert(next);
+                let identity = *identities.entry((from_s, to_s)).or_insert(next);
                 let (src, dst) = if reverse {
-                    (edge.to.as_str(), edge.from.as_str())
+                    (to_s, from_s)
                 } else {
-                    (edge.from.as_str(), edge.to.as_str())
+                    (from_s, to_s)
                 };
                 [node_ids[src], node_ids[dst], identity, 0]
             })
@@ -753,12 +779,25 @@ impl Db {
         reverse: bool,
         out: &mut Vec<Row>,
     ) -> Result<(), Error> {
-        let edges: Vec<_> = self
-            .store
-            .edges
-            .iter()
-            .filter(|e| e.rel == relation)
-            .collect();
+        let csr = self.store.csr_graph_ref();
+        let edges: Vec<(&str, &str)> = match csr.rel_by_name(relation) {
+            Some(rc) => {
+                let mut pairs = Vec::with_capacity(rc.edge_count);
+                for u in 0..csr.num_vertices() as u32 {
+                    let src_s = csr.vertex_str(u);
+                    for &v in rc.neighbors(u, reverse) {
+                        let dst_s = csr.vertex_str(v);
+                        if reverse {
+                            pairs.push((dst_s, src_s));
+                        } else {
+                            pairs.push((src_s, dst_s));
+                        }
+                    }
+                }
+                pairs
+            }
+            None => Vec::new(),
+        };
         let cap = seeds.len() + edges.len() * 2;
         let mut node_ids: FxHashMap<&str, u32> =
             FxHashMap::with_capacity_and_hasher(cap, Default::default());
@@ -771,8 +810,8 @@ impl Db {
                 node_ids.insert(k, id);
             }
         }
-        for edge in &edges {
-            for k in [edge.from.as_str(), edge.to.as_str()] {
+        for &(from_s, to_s) in &edges {
+            for k in [from_s, to_s] {
                 if !node_ids.contains_key(k) {
                     let id = keys.len() as u32;
                     keys.push(k);
@@ -782,11 +821,11 @@ impl Db {
         }
         let encoded: Vec<[u32; 4]> = edges
             .iter()
-            .map(|e| {
+            .map(|&(from_s, to_s)| {
                 let (src, dst) = if reverse {
-                    (e.to.as_str(), e.from.as_str())
+                    (to_s, from_s)
                 } else {
-                    (e.from.as_str(), e.to.as_str())
+                    (from_s, to_s)
                 };
                 [node_ids[src], node_ids[dst], 0, 0]
             })
@@ -824,10 +863,10 @@ impl Db {
                     merged.insert(&field_key, v.clone());
                 }
                 if let Some((rel_k, from_k, to_k)) = &edge_bind_keys {
-                    let edge = edges[edge_id];
-                    merged.insert(rel_k.as_str(), Cell::text_arc(edge.rel.as_str()));
-                    merged.insert(from_k.as_str(), Cell::text_arc(edge.from.as_str()));
-                    merged.insert(to_k.as_str(), Cell::text_arc(edge.to.as_str()));
+                    let (from_s, to_s) = edges[edge_id];
+                    merged.insert(rel_k.as_str(), Cell::text_arc(relation));
+                    merged.insert(from_k.as_str(), Cell::text_arc(from_s));
+                    merged.insert(to_k.as_str(), Cell::text_arc(to_s));
                 }
                 out.push(merged);
             }

@@ -2,7 +2,12 @@
 
 ## Unreleased
 
+### Added
+- Copy-on-Write CSR/CSC graph engine (`CsrGraph`, `EdgeList`, `GraphAdjIndex`) and zero-copy memory-mapped cold graph segments (`DiskGraphSegment`, `LGRF\x01` + Castagnoli `LCRC` CRC32C trailer, `Db::{csr_graph, bidirectional_shortest_path, spill_graph_to_cold, attach_cold_graph, promote_cold_graph}`): `Db::reader()`, `MemBackup`, and `GraphSnapshotCursor` share graph state in `O(1)`, and `hop`, `graph`, `match`, BFS, and Dijkstra run over dense `u32` vertex IDs and bitsets across both hot CSR and `mmap` cold segments.
+- Per-token server roles (`admin`, `read-only`, `replica`) for the TCP server: `ServerConfig::token_roles` maps extra auth tokens to a role, enforced per connection through the session capability policy — including the zero-parse execute fast path — and at the opcode level (`insert_batch` is admin-only, `pull_sync` is admin/replica). A base policy from `LinServer::start_with_policy` is intersected with the role policy, so the operator setting always wins. The CLI accepts repeatable `--role-token ROLE=TOKEN`; conflicting or duplicate tokens fail server startup. The wire protocol is unchanged.
+
 ### Fixed
+- Inserting rows with attached edges into a cold/disk-backed collection now registers those edges in the live adjacency index instead of appending only to the raw edge vector.
 - Type annotations nested too deeply (`vec` of `vec` of …, unions) could overflow the parser stack; type parsing is now depth-limited and rejects such types with an error.
 - The WASM package escaped string literals differently from the core engine, so text printed there did not always parse back; escaping now matches the core exactly.
 - The TCP server accepted an unbounded number of connections and kept idle ones forever; connections are now capped and idle ones are dropped after a timeout.

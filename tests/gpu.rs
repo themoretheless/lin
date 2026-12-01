@@ -57,7 +57,7 @@ fn gpu_hop_cursor_preserves_mixed_primary_and_doc_rows() {
     edge.rel = "wikilink".into();
     edge.from = "u1".into();
     edge.to = "u2".into();
-    cpu.store.edges = vec![edge.clone()];
+    cpu.store.edges = vec![edge.clone()].into();
     edge.to = cpu.store.collection("docs")[0]["id"]
         .text()
         .unwrap()

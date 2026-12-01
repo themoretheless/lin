@@ -699,7 +699,7 @@ fn hop_cursor_preserves_mixed_primary_and_doc_rows() {
     edge.rel = "wikilink".into();
     edge.from = "u1".into();
     edge.to = "u2".into();
-    db.store.edges = vec![edge.clone()];
+    db.store.edges = vec![edge.clone()].into();
     edge.to = db.store.collection("docs")[0]["id"]
         .text()
         .unwrap()

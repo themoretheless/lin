@@ -66,6 +66,51 @@ pub enum NodeRole {
     Follower,
 }
 
+/// Per-token access role for client connections to a [`LinServer`] (`A-04`).
+///
+/// Tokens are bound to roles via [`ServerConfig::token_roles`]; the legacy
+/// [`ServerConfig::token`] always maps to [`ServerRole::Admin`], and a server with no
+/// tokens configured at all treats every (unauthenticated) connection as `Admin`
+/// for backwards compatibility.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServerRole {
+    /// Full access: reads, writes, DDL, batch ingestion, and replication pulls.
+    Admin,
+    /// Reads only: query statements and partial summarizes; writes, DDL, batch
+    /// ingestion, and replication pulls are refused with `ERR_UNAUTHORIZED`.
+    ReadOnly,
+    /// Read-only data access plus the right to pull replication streams
+    /// (`OP_PULL_SYNC`); writes and batch ingestion are refused.
+    Replica,
+}
+
+impl ServerRole {
+    /// Base capability policy enforced for this role's statements (`A-04`).
+    pub fn capability_policy(self) -> crate::security::CapabilityPolicy {
+        match self {
+            ServerRole::Admin => crate::security::CapabilityPolicy::new(),
+            ServerRole::ReadOnly | ServerRole::Replica => {
+                crate::security::CapabilityPolicy::strict_read_only()
+            }
+        }
+    }
+}
+
+impl std::str::FromStr for ServerRole {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "admin" => Ok(ServerRole::Admin),
+            "read-only" | "readonly" => Ok(ServerRole::ReadOnly),
+            "replica" => Ok(ServerRole::Replica),
+            other => Err(Error::runtime(format!(
+                "unknown server role `{other}` (expected admin|read-only|replica)"
+            ))),
+        }
+    }
+}
+
 /// Read-your-writes consistency guarantee for client queries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Consistency {
@@ -172,6 +217,12 @@ pub struct ServerConfig {
     pub role: NodeRole,
     pub follower: Option<FollowerSyncOpts>,
     pub token: Option<String>,
+    /// Additional per-token access roles (`A-04`): an exact token match maps the
+    /// connection to the given [`ServerRole`]. The legacy `token` above always maps to
+    /// [`ServerRole::Admin`]; when both `token` and `token_roles` are empty the server is
+    /// open and every connection is treated as `Admin` (backwards compatible). Tokens must
+    /// be unique across `token` and `token_roles` — duplicates fail server startup.
+    pub token_roles: Vec<(String, ServerRole)>,
     pub tls: Option<TlsServer>,
     pub group_commit_window: Duration,
     pub max_group_size: usize,
@@ -201,6 +252,7 @@ impl Default for ServerConfig {
             role: NodeRole::Primary,
             follower: None,
             token: None,
+            token_roles: Vec::new(),
             tls: None,
             group_commit_window: Duration::from_millis(2),
             max_group_size: 64,
@@ -222,6 +274,14 @@ impl fmt::Debug for ServerConfig {
             .field("role", &self.role)
             .field("follower", &self.follower)
             .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "token_roles",
+                &self
+                    .token_roles
+                    .iter()
+                    .map(|(_, role)| ("[REDACTED]", role))
+                    .collect::<Vec<_>>(),
+            )
             .field("tls", &self.tls)
             .field("group_commit_window", &self.group_commit_window)
             .field("max_group_size", &self.max_group_size)
@@ -604,6 +664,9 @@ struct ServerState {
     replicas: Mutex<BTreeMap<String, (u64, Instant)>>,
     max_replica_lag_gens: AtomicU64,
     config: ServerConfig,
+    /// Operator-configured base policy captured from the `Db` at startup (set by
+    /// [`LinServer::start_with_policy`]); intersected with each connection's role policy.
+    base_policy: Option<crate::security::CapabilityPolicy>,
     writer_tx: Option<mpsc::Sender<WriteReq>>,
 }
 
@@ -767,6 +830,10 @@ impl LinServer {
                 "server auth token must not be empty or whitespace-only",
             ));
         }
+        validate_token_roles(&config)?;
+        // Capture the operator base policy (if any) before `db` moves into server state, so
+        // per-token role policies can be intersected with it for every connection.
+        let base_policy = db.capability_policy().cloned();
         if config.role == NodeRole::Follower && !db.is_follower() && config.follower.is_some() {
             // Note: follower sync uses apply_wal which accepts in-memory Db or open_follower.
             // If durable primary accidentally configured as Follower without open_follower, fail upfront cleanly.
@@ -808,6 +875,7 @@ impl LinServer {
             replicas: Mutex::new(BTreeMap::new()),
             max_replica_lag_gens: AtomicU64::new(0),
             config: config.clone(),
+            base_policy,
             writer_tx,
         });
 
@@ -1335,8 +1403,95 @@ fn send_write_and_wait(
         .map_err(|e| (ERR_RUNTIME, e.to_string()))
 }
 
+/// Validate `token_roles` at startup: tokens must be non-empty and unique across
+/// `token_roles` and the legacy `token` (`A-04`).
+fn validate_token_roles(config: &ServerConfig) -> Result<(), Error> {
+    for (idx, (token, role)) in config.token_roles.iter().enumerate() {
+        if token.trim().is_empty() {
+            return Err(Error::runtime(format!(
+                "server token_roles entry {idx} ({role:?}) has an empty or whitespace-only token",
+            )));
+        }
+        if let Some(admin_token) = &config.token
+            && token_eq(token, admin_token)
+        {
+            return Err(Error::runtime(format!(
+                "server token_roles entry {idx} ({role:?}) conflicts with the admin --token; \
+                 each token may appear only once",
+            )));
+        }
+        for (other, other_role) in &config.token_roles[..idx] {
+            if token_eq(token, other) {
+                return Err(Error::runtime(format!(
+                    "server token_roles entries ({other_role:?}, {role:?}) share the same token; \
+                     each token may appear only once",
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// True when the server requires authentication (legacy admin token and/or role tokens).
+fn auth_required(config: &ServerConfig) -> bool {
+    config.token.is_some() || !config.token_roles.is_empty()
+}
+
+/// Resolve the role for a presented token in constant time: every configured token is
+/// compared with `token_eq` without an early exit on match (`A-04`). Validation at startup
+/// guarantees uniqueness, so at most one entry can match.
+fn resolve_token_role(config: &ServerConfig, token: &str) -> Option<ServerRole> {
+    let mut matched: Option<ServerRole> = None;
+    if let Some(expected) = &config.token
+        && token_eq(token, expected)
+    {
+        matched = Some(ServerRole::Admin);
+    }
+    for (entry_token, entry_role) in &config.token_roles {
+        if token_eq(token, entry_token) {
+            matched = Some(*entry_role);
+        }
+    }
+    matched
+}
+
+/// Per-connection security context: authentication state, resolved role, and the effective
+/// capability policy (operator base policy intersected with the role policy).
+struct SessionSecurity {
+    authed: bool,
+    role: ServerRole,
+    policy: crate::security::CapabilityPolicy,
+}
+
+impl SessionSecurity {
+    fn new(state: &ServerState, role: ServerRole, authed: bool) -> Self {
+        Self {
+            authed,
+            role,
+            policy: Self::effective_policy(state, role),
+        }
+    }
+
+    fn effective_policy(
+        state: &ServerState,
+        role: ServerRole,
+    ) -> crate::security::CapabilityPolicy {
+        let role_policy = role.capability_policy();
+        match &state.base_policy {
+            Some(base) => base.intersect(&role_policy),
+            None => role_policy,
+        }
+    }
+
+    fn set_role(&mut self, state: &ServerState, role: ServerRole) {
+        self.role = role;
+        self.policy = Self::effective_policy(state, role);
+        self.authed = true;
+    }
+}
+
 fn handle_client_connection(stream: &mut NetStream, state: &Arc<ServerState>) {
-    let mut authed = state.config.token.is_none();
+    let mut session = SessionSecurity::new(state, ServerRole::Admin, !auth_required(&state.config));
     let mut conn_wg: Option<String> = None;
     let mut read_buf = Vec::with_capacity(512);
     let mut write_buf = Vec::with_capacity(512);
@@ -1357,7 +1512,7 @@ fn handle_client_connection(stream: &mut NetStream, state: &Arc<ServerState>) {
             stream,
             Some(&state.shutdown),
             state.config.io_timeout,
-            if authed {
+            if session.authed {
                 MAX_FRAME_BYTES
             } else {
                 PREAUTH_MAX_FRAME_BYTES
@@ -1376,7 +1531,7 @@ fn handle_client_connection(stream: &mut NetStream, state: &Arc<ServerState>) {
             op,
             &read_buf,
             state,
-            &mut authed,
+            &mut session,
             &mut conn_wg,
             &mut ack_chan,
             &mut write_buf,
@@ -1394,7 +1549,7 @@ fn dispatch_rpc(
     op: u8,
     payload: &[u8],
     state: &Arc<ServerState>,
-    authed: &mut bool,
+    session: &mut SessionSecurity,
     conn_wg: &mut Option<String>,
     ack_chan: &mut Option<WriteAckChan>,
     out: &mut Vec<u8>,
@@ -1403,13 +1558,18 @@ fn dispatch_rpc(
     if op == OP_HELLO {
         let token = read_str_ref(&mut cur).map_err(|e| (ERR_RUNTIME, e.to_string()))?;
         let wg = read_opt_str(&mut cur).map_err(|e| (ERR_RUNTIME, e.to_string()))?;
-        if let Some(expected) = &state.config.token
-            && !token_eq(token, expected)
-        {
-            *authed = false;
-            return Err((ERR_UNAUTHORIZED, "invalid authentication token".to_string()));
+        if auth_required(&state.config) {
+            match resolve_token_role(&state.config, token) {
+                Some(role) => session.set_role(state, role),
+                None => {
+                    session.authed = false;
+                    return Err((ERR_UNAUTHORIZED, "invalid authentication token".to_string()));
+                }
+            }
+        } else {
+            // Open server (no tokens configured): every connection is Admin (back-compat).
+            session.set_role(state, ServerRole::Admin);
         }
-        *authed = true;
         *conn_wg = wg;
         out.push(0);
         out.push(match state.config.role {
@@ -1420,7 +1580,7 @@ fn dispatch_rpc(
         return Ok(());
     }
 
-    if !*authed {
+    if !session.authed {
         return Err((
             ERR_UNAUTHORIZED,
             "connection not authenticated".to_string(),
@@ -1437,10 +1597,31 @@ fn dispatch_rpc(
             out.extend_from_slice(&state.current_gen().to_le_bytes());
             Ok(())
         }
-        OP_EXECUTE => handle_execute(cur, state, conn_wg.as_deref(), ack_chan, out),
-        OP_INSERT_BATCH => handle_insert_batch(cur, state, ack_chan, out),
-        OP_PARTIAL_SUMMARIZE => handle_partial_summarize(cur, state, conn_wg.as_deref(), out),
-        OP_PULL_SYNC => handle_pull_sync(cur, state, out),
+        OP_EXECUTE => handle_execute(cur, state, conn_wg.as_deref(), session, ack_chan, out),
+        OP_INSERT_BATCH => {
+            if session.role != ServerRole::Admin {
+                return Err((
+                    ERR_UNAUTHORIZED,
+                    format!("insert_batch requires an admin token (role {:?})", session.role),
+                ));
+            }
+            handle_insert_batch(cur, state, ack_chan, out)
+        }
+        OP_PARTIAL_SUMMARIZE => {
+            handle_partial_summarize(cur, state, conn_wg.as_deref(), session, out)
+        }
+        OP_PULL_SYNC => {
+            if !matches!(session.role, ServerRole::Admin | ServerRole::Replica) {
+                return Err((
+                    ERR_UNAUTHORIZED,
+                    format!(
+                        "pull_sync requires an admin or replica token (role {:?})",
+                        session.role
+                    ),
+                ));
+            }
+            handle_pull_sync(cur, state, out)
+        }
         other => Err((ERR_RUNTIME, format!("unknown rpc op {other:#x}"))),
     }
 }
@@ -1498,6 +1679,7 @@ fn handle_execute(
     mut cur: &[u8],
     state: &Arc<ServerState>,
     conn_wg: Option<&str>,
+    session: &SessionSecurity,
     ack_chan: &mut Option<WriteAckChan>,
     out: &mut Vec<u8>,
 ) -> Result<(), (u8, String)> {
@@ -1526,6 +1708,13 @@ fn handle_execute(
         && !prep.stmts.is_empty()
         && prep.stmts.iter().all(|s| matches!(s, Stmt::Query(_)))
     {
+        // The zero-parse path must enforce the session policy too: the plan cache serves
+        // pre-parsed statements, and without this check a read-only role would bypass the
+        // policy through the cache (`A-04`).
+        session
+            .policy
+            .check_stmts_allowed(&prep.stmts)
+            .map_err(|e| (ERR_UNAUTHORIZED, e.to_string()))?;
         let gen_before = reader.r#gen();
         state.ensure_consistency(consistency, t0 + wait_budget)?;
         let reader =
@@ -1544,6 +1733,10 @@ fn handle_execute(
     }
 
     let stmts = crate::parse::parse_program(linql).map_err(|e| (ERR_RUNTIME, e.to_string()))?;
+    session
+        .policy
+        .check_stmts_allowed(&stmts)
+        .map_err(|e| (ERR_UNAUTHORIZED, e.to_string()))?;
     let is_read_only = !stmts.is_empty() && stmts.iter().all(|s| matches!(s, Stmt::Query(_)));
 
     if is_read_only {
@@ -1641,6 +1834,7 @@ fn handle_partial_summarize(
     mut cur: &[u8],
     state: &Arc<ServerState>,
     conn_wg: Option<&str>,
+    session: &SessionSecurity,
     out: &mut Vec<u8>,
 ) -> Result<(), (u8, String)> {
     let consistency = decode_consistency(&mut cur).map_err(|e| (ERR_RUNTIME, e.to_string()))?;
@@ -1662,6 +1856,10 @@ fn handle_partial_summarize(
         let prep = reader
             .prepare(linql)
             .map_err(|e| (ERR_RUNTIME, e.to_string()))?;
+        session
+            .policy
+            .check_stmts_allowed(&prep.stmts)
+            .map_err(|e| (ERR_UNAUTHORIZED, e.to_string()))?;
         let [Stmt::Query(q)] = &prep.stmts[..] else {
             return Err((
                 ERR_RUNTIME,
@@ -1673,6 +1871,10 @@ fn handle_partial_summarize(
         (reader.r#gen(), bytes)
     } else {
         let stmt = crate::parse::parse(linql).map_err(|e| (ERR_RUNTIME, e.to_string()))?;
+        session
+            .policy
+            .check_stmts_allowed(std::slice::from_ref(&stmt))
+            .map_err(|e| (ERR_UNAUTHORIZED, e.to_string()))?;
         if !matches!(stmt, Stmt::Query(_)) {
             return Err((
                 ERR_RUNTIME,

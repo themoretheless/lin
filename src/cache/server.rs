@@ -54,6 +54,10 @@ pub struct CacheNode {
 const MAX_CONNECTIONS: usize = 4096;
 /// A peer that stops reading its responses is dropped after this long.
 const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Slow-loris guard on inbound frames: a client that sends nothing for this long is
+/// dropped. Deliberately looser than [`CLIENT_WRITE_TIMEOUT`] so interactive/CLI
+/// clients idling between commands are not disconnected mid-session.
+const CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Removes a connection from the registry when its thread ends, however it ends.
 struct ConnectionSlot {
@@ -1750,7 +1754,7 @@ impl CacheNode {
 
     fn register_connection(&self, stream: &TcpStream) -> Option<ConnectionSlot> {
         let handle = stream.try_clone().ok()?;
-        let _ = stream.set_read_timeout(Some(CLIENT_WRITE_TIMEOUT));
+        let _ = stream.set_read_timeout(Some(CLIENT_READ_TIMEOUT));
         let _ = stream.set_write_timeout(Some(CLIENT_WRITE_TIMEOUT));
         let mut conns = self.connections.lock().ok()?;
         if conns.len() >= MAX_CONNECTIONS {

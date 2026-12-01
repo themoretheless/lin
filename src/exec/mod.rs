@@ -241,7 +241,7 @@ pub struct Db {
     /// Active embedder (`search vec` / hybrid / auto-embed on insert).
     pub(crate) embedder: Option<Arc<dyn Embedder>>,
     /// Cached read-only snapshot keyed by `(gen, docs_epoch, collections_epoch, collections_len, edges_len, facts_len)`.
-    pub(crate) reader_cache: Option<((u64, u64, u64, usize, usize, usize), ReadDb)>,
+    pub(crate) reader_cache: Option<((u64, u64, u64, usize, u64, usize), ReadDb)>,
     /// Shared read-only plan & query caches preserved across `reader()` snapshots while catalog is unchanged.
     #[allow(clippy::type_complexity)]
     pub(crate) reader_plan_cache: Option<
@@ -1413,7 +1413,7 @@ impl Db {
             self.store.docs_epoch,
             self.store.collections.epoch(),
             self.store.collections.len(),
-            self.store.edges.len(),
+            self.store.edges.epoch(),
             self.store.facts_len(),
         );
         if let Some((k, cached)) = &self.reader_cache
@@ -1645,7 +1645,7 @@ impl Db {
             r#gen: self.store.r#gen,
             docs: self.store.get_col_count("docs"),
             facts: self.store.facts_len(),
-            edges: self.store.edges.len(),
+            edges: self.store.total_edge_count(),
             next_id: self.store.next_id,
             log_bytes,
             reopen_ms: self.reopen.total_ms as u64,
@@ -1670,7 +1670,7 @@ impl Db {
                 self.quotas.max_rows
             )));
         }
-        let edges = self.store.edges.len();
+        let edges = self.store.total_edge_count();
         if edges > self.quotas.max_edges {
             return Err(Error::runtime(format!(
                 "quota: edges {edges} > max_edges {}",
@@ -1699,7 +1699,7 @@ impl Db {
         if let Some(p) = self.persist.as_mut() {
             self.store.checkpoint(p)?;
         } else if self.store.is_native_disk()
-            && self.store.edges.is_empty()
+            && !self.store.has_any_edges()
             && self.store.facts_len() == 0
         {
             self.checkpoint()?;
@@ -2480,7 +2480,9 @@ impl Db {
                 self.store
                     .commit_pack_to_native_disk(&Pack::Batch { packs })?;
                 if !edges_to_apply.is_empty() {
-                    self.store.edges.extend(edges_to_apply);
+                    for e in edges_to_apply {
+                        let _ = self.store.append_edge_parts(&e.rel, &e.from, &e.to);
+                    }
                 }
                 self.store.r#gen = self.store.r#gen.saturating_add(1);
                 if want_rows { rows } else { Vec::new() }
@@ -2517,7 +2519,9 @@ impl Db {
                     Vec::new()
                 };
                 if !edges_to_apply.is_empty() {
-                    self.store.edges.extend(edges_to_apply);
+                    for e in edges_to_apply {
+                        let _ = self.store.append_edge_parts(&e.rel, &e.from, &e.to);
+                    }
                 }
                 self.store.r#gen = new_gen;
                 if let Some(p) = self.persist.as_mut() {
@@ -5259,7 +5263,7 @@ impl Db {
                 self.quotas.max_rows
             )));
         }
-        let edges_len = self.store.edges.len();
+        let edges_len = self.store.total_edge_count();
         if edges_len > self.quotas.max_edges {
             return Err(Error::runtime(format!(
                 "quota: edges {edges_len} > max_edges {}",
@@ -6646,6 +6650,9 @@ impl Db {
                 "cannot add constraint on a read-only or follower database",
             ));
         }
+        if let Some(policy) = &self.capability_policy {
+            policy.check_stmt_allowed("ddl", Some(&constraint.collection))?;
+        }
         crate::constraints::validate_constraint_schema(&constraint, &self.catalog)?;
         if constraint.mode == crate::constraints::ConstraintValidationMode::Novalidate {
             constraint.validated = false;
@@ -6673,6 +6680,14 @@ impl Db {
             return Err(Error::permission_denied(
                 "cannot drop constraint on a read-only or follower database",
             ));
+        }
+        if let Some(policy) = &self.capability_policy {
+            let collection = self
+                .catalog
+                .constraints
+                .get(name)
+                .map(|c| c.collection.as_str());
+            policy.check_stmt_allowed("ddl", collection)?;
         }
         let removed = self.catalog.constraints.remove(name).ok_or_else(|| {
             Error::not_found(format!("unknown constraint `{name}`")).with_constraint(name)

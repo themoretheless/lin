@@ -560,7 +560,7 @@ fn usage(code: u8) -> ExitCode {
          lin backup verify <file.json>\n  \
          lin [--data <dir>] cache serve [--node-id ID] [--listen HOST:PORT] [--peer ID=HOST:PORT] [--max-entries N]\n  \
          lin cache cli [--connect HOST:PORT] [COMMAND...]\n  \
-         lin [--data <dir>] [--cold] [--follower] serve [--listen HOST:PORT] [--token TOKEN] [--tls-cert PEM --tls-key PEM] [--primary HOST:PORT] [--group-window-ms MS] [--max-group-size N] [--max-group-bytes BYTES]\n  \
+         lin [--data <dir>] [--cold] [--follower] serve [--listen HOST:PORT] [--token TOKEN] [--role-token ROLE=TOKEN]... [--tls-cert PEM --tls-key PEM] [--primary HOST:PORT] [--group-window-ms MS] [--max-group-size N] [--max-group-bytes BYTES]\n  \
          lin client --connect HOST:PORT [--replica HOST:PORT ...] [--consistency weak|session|strong|gen:N] [--token TOKEN] [--tls-ca PEM | --tls-insecure] [--workload-group NAME] [--file <path> | - | '<query>']\n  \
          lin shard --shards H1:P1,H2:P2 [--key COL=FIELD ...] [--strategy jump|mod] [--token TOKEN] [--file <path> | - | '<query>']\n  \
          lin --data <dir> remote push|pull|hydrate|evict --store fs://<dir>|s3://<bucket>[/<prefix>] [--endpoint URL] [--region R] [--max-cache-bytes N] [--lazy] [COLLECTION | '<query>']\n  \
@@ -1828,6 +1828,7 @@ fn cmd_serve(args: &[String], data: Option<PathBuf>, follower: bool) -> ExitCode
     let mut window_ms: u64 = 2;
     let mut max_group_size: usize = 64;
     let mut max_group_bytes: usize = 4 * 1024 * 1024;
+    let mut token_roles: Vec<(String, lin::ServerRole)> = Vec::new();
 
     let mut i = 0;
     while i < args.len() {
@@ -1847,6 +1848,30 @@ fn cmd_serve(args: &[String], data: Option<PathBuf>, follower: bool) -> ExitCode
                     return ExitCode::from(2);
                 };
                 token = Some(v.clone());
+            }
+            "--role-token" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    eprintln!("--role-token requires ROLE=TOKEN (ROLE: admin|read-only|replica)");
+                    return ExitCode::from(2);
+                };
+                let Some((role_name, role_token)) = v.split_once('=') else {
+                    eprintln!(
+                        "invalid --role-token `{v}`: expected ROLE=TOKEN (ROLE: admin|read-only|replica)"
+                    );
+                    return ExitCode::from(2);
+                };
+                if role_token.is_empty() {
+                    eprintln!("invalid --role-token `{v}`: token part must not be empty");
+                    return ExitCode::from(2);
+                }
+                match role_name.parse::<lin::ServerRole>() {
+                    Ok(role) => token_roles.push((role_token.to_string(), role)),
+                    Err(e) => {
+                        eprintln!("invalid --role-token `{v}`: {e}");
+                        return ExitCode::from(2);
+                    }
+                }
             }
             "--tls-cert" => {
                 i += 1;
@@ -1985,6 +2010,7 @@ fn cmd_serve(args: &[String], data: Option<PathBuf>, follower: bool) -> ExitCode
         role,
         follower: follower_opts,
         token,
+        token_roles,
         tls,
         group_commit_window: Duration::from_millis(window_ms),
         max_group_size,

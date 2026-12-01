@@ -883,12 +883,13 @@ impl Store {
             }
             counts
         };
+        let edges = super::EdgeList::from(std::mem::take(&mut s.edges));
         let mut store = Self {
             r#gen: s.r#gen,
             embed_id: std::mem::take(&mut s.embed_id),
             next_id: s.next_id,
             collections: std::mem::take(&mut s.collections).into(),
-            edges: std::mem::take(&mut s.edges),
+            edges,
             extra_collections: std::mem::take(&mut s.extra_collections),
             extra_rels: std::mem::take(&mut s.extra_rels),
             extra_indexes: std::mem::take(&mut s.extra_indexes),
@@ -902,9 +903,8 @@ impl Store {
             by_id: BTreeMap::new(),
             docs_by_uri: FxHashMap::default(),
             facts_by_spo: FxHashMap::default(),
-            edge_keys: FxHashSet::default(),
-            edges_out: FxHashMap::default(),
-            edges_in: FxHashMap::default(),
+            graph_adj: super::edges::GraphAdjIndex::unsynced(),
+            cold_graph: None,
             docs_id: Vec::new(),
             docs_title: Vec::new(),
             docs_title_packed: OnceLock::new(),
@@ -979,6 +979,7 @@ impl Store {
         for name in disk_names {
             self.promote_disk_col(&name);
         }
+        self.promote_cold_graph();
         Snapshot {
             r#gen: self.r#gen,
             embed_id: self.embed_id.clone(),
@@ -986,7 +987,7 @@ impl Store {
             catalog_hash: catalog_hash.into(),
             log_offset,
             collections: (*self.collections).clone(),
-            edges: self.edges.clone(),
+            edges: self.edges.to_vec(),
             extra_collections: self.extra_collections.clone(),
             extra_rels: self.extra_rels.clone(),
             extra_indexes: self.extra_indexes.clone(),

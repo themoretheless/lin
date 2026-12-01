@@ -1,13 +1,28 @@
-//! Graph edge storage, zero-allocation nested adjacency indexes, and SPO fact triple indexing.
+//! Graph edge storage, `O(1)` Copy-on-Write [`EdgeList`] and [`GraphAdjIndex`],
+//! lazy lock-free [`CsrGraph`] caching, cold `mmap` [`DiskGraphSegment`] integration,
+//! and SPO fact triple indexing.
 
 use std::collections::BTreeMap;
+use std::ops::Deref;
+use std::path::Path;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use rustc_hash::FxHashMap;
-use serde::{Deserialize, Serialize};
+use rustc_hash::{FxHashMap, FxHashSet};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+use crate::error::Error;
 
 use super::Store;
+use super::graph_csr::{CsrGraph, DiskGraphSegment, GraphView};
 use super::value::{Cell, Row, spo_key};
+
+static NEXT_GRAPH_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn next_graph_epoch() -> u64 {
+    NEXT_GRAPH_EPOCH.fetch_add(1, Ordering::Relaxed)
+}
 
 #[inline]
 pub(super) fn facts_ops_shape() -> &'static Arc<super::row::Shape> {
@@ -20,6 +35,238 @@ pub struct Edge {
     pub rel: String,
     pub from: String,
     pub to: String,
+}
+
+/// Copy-on-Write edge list (`Arc<Vec<Edge>>`) with monotonic write `epoch` and
+/// lock-free shared [`CsrGraph`] cache.
+///
+/// Cloning [`EdgeList`] (e.g. during `Db::reader()` / `Store::clone_for_read` / `mem_backup`)
+/// is **`O(1)`** (three atomic reference count increments) regardless of graph size,
+/// and shares any already-built [`CsrGraph`] across writer and readers without locks.
+#[derive(Debug)]
+pub struct EdgeList {
+    vec: Arc<Vec<Edge>>,
+    epoch: u64,
+    csr_cache: Arc<OnceLock<Arc<CsrGraph>>>,
+    reads_since_mutation: Arc<AtomicU32>,
+}
+
+impl EdgeList {
+    #[inline]
+    pub fn new() -> Self {
+        Self {
+            vec: Arc::new(Vec::new()),
+            epoch: next_graph_epoch(),
+            csr_cache: Arc::new(OnceLock::new()),
+            reads_since_mutation: Arc::new(AtomicU32::new(0)),
+        }
+    }
+
+    #[inline]
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    #[inline]
+    fn touch(&mut self) {
+        self.epoch = next_graph_epoch();
+        if self.csr_cache.get().is_some() || Arc::strong_count(&self.csr_cache) > 1 {
+            self.csr_cache = Arc::new(OnceLock::new());
+        }
+        if self.reads_since_mutation.load(Ordering::Relaxed) != 0
+            || Arc::strong_count(&self.reads_since_mutation) > 1
+        {
+            self.reads_since_mutation = Arc::new(AtomicU32::new(0));
+        }
+    }
+
+    #[inline]
+    pub(crate) fn invalidate_csr(&mut self) {
+        if self.csr_cache.get().is_some() || Arc::strong_count(&self.csr_cache) > 1 {
+            self.csr_cache = Arc::new(OnceLock::new());
+        }
+    }
+
+    #[inline]
+    pub(crate) fn peek_csr(&self) -> Option<&Arc<CsrGraph>> {
+        self.csr_cache.get()
+    }
+
+    #[inline]
+    pub(crate) fn note_read_and_should_seal_csr(&self) -> bool {
+        if self.csr_cache.get().is_some() {
+            return true;
+        }
+        if self.vec.len() <= 2048 {
+            return true;
+        }
+        let prev = self.reads_since_mutation.fetch_add(1, Ordering::Relaxed);
+        prev >= 1
+    }
+
+    #[inline]
+    pub(crate) fn get_or_init_csr(&self, init: impl FnOnce() -> Arc<CsrGraph>) -> &Arc<CsrGraph> {
+        self.csr_cache.get_or_init(init)
+    }
+
+    #[inline]
+    pub fn reserve(&mut self, additional: usize) {
+        if additional > 0 {
+            Arc::make_mut(&mut self.vec).reserve(additional);
+        }
+    }
+
+    #[inline]
+    pub fn push(&mut self, edge: Edge) {
+        self.touch();
+        Arc::make_mut(&mut self.vec).push(edge);
+    }
+
+    #[inline]
+    pub fn pop(&mut self) -> Option<Edge> {
+        self.touch();
+        Arc::make_mut(&mut self.vec).pop()
+    }
+
+    #[inline]
+    pub fn truncate(&mut self, len: usize) {
+        if len < self.vec.len() {
+            self.touch();
+            Arc::make_mut(&mut self.vec).truncate(len);
+        }
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        if !self.vec.is_empty() {
+            self.touch();
+            Arc::make_mut(&mut self.vec).clear();
+        }
+    }
+
+    #[inline]
+    pub fn retain<F: FnMut(&Edge) -> bool>(&mut self, f: F) {
+        self.touch();
+        Arc::make_mut(&mut self.vec).retain(f);
+    }
+
+    #[inline]
+    pub fn extend<I: IntoIterator<Item = Edge>>(&mut self, iter: I) {
+        self.touch();
+        Arc::make_mut(&mut self.vec).extend(iter);
+    }
+
+    #[inline]
+    pub fn shrink_to_fit(&mut self) -> usize {
+        if Arc::strong_count(&self.vec) > 1 {
+            return 0;
+        }
+        let v = Arc::make_mut(&mut self.vec);
+        let excess = v.capacity().saturating_sub(v.len());
+        v.shrink_to_fit();
+        excess * std::mem::size_of::<Edge>()
+    }
+
+    #[inline]
+    pub fn into_vec(self) -> Vec<Edge> {
+        Arc::unwrap_or_clone(self.vec)
+    }
+}
+
+impl Default for EdgeList {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Clone for EdgeList {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self {
+            vec: Arc::clone(&self.vec),
+            epoch: self.epoch,
+            csr_cache: Arc::clone(&self.csr_cache),
+            reads_since_mutation: Arc::clone(&self.reads_since_mutation),
+        }
+    }
+}
+
+impl PartialEq for EdgeList {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.vec, &other.vec) || *self.vec == *other.vec
+    }
+}
+
+impl Eq for EdgeList {}
+
+impl PartialEq<Vec<Edge>> for EdgeList {
+    #[inline]
+    fn eq(&self, other: &Vec<Edge>) -> bool {
+        self.vec.as_slice() == other.as_slice()
+    }
+}
+
+impl PartialEq<[Edge]> for EdgeList {
+    #[inline]
+    fn eq(&self, other: &[Edge]) -> bool {
+        self.vec.as_slice() == other
+    }
+}
+
+impl Deref for EdgeList {
+    type Target = [Edge];
+
+    #[inline]
+    fn deref(&self) -> &[Edge] {
+        self.vec.as_slice()
+    }
+}
+
+impl From<Vec<Edge>> for EdgeList {
+    #[inline]
+    fn from(v: Vec<Edge>) -> Self {
+        Self {
+            vec: Arc::new(v),
+            epoch: next_graph_epoch(),
+            csr_cache: Arc::new(OnceLock::new()),
+            reads_since_mutation: Arc::new(AtomicU32::new(0)),
+        }
+    }
+}
+
+impl<'a> IntoIterator for &'a EdgeList {
+    type Item = &'a Edge;
+    type IntoIter = std::slice::Iter<'a, Edge>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.vec.iter()
+    }
+}
+
+impl IntoIterator for EdgeList {
+    type Item = Edge;
+    type IntoIter = std::vec::IntoIter<Edge>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        Arc::unwrap_or_clone(self.vec).into_iter()
+    }
+}
+
+impl Serialize for EdgeList {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.vec.as_slice().serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for EdgeList {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let v = Vec::<Edge>::deserialize(deserializer)?;
+        Ok(Self::from(v))
+    }
 }
 
 /// Degree and fanout summary across stored graph edges (`LIN-1237`).
@@ -46,6 +293,56 @@ pub struct GraphConsistencyReport {
 
 pub(super) type FactKey = (Arc<str>, Arc<str>, Arc<str>);
 pub(crate) type AdjacencyMap = FxHashMap<Arc<str>, FxHashMap<Arc<str>, Vec<Arc<str>>>>;
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct GraphAdjInner {
+    pub edge_keys: FxHashSet<(Arc<str>, Arc<str>, Arc<str>)>,
+    pub edges_out: AdjacencyMap,
+    pub edges_in: AdjacencyMap,
+}
+
+/// Copy-on-Write dynamic adjacency index synchronized to [`EdgeList::epoch`].
+#[derive(Debug, Clone)]
+pub(crate) struct GraphAdjIndex {
+    pub inner: Arc<GraphAdjInner>,
+    pub synced_epoch: u64,
+}
+
+impl GraphAdjIndex {
+    #[inline]
+    pub fn empty_at(epoch: u64) -> Self {
+        Self {
+            inner: Arc::new(GraphAdjInner::default()),
+            synced_epoch: epoch,
+        }
+    }
+
+    #[inline]
+    pub fn unsynced() -> Self {
+        Self {
+            inner: Arc::new(GraphAdjInner::default()),
+            synced_epoch: 0,
+        }
+    }
+
+    #[inline]
+    pub fn reserve(&mut self, additional: usize) {
+        if additional > 0 {
+            Arc::make_mut(&mut self.inner).edge_keys.reserve(additional);
+        }
+    }
+
+    #[inline]
+    pub fn shrink_to_fit(&mut self) {
+        if Arc::strong_count(&self.inner) > 1 {
+            return;
+        }
+        let g = Arc::make_mut(&mut self.inner);
+        g.edge_keys.shrink_to_fit();
+        g.edges_out.shrink_to_fit();
+        g.edges_in.shrink_to_fit();
+    }
+}
 
 #[inline]
 fn intern_node_arc(
@@ -91,66 +388,231 @@ fn spo_contains(
 }
 
 impl Store {
+    #[inline]
+    pub(crate) fn is_adj_synced(&self) -> bool {
+        self.graph_adj.synced_epoch == self.edges.epoch()
+    }
+
+    #[inline]
+    pub fn has_any_edges(&self) -> bool {
+        !self.edges.is_empty()
+            || self
+                .cold_graph
+                .as_ref()
+                .is_some_and(|c| c.total_edges() > 0)
+    }
+
+    #[inline]
+    pub fn total_edge_count(&self) -> usize {
+        if self.cold_graph.is_none() {
+            return self.edges.len();
+        }
+        if self.edges.is_empty() {
+            return self.cold_graph.as_ref().map_or(0, |c| c.total_edges());
+        }
+        self.csr_graph_ref().total_edges()
+    }
+
+    /// Seal (if needed) and borrow the shared [`CsrGraph`] (`O(1)` once built).
+    #[inline]
+    pub fn csr_graph_ref(&self) -> &Arc<CsrGraph> {
+        self.edges
+            .get_or_init_csr(|| CsrGraph::build(&self.edges, self.cold_graph.as_deref()))
+    }
+
+    /// Clone the shared [`Arc<CsrGraph>`] handle (`O(1)` once built).
+    #[inline]
+    pub fn csr_graph(&self) -> Arc<CsrGraph> {
+        Arc::clone(self.csr_graph_ref())
+    }
+
+    /// Return a unified [`GraphView`] without allocating in RAM when backed purely by `cold_graph`.
+    #[inline]
+    pub fn graph_view(&self) -> GraphView<'_> {
+        if self.edges.is_empty()
+            && let Some(cg) = self.cold_graph.as_deref()
+        {
+            return GraphView::Cold(cg);
+        }
+        GraphView::Hot(self.csr_graph_ref())
+    }
+
+    /// Adaptive CSR view for hot traversal paths: returns `Some(GraphView)` immediately if
+    /// `cold_graph` is attached, CSR is already warm, the graph has `<= 2048` edges, or at
+    /// least one read occurred since the last mutation; otherwise returns `None` so single-shot
+    /// point hops interleaved with single-edge writes stay `O(1)` without rebuilding CSR.
+    #[inline]
+    pub(crate) fn adaptive_graph_view(&self) -> Option<GraphView<'_>> {
+        if self.edges.is_empty()
+            && let Some(cg) = self.cold_graph.as_deref()
+        {
+            return Some(GraphView::Cold(cg));
+        }
+        if self.cold_graph.is_some() || self.edges.note_read_and_should_seal_csr() {
+            return Some(GraphView::Hot(self.csr_graph_ref()));
+        }
+        None
+    }
+
+    /// Spill all current hot + cold edges into a CRC32C-verified `mmap` [`DiskGraphSegment`] (`LGRF\x01`),
+    /// clearing hot `Vec<Edge>` and `GraphAdjIndex` allocations in RAM.
+    pub fn spill_graph_to_cold(&mut self, path: impl AsRef<Path>) -> Result<usize, Error> {
+        let csr = self.csr_graph();
+        let count = csr.total_edges();
+        DiskGraphSegment::write_from_csr(path.as_ref(), &csr)?;
+        let seg = DiskGraphSegment::open_mmap(path.as_ref())?;
+        self.edges.clear();
+        self.edges.shrink_to_fit();
+        self.graph_adj = GraphAdjIndex::empty_at(self.edges.epoch());
+        self.cold_graph = Some(Arc::new(seg));
+        self.edges.invalidate_csr();
+        Ok(count)
+    }
+
+    /// Attach an existing `LGRF\x01` cold graph segment via zero-copy `mmap`.
+    pub fn attach_cold_graph(&mut self, path: impl AsRef<Path>) -> Result<usize, Error> {
+        let seg = DiskGraphSegment::open_mmap(path)?;
+        let count = seg.total_edges();
+        self.cold_graph = Some(Arc::new(seg));
+        self.edges.invalidate_csr();
+        Ok(count)
+    }
+
+    /// Promote any attached `cold_graph` segment back into hot `Store::edges`.
+    pub fn promote_cold_graph(&mut self) -> usize {
+        let Some(cg) = self.cold_graph.take() else {
+            return 0;
+        };
+        self.edges.invalidate_csr();
+        let cold_edges = cg.materialize_edges();
+        let mut promoted = 0usize;
+        self.edges.reserve(cold_edges.len());
+        self.graph_adj.reserve(cold_edges.len());
+        for e in cold_edges {
+            if self.append_edge_parts(&e.rel, &e.from, &e.to) {
+                promoted += 1;
+            }
+        }
+        promoted
+    }
+
     pub(super) fn rebuild_edge_keys(&mut self) {
-        self.edge_keys.clear();
-        self.edges_out.clear();
-        self.edges_in.clear();
-        self.edge_keys.reserve(self.edges.len());
+        let mut inner = GraphAdjInner::default();
+        inner.edge_keys.reserve(self.edges.len());
         for e in &self.edges {
-            let rel_arc = self
+            let rel_arc = inner
                 .edges_out
                 .get_key_value(e.rel.as_str())
                 .map(|(k, _)| Arc::clone(k))
                 .unwrap_or_else(|| Arc::<str>::from(e.rel.as_str()));
-            let rel_out = self.edges_out.get(e.rel.as_str());
-            let rel_in = self.edges_in.get(e.rel.as_str());
+            let rel_out = inner.edges_out.get(e.rel.as_str());
+            let rel_in = inner.edges_in.get(e.rel.as_str());
             let from_arc = intern_node_arc(e.from.as_str(), rel_out, rel_in, &self.by_id);
             let to_arc = if e.from == e.to {
                 Arc::clone(&from_arc)
             } else {
                 intern_node_arc(e.to.as_str(), rel_out, rel_in, &self.by_id)
             };
-            self.edge_keys.insert((
+            inner.edge_keys.insert((
                 Arc::clone(&rel_arc),
                 Arc::clone(&from_arc),
                 Arc::clone(&to_arc),
             ));
-            self.edges_out
+            inner
+                .edges_out
                 .entry(Arc::clone(&rel_arc))
                 .or_default()
                 .entry(Arc::clone(&from_arc))
                 .or_default()
                 .push(Arc::clone(&to_arc));
-            self.edges_in
+            inner
+                .edges_in
                 .entry(rel_arc)
                 .or_default()
                 .entry(to_arc)
                 .or_default()
                 .push(from_arc);
         }
+        self.graph_adj = GraphAdjIndex {
+            inner: Arc::new(inner),
+            synced_epoch: self.edges.epoch(),
+        };
+    }
+
+    pub(super) fn rollback_edges_to(&mut self, edge_len: usize) {
+        if self.edges.len() <= edge_len {
+            return;
+        }
+        if self.is_adj_synced() && self.graph_adj.inner.edge_keys.len() == self.edges.len() {
+            let g = Arc::make_mut(&mut self.graph_adj.inner);
+            for idx in (edge_len..self.edges.len()).rev() {
+                let e = &self.edges[idx];
+                if let Some((rel_arc, out_by_node)) = g.edges_out.get_key_value(e.rel.as_str())
+                    && let Some((from_arc, _)) = out_by_node.get_key_value(e.from.as_str())
+                    && let Some((to_arc, _)) = g
+                        .edges_in
+                        .get(e.rel.as_str())
+                        .and_then(|m| m.get_key_value(e.to.as_str()))
+                {
+                    let probe = std::mem::ManuallyDrop::new(unsafe {
+                        (
+                            std::ptr::read(rel_arc),
+                            std::ptr::read(from_arc),
+                            std::ptr::read(to_arc),
+                        )
+                    });
+                    g.edge_keys.remove(&*probe);
+                }
+                if let Some(by_node) = g.edges_out.get_mut(e.rel.as_str())
+                    && let Some(list) = by_node.get_mut(e.from.as_str())
+                {
+                    if list.last().is_some_and(|x| x.as_ref() == e.to) {
+                        list.pop();
+                    } else {
+                        list.retain(|x| x.as_ref() != e.to);
+                    }
+                }
+                if let Some(by_node) = g.edges_in.get_mut(e.rel.as_str())
+                    && let Some(list) = by_node.get_mut(e.to.as_str())
+                {
+                    if list.last().is_some_and(|x| x.as_ref() == e.from) {
+                        list.pop();
+                    } else {
+                        list.retain(|x| x.as_ref() != e.from);
+                    }
+                }
+            }
+            self.edges.truncate(edge_len);
+            self.graph_adj.synced_epoch = self.edges.epoch();
+        } else {
+            self.edges.truncate(edge_len);
+            self.rebuild_edge_keys();
+        }
     }
 
     /// Invoke closure for each outgoing or incoming neighbor key with zero heap/Arc allocations!
     #[inline]
     pub fn for_each_neighbor(&self, rel: &str, node: &str, reverse: bool, mut f: impl FnMut(&str)) {
-        let synced = self.edge_keys.len() == self.edges.len();
-        if synced {
-            let map = if reverse {
-                &self.edges_in
-            } else {
-                &self.edges_out
-            };
+        if self.cold_graph.is_some() || self.edges.peek_csr().is_some() {
+            let gv = self.graph_view();
+            if let (Some(rid), Some(vid)) = (gv.lookup_rel(rel), gv.lookup_vid(node)) {
+                for &dst_vid in gv.neighbors(rid, vid, reverse) {
+                    f(gv.vertex_str(dst_vid));
+                }
+            }
+            return;
+        }
+        if self.is_adj_synced() {
+            let g = &self.graph_adj.inner;
+            let map = if reverse { &g.edges_in } else { &g.edges_out };
             if let Some(by_node) = map.get(rel)
                 && let Some(list) = by_node.get(node)
             {
                 for dst in list {
                     f(dst.as_ref());
                 }
-                return;
             }
-            if self.edges.len() > 16 {
-                return;
-            }
+            return;
         }
         for e in &self.edges {
             if e.rel == rel {
@@ -174,24 +636,38 @@ impl Store {
         reverse: bool,
         mut f: impl FnMut(&Arc<str>),
     ) {
-        let synced = self.edge_keys.len() == self.edges.len();
-        if synced {
-            let map = if reverse {
-                &self.edges_in
-            } else {
-                &self.edges_out
-            };
+        if self.cold_graph.is_some() {
+            let csr = self.csr_graph_ref();
+            if let (Some(rid), Some(vid)) =
+                (csr.lookup_rel(rel.as_ref()), csr.lookup_vid(node.as_ref()))
+            {
+                for &dst_vid in csr.neighbors(rid, vid, reverse) {
+                    f(csr.vertex_arc(dst_vid));
+                }
+            }
+            return;
+        }
+        if let Some(csr) = self.edges.peek_csr() {
+            if let (Some(rid), Some(vid)) =
+                (csr.lookup_rel(rel.as_ref()), csr.lookup_vid(node.as_ref()))
+            {
+                for &dst_vid in csr.neighbors(rid, vid, reverse) {
+                    f(csr.vertex_arc(dst_vid));
+                }
+            }
+            return;
+        }
+        if self.is_adj_synced() {
+            let g = &self.graph_adj.inner;
+            let map = if reverse { &g.edges_in } else { &g.edges_out };
             if let Some(by_node) = map.get(rel.as_ref())
                 && let Some(list) = by_node.get(node.as_ref())
             {
                 for dst in list {
                     f(dst);
                 }
-                return;
             }
-            if self.edges.len() > 16 {
-                return;
-            }
+            return;
         }
         for e in &self.edges {
             if e.rel == rel.as_ref() {
@@ -211,8 +687,21 @@ impl Store {
     /// Outgoing or incoming neighbor keys for `(rel, node)` in O(1) borrowed lookup.
     #[inline]
     pub fn edge_neighbors(&self, rel: &str, node: &str, reverse: bool) -> Vec<Arc<str>> {
-        let synced = self.edge_keys.len() == self.edges.len();
-        if !synced {
+        if self.cold_graph.is_some() || self.edges.peek_csr().is_some() {
+            let csr = self.csr_graph_ref();
+            let Some(rid) = csr.lookup_rel(rel) else {
+                return Vec::new();
+            };
+            let Some(vid) = csr.lookup_vid(node) else {
+                return Vec::new();
+            };
+            return csr
+                .neighbors(rid, vid, reverse)
+                .iter()
+                .map(|&v| Arc::clone(csr.vertex_arc(v)))
+                .collect();
+        }
+        if !self.is_adj_synced() {
             return self
                 .edges
                 .iter()
@@ -228,11 +717,8 @@ impl Store {
                 })
                 .collect();
         }
-        let map = if reverse {
-            &self.edges_in
-        } else {
-            &self.edges_out
-        };
+        let g = &self.graph_adj.inner;
+        let map = if reverse { &g.edges_in } else { &g.edges_out };
         map.get(rel)
             .and_then(|by_node| by_node.get(node))
             .cloned()
@@ -314,11 +800,7 @@ impl Store {
         self.facts_o.push(Arc::clone(&oa));
         let built = Row::from_parts(
             Arc::clone(facts_ops_shape()),
-            [
-                Cell::Text(oa),
-                Cell::Text(pa),
-                Cell::Text(sa),
-            ],
+            [Cell::Text(oa), Cell::Text(pa), Cell::Text(sa)],
         );
         if self.facts_rows_stale {
             self.ensure_facts_rows();
@@ -393,16 +875,12 @@ impl Store {
         }
         if changed > 0 {
             self.update_col_count("facts", changed as isize);
-            // Readers go through `collections["facts"]` and cannot materialize it
-            // themselves, and a replayed delete looks its rows up there: keep the rows in
-            // step with the columns instead of leaving them stale until some later write.
             if self.is_disk_backed("facts") {
                 self.facts_rows_stale = true;
             } else {
                 let in_step = !self.facts_rows_stale
                     && self.collections.get("facts").map_or(0, Vec::len) == first_new;
                 if in_step {
-                    // One shared shape: each row is an `Arc` clone plus three `Cell::Text(Arc::clone)` cells.
                     let facts = self.collections.entry("facts".into()).or_default();
                     facts.reserve(changed);
                     for idx in first_new..self.facts_s.len() {
@@ -503,7 +981,15 @@ impl Store {
     }
 
     pub fn append_edge_parts(&mut self, rel: &str, from: &str, to: &str) -> bool {
-        if let Some(by_node) = self.edges_out.get(rel)
+        if let Some(cg) = self.cold_graph.as_deref()
+            && cg.has_edge_str(rel, from, to)
+        {
+            return false;
+        }
+        if !self.is_adj_synced() {
+            self.rebuild_edge_keys();
+        }
+        if let Some(by_node) = self.graph_adj.inner.edges_out.get(rel)
             && let Some(list) = by_node.get(from)
             && list.len() <= 16
             && list.iter().any(|x| x.as_ref() == to)
@@ -511,12 +997,14 @@ impl Store {
             return false;
         }
         let rel_arc = self
+            .graph_adj
+            .inner
             .edges_out
             .get_key_value(rel)
             .map(|(k, _)| Arc::clone(k))
             .unwrap_or_else(|| Arc::<str>::from(rel));
-        let rel_out = self.edges_out.get(rel);
-        let rel_in = self.edges_in.get(rel);
+        let rel_out = self.graph_adj.inner.edges_out.get(rel);
+        let rel_in = self.graph_adj.inner.edges_in.get(rel);
         let from_arc = intern_node_arc(from, rel_out, rel_in, &self.by_id);
         let to_arc = if from == to {
             Arc::clone(&from_arc)
@@ -528,16 +1016,17 @@ impl Store {
             Arc::clone(&from_arc),
             Arc::clone(&to_arc),
         );
-        if !self.edge_keys.insert(key) {
+        let g = Arc::make_mut(&mut self.graph_adj.inner);
+        if !g.edge_keys.insert(key) {
             return false;
         }
-        self.edges_out
+        g.edges_out
             .entry(Arc::clone(&rel_arc))
             .or_default()
             .entry(Arc::clone(&from_arc))
             .or_default()
             .push(Arc::clone(&to_arc));
-        self.edges_in
+        g.edges_in
             .entry(rel_arc)
             .or_default()
             .entry(to_arc)
@@ -548,12 +1037,32 @@ impl Store {
             from: from.to_owned(),
             to: to.to_owned(),
         });
+        self.graph_adj.synced_epoch = self.edges.epoch();
         true
     }
 
     pub fn has_edge(&self, rel: &str, from: &str, to: &str) -> bool {
-        if self.edge_keys.len() == self.edges.len() {
+        if let Some(cg) = self.cold_graph.as_deref()
+            && cg.has_edge_str(rel, from, to)
+        {
+            return true;
+        }
+        if let Some(csr) = self.edges.peek_csr() {
+            let Some(rid) = csr.lookup_rel(rel) else {
+                return false;
+            };
+            let Some(rc) = csr.rel_csr(rid) else {
+                return false;
+            };
+            let (Some(u), Some(v)) = (csr.lookup_vid(from), csr.lookup_vid(to)) else {
+                return false;
+            };
+            return rc.has_edge(u, v);
+        }
+        if self.is_adj_synced() {
             return self
+                .graph_adj
+                .inner
                 .edges_out
                 .get(rel)
                 .and_then(|by_node| by_node.get(from))
@@ -565,19 +1074,12 @@ impl Store {
     }
 
     pub fn remove_edge(&mut self, rel: &str, from: &str, to: &str) -> bool {
-        let removed = if let Some((rel_arc, out_by_node)) = self.edges_out.get_key_value(rel)
-            && let Some((from_arc, _)) = out_by_node.get_key_value(from)
-            && let Some((to_arc, _)) = self.edges_in.get(rel).and_then(|m| m.get_key_value(to))
+        if let Some(cg) = self.cold_graph.as_deref()
+            && cg.has_edge_str(rel, from, to)
         {
-            let probe = std::mem::ManuallyDrop::new(unsafe {
-                (
-                    std::ptr::read(rel_arc),
-                    std::ptr::read(from_arc),
-                    std::ptr::read(to_arc),
-                )
-            });
-            self.edge_keys.remove(&*probe)
-        } else if self.edge_keys.len() != self.edges.len() {
+            self.promote_cold_graph();
+        }
+        if !self.is_adj_synced() {
             let before = self.edges.len();
             self.edges
                 .retain(|e| !(e.rel == rel && e.from == from && e.to == to));
@@ -586,34 +1088,141 @@ impl Store {
                 return true;
             }
             return false;
+        }
+        let has_key = if let Some((rel_arc, out_by_node)) =
+            self.graph_adj.inner.edges_out.get_key_value(rel)
+            && let Some((from_arc, _)) = out_by_node.get_key_value(from)
+            && let Some((to_arc, _)) = self
+                .graph_adj
+                .inner
+                .edges_in
+                .get(rel)
+                .and_then(|m| m.get_key_value(to))
+        {
+            let probe = std::mem::ManuallyDrop::new(unsafe {
+                (
+                    std::ptr::read(rel_arc),
+                    std::ptr::read(from_arc),
+                    std::ptr::read(to_arc),
+                )
+            });
+            self.graph_adj.inner.edge_keys.contains(&*probe)
+        } else {
+            false
+        };
+        let removed = if has_key {
+            let g = Arc::make_mut(&mut self.graph_adj.inner);
+            let (rel_arc, out_by_node) = g.edges_out.get_key_value(rel).unwrap();
+            let (from_arc, _) = out_by_node.get_key_value(from).unwrap();
+            let (to_arc, _) = g
+                .edges_in
+                .get(rel)
+                .and_then(|m| m.get_key_value(to))
+                .unwrap();
+            let probe2 = std::mem::ManuallyDrop::new(unsafe {
+                (
+                    std::ptr::read(rel_arc),
+                    std::ptr::read(from_arc),
+                    std::ptr::read(to_arc),
+                )
+            });
+            g.edge_keys.remove(&*probe2)
         } else {
             false
         };
         if !removed {
             return false;
         }
-        if let Some(by_node) = self.edges_out.get_mut(rel)
+        let g = Arc::make_mut(&mut self.graph_adj.inner);
+        if let Some(by_node) = g.edges_out.get_mut(rel)
             && let Some(list) = by_node.get_mut(from)
         {
             list.retain(|x| x.as_ref() != to);
         }
-        if let Some(by_node) = self.edges_in.get_mut(rel)
+        if let Some(by_node) = g.edges_in.get_mut(rel)
             && let Some(list) = by_node.get_mut(to)
         {
             list.retain(|x| x.as_ref() != from);
         }
         self.edges
             .retain(|e| !(e.rel == rel && e.from == from && e.to == to));
+        self.graph_adj.synced_epoch = self.edges.epoch();
         true
     }
 
     /// Compute graph degree statistics across all edges (`rel = None`) or a single relation (`LIN-1237`).
     pub fn graph_degree_stats(&self, rel: Option<&str>) -> GraphDegreeStats {
-        if let Some(target_rel) = rel
-            && self.edge_keys.len() == self.edges.len()
+        if self.edges.is_empty()
+            && let Some(cg) = self.cold_graph.as_deref()
         {
+            return cg.degree_stats(rel);
+        }
+        if let Some(csr) = self
+            .edges
+            .peek_csr()
+            .or_else(|| self.cold_graph.is_some().then(|| self.csr_graph_ref()))
+        {
+            if let Some(target_rel) = rel {
+                let Some(rc) = csr.rel_by_name(target_rel) else {
+                    return GraphDegreeStats::default();
+                };
+                let avg_out_degree = if rc.distinct_sources > 0 {
+                    rc.edge_count as f64 / rc.distinct_sources as f64
+                } else {
+                    0.0
+                };
+                return GraphDegreeStats {
+                    edge_count: rc.edge_count,
+                    distinct_sources: rc.distinct_sources,
+                    distinct_targets: rc.distinct_targets,
+                    max_out_degree: rc.max_out_degree,
+                    max_in_degree: rc.max_in_degree,
+                    avg_out_degree,
+                };
+            }
+            let mut edge_count = 0usize;
+            let mut distinct_sources = 0usize;
+            let mut distinct_targets = 0usize;
+            let mut max_out_degree = 0usize;
+            let mut max_in_degree = 0usize;
+            for u in 0..csr.num_vertices() as u32 {
+                let mut out_d = 0usize;
+                let mut in_d = 0usize;
+                for rc in csr.rels() {
+                    out_d += rc.out_neighbors(u).len();
+                    in_d += rc.in_neighbors(u).len();
+                }
+                if out_d > 0 {
+                    distinct_sources += 1;
+                    edge_count += out_d;
+                    max_out_degree = max_out_degree.max(out_d);
+                }
+                if in_d > 0 {
+                    distinct_targets += 1;
+                    max_in_degree = max_in_degree.max(in_d);
+                }
+            }
+            let avg_out_degree = if distinct_sources > 0 {
+                edge_count as f64 / distinct_sources as f64
+            } else {
+                0.0
+            };
+            return GraphDegreeStats {
+                edge_count,
+                distinct_sources,
+                distinct_targets,
+                max_out_degree,
+                max_in_degree,
+                avg_out_degree,
+            };
+        }
+
+        if let Some(target_rel) = rel
+            && self.is_adj_synced()
+        {
+            let g = &self.graph_adj.inner;
             let (edge_count, distinct_sources, max_out_degree) =
-                if let Some(out_map) = self.edges_out.get(target_rel) {
+                if let Some(out_map) = g.edges_out.get(target_rel) {
                     let mut count = 0usize;
                     let mut sources = 0usize;
                     let mut max_out = 0usize;
@@ -628,20 +1237,20 @@ impl Store {
                 } else {
                     (0, 0, 0)
                 };
-            let (distinct_targets, max_in_degree) =
-                if let Some(in_map) = self.edges_in.get(target_rel) {
-                    let mut targets = 0usize;
-                    let mut max_in = 0usize;
-                    for list in in_map.values() {
-                        if !list.is_empty() {
-                            targets += 1;
-                            max_in = max_in.max(list.len());
-                        }
+            let (distinct_targets, max_in_degree) = if let Some(in_map) = g.edges_in.get(target_rel)
+            {
+                let mut targets = 0usize;
+                let mut max_in = 0usize;
+                for list in in_map.values() {
+                    if !list.is_empty() {
+                        targets += 1;
+                        max_in = max_in.max(list.len());
                     }
-                    (targets, max_in)
-                } else {
-                    (0, 0)
-                };
+                }
+                (targets, max_in)
+            } else {
+                (0, 0)
+            };
             let avg_out_degree = if distinct_sources > 0 {
                 edge_count as f64 / distinct_sources as f64
             } else {
@@ -729,14 +1338,68 @@ impl Store {
         &self,
         node_exists: &dyn Fn(&str, &str, bool) -> bool,
     ) -> GraphConsistencyReport {
+        if self.edges.is_empty()
+            && let Some(cg) = self.cold_graph.as_deref()
+        {
+            let mut forward_edges = 0usize;
+            let mut reverse_edges = 0usize;
+            let mut forward_reverse_mismatches = 0usize;
+            let mut dangling_sources = 0usize;
+            let mut dangling_targets = 0usize;
+            for r in 0..cg.num_rels() {
+                let rid = r as u16;
+                let rel_s = cg.rel_name(rid).unwrap_or("");
+                for u in 0..cg.num_vertices() as u32 {
+                    let from_s = cg.vertex_str(u).unwrap_or("");
+                    for &v in cg.neighbors_vids(rid, u, false) {
+                        forward_edges += 1;
+                        let to_s = cg.vertex_str(v).unwrap_or("");
+                        if cg.neighbors_vids(rid, v, true).binary_search(&u).is_err() {
+                            forward_reverse_mismatches += 1;
+                        }
+                        if !node_exists(rel_s, from_s, false) {
+                            dangling_sources += 1;
+                        }
+                        if !node_exists(rel_s, to_s, true) {
+                            dangling_targets += 1;
+                        }
+                    }
+                    for &src in cg.neighbors_vids(rid, u, true) {
+                        reverse_edges += 1;
+                        if cg
+                            .neighbors_vids(rid, src, false)
+                            .binary_search(&u)
+                            .is_err()
+                        {
+                            forward_reverse_mismatches += 1;
+                        }
+                    }
+                }
+            }
+            let valid = forward_edges == cg.total_edges()
+                && reverse_edges == cg.total_edges()
+                && forward_reverse_mismatches == 0
+                && dangling_sources == 0
+                && dangling_targets == 0;
+            return GraphConsistencyReport {
+                valid,
+                forward_edges,
+                reverse_edges,
+                forward_reverse_mismatches,
+                dangling_sources,
+                dangling_targets,
+            };
+        }
+
         let mut forward_edges = 0usize;
         let mut reverse_edges = 0usize;
         let mut forward_reverse_mismatches = 0usize;
         let mut dangling_sources = 0usize;
         let mut dangling_targets = 0usize;
+        let g = &self.graph_adj.inner;
 
-        for (rel, by_src) in &self.edges_out {
-            let in_by_dst = self.edges_in.get(rel.as_ref());
+        for (rel, by_src) in &g.edges_out {
+            let in_by_dst = g.edges_in.get(rel.as_ref());
             for (src, dst_list) in by_src {
                 for dst in dst_list {
                     forward_edges += 1;
@@ -750,8 +1413,8 @@ impl Store {
             }
         }
 
-        for (rel, by_dst) in &self.edges_in {
-            let out_by_src = self.edges_out.get(rel.as_ref());
+        for (rel, by_dst) in &g.edges_in {
+            let out_by_src = g.edges_out.get(rel.as_ref());
             for (dst, src_list) in by_dst {
                 for src in src_list {
                     reverse_edges += 1;
@@ -766,7 +1429,7 @@ impl Store {
         }
 
         for e in &self.edges {
-            let in_fwd = self
+            let in_fwd = g
                 .edges_out
                 .get(e.rel.as_str())
                 .and_then(|m| m.get(e.from.as_str()))
@@ -782,8 +1445,8 @@ impl Store {
             }
         }
 
-        if self.edge_keys.len() != self.edges.len() {
-            forward_reverse_mismatches += self.edge_keys.len().abs_diff(self.edges.len());
+        if !self.is_adj_synced() || g.edge_keys.len() != self.edges.len() {
+            forward_reverse_mismatches += g.edge_keys.len().abs_diff(self.edges.len()).max(1);
         }
 
         let valid = forward_edges == self.edges.len()

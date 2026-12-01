@@ -991,6 +991,9 @@ impl Db {
         } else {
             None
         };
+        if store.has_any_edges() && store.cold_graph.is_none() {
+            let _ = store.csr_graph_ref();
+        }
         Some(PointGraphPlan {
             collection: collection.clone(),
             field: field.to_string(),

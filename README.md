@@ -689,6 +689,8 @@ lin --data ./replica --follower --cold serve --listen 127.0.0.1:7444 --primary 1
 lin client --connect 127.0.0.1:7443 --replica 127.0.0.1:7444 --consistency session --token secret 'events | take 10'
 ```
 
+Per-token роли: помимо основного `--token` (всегда admin) `serve` принимает повторяемый флаг `--role-token ROLE=TOKEN`, где ROLE — `admin`, `read-only` или `replica` (`lin --data ./db serve --token adm1n --role-token read-only=viewer1 --role-token replica=follower1`). Read-only токены могут только читать (запросы и partial summarize; insert/DDL/insert_batch/pull_sync отклоняются как unauthorized), replica-токены дополнительно могут тянуть поток репликации `pull_sync`. Проверка идёт на каждом соединении через session-политику `CapabilityPolicy` (включая zero-parse fast path execute), а базовая политика из `LinServer::start_with_policy` пересекается с ролевой — действует самое строгое. Тот же токен в `--token` и `--role-token` (или дважды в `--role-token`) — ошибка запуска; в API это `ServerConfig::token_roles: Vec<(String, ServerRole)>`.
+
 ### 2. Горизонтальный шардинг (`src/cluster.rs`, CLI `shard`)
 
 ```rust

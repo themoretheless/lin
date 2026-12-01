@@ -1,17 +1,22 @@
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, VecDeque};
+use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
 
 use crate::ast::MatchHop;
 use crate::error::Error;
 pub use crate::store::edges::{GraphConsistencyReport, GraphDegreeStats};
+use crate::store::graph_csr::{
+    AdaptiveVisitedVids, CsrGraph, GraphView, RelId, Vid, VisitedBitset,
+};
 use crate::store::row::FieldSlot;
 use crate::store::{Cell, Row, RowShape, Store, row_text};
 
-use super::Db;
+use super::{Db, ReadDb};
 
 /// Resource limits for bounded shortest-path graph traversals (`LIN-1222`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -58,7 +63,7 @@ pub(crate) fn edge_row(rel: &str, from: &str, to: &str) -> Row {
     )
 }
 
-/// Zero-allocation visited set for small subgraphs (`<= 16` nodes), spilling to `FxHashSet` on larger walks.
+/// Zero-allocation visited set for small string-keyed fallback walks (`<= 16` nodes).
 struct VisitedNodes<'a> {
     inline: SmallVec<[&'a str; 16]>,
     spilled: Option<FxHashSet<&'a str>>,
@@ -78,14 +83,6 @@ impl<'a> VisitedNodes<'a> {
         match &self.spilled {
             Some(set) => set.len(),
             None => self.inline.len(),
-        }
-    }
-
-    #[inline]
-    fn contains(&self, s: &str) -> bool {
-        match &self.spilled {
-            Some(set) => set.contains(s),
-            None => self.inline.contains(&s),
         }
     }
 
@@ -113,13 +110,52 @@ impl<'a> VisitedNodes<'a> {
     }
 }
 
-/// Zero-allocation visited edge set (`(from, to)`) for small subgraphs, spilling to `FxHashSet` past 16 edges.
-struct VisitedEdges<'a> {
+/// Zero-allocation visited edge set (`(from_vid << 32) | to_vid`) for CSR `graph_edges` walks.
+struct VisitedPackedEdges {
+    inline: SmallVec<[u64; 32]>,
+    spilled: Option<FxHashSet<u64>>,
+}
+
+impl VisitedPackedEdges {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            inline: SmallVec::new(),
+            spilled: None,
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, from_vid: Vid, to_vid: Vid) -> bool {
+        let packed = ((from_vid as u64) << 32) | (to_vid as u64);
+        if let Some(set) = &mut self.spilled {
+            return set.insert(packed);
+        }
+        if self.inline.contains(&packed) {
+            return false;
+        }
+        if self.inline.len() < 32 {
+            self.inline.push(packed);
+            return true;
+        }
+        let mut set: FxHashSet<u64> = FxHashSet::with_capacity_and_hasher(64, Default::default());
+        for &prev in &self.inline {
+            set.insert(prev);
+        }
+        self.inline.clear();
+        set.insert(packed);
+        self.spilled = Some(set);
+        true
+    }
+}
+
+/// Fallback string-pair visited edge set when dynamic `GraphAdjIndex` is used unsealed.
+struct VisitedStrEdges<'a> {
     inline: SmallVec<[(&'a str, &'a str); 16]>,
     spilled: Option<FxHashSet<(&'a str, &'a str)>>,
 }
 
-impl<'a> VisitedEdges<'a> {
+impl<'a> VisitedStrEdges<'a> {
     #[inline]
     fn new() -> Self {
         Self {
@@ -152,34 +188,49 @@ impl<'a> VisitedEdges<'a> {
     }
 }
 
-#[inline]
-fn edges_index_synced(store: &crate::store::Store) -> bool {
-    let n = store.edges.len();
-    if store.edge_keys.len() != n {
-        return false;
-    }
-    if n > 16 {
-        return true;
-    }
-    for (i, e) in store.edges.iter().enumerate() {
-        let in_adj = store
-            .edges_out
-            .get(e.rel.as_str())
-            .and_then(|m| m.get(e.from.as_str()))
-            .is_some_and(|v| v.iter().any(|dst| dst.as_ref() == e.to.as_str()));
-        if !in_adj {
-            return false;
-        }
-        for prev in &store.edges[..i] {
-            if prev == e {
-                return false;
-            }
-        }
-    }
-    true
-}
-
 impl Db {
+    /// Borrow or build the shared Copy-on-Write [`CsrGraph`] snapshot (`O(1)` once sealed).
+    #[inline]
+    pub fn csr_graph(&self) -> Arc<CsrGraph> {
+        self.store.csr_graph()
+    }
+
+    /// Spill all graph edges into a CRC32C-verified memory-mapped cold CSR segment (`LGRF\x01`).
+    pub fn spill_graph_to_cold(&mut self, path: impl AsRef<Path>) -> Result<usize, Error> {
+        self.reader_cache = None;
+        self.store.spill_graph_to_cold(path)
+    }
+
+    /// Attach an existing `LGRF\x01` cold CSR segment via zero-copy `mmap`.
+    pub fn attach_cold_graph(&mut self, path: impl AsRef<Path>) -> Result<usize, Error> {
+        self.reader_cache = None;
+        self.store.attach_cold_graph(path)
+    }
+
+    /// Promote an attached cold CSR graph segment back into hot `Store::edges`.
+    pub fn promote_cold_graph(&mut self) -> usize {
+        self.reader_cache = None;
+        self.store.promote_cold_graph()
+    }
+
+    /// Unconstrained bidirectional shortest path over flat `u32` CSR+CSC arrays (`O(b^(d/2))`).
+    pub fn bidirectional_shortest_path(
+        &self,
+        rel: &str,
+        start: &str,
+        goal: &str,
+        max_depth: usize,
+    ) -> Option<Vec<Arc<str>>> {
+        let (edge_rel, reverse) = match self.catalog.rel(rel).and_then(|r| r.reverse_of.as_deref())
+        {
+            Some(of) => (of, true),
+            _ => (rel, false),
+        };
+        self.store
+            .csr_graph_ref()
+            .bidirectional_shortest_path(edge_rel, start, goal, reverse, max_depth)
+    }
+
     pub(super) fn hop(
         &self,
         primary: &str,
@@ -187,7 +238,8 @@ impl Db {
         rel: &str,
         depth: i64,
     ) -> Result<Vec<Row>, Error> {
-        let (edge_rel, reverse) = match self.catalog.rel(rel).and_then(|r| r.reverse_of.as_deref()) {
+        let (edge_rel, reverse) = match self.catalog.rel(rel).and_then(|r| r.reverse_of.as_deref())
+        {
             Some(of) => (of, true),
             _ => (rel, false),
         };
@@ -195,7 +247,7 @@ impl Db {
         if self.gpu.is_some() {
             return self.gpu_walk_rows(primary, rows, edge_rel, reverse, depth, false);
         }
-        if rows.is_empty() || self.store.edges.is_empty() {
+        if rows.is_empty() || !self.store.has_any_edges() {
             return Ok(Vec::new());
         }
 
@@ -221,43 +273,36 @@ impl Db {
         reverse: bool,
         depth: i64,
     ) -> Result<Vec<Row>, Error> {
-        if seeds.is_empty() || self.store.edges.is_empty() {
+        if seeds.is_empty() || !self.store.has_any_edges() {
             return Ok(Vec::new());
         }
 
-        let synced = edges_index_synced(&self.store);
-        let by_node: Option<&FxHashMap<Arc<str>, Vec<Arc<str>>>> = if synced {
-            let map = if reverse {
-                &self.store.edges_in
-            } else {
-                &self.store.edges_out
+        if let Some(gv) = self.store.adaptive_graph_view() {
+            return self.hop_seeds_csr(gv, primary, seeds, edge_rel, reverse, depth);
+        }
+
+        // Single-shot unsealed fallback over CoW `GraphAdjIndex` (`O(1)` after single-edge write).
+        let mut reached: Vec<&str> = Vec::new();
+        if self.store.is_adj_synced() {
+            let g = &self.store.graph_adj.inner;
+            let map = if reverse { &g.edges_in } else { &g.edges_out };
+            let Some(by_node) = map.get(edge_rel) else {
+                return Ok(Vec::new());
             };
-            let found = map.get(edge_rel);
-            if found.is_none() {
+            let mut frontier: SmallVec<[&str; 8]> = SmallVec::new();
+            let mut next: SmallVec<[&str; 8]> = SmallVec::new();
+            let mut seen = VisitedNodes::new();
+            for &s in seeds {
+                if seen.insert(s) {
+                    frontier.push(s);
+                }
+            }
+            if frontier.is_empty() {
                 return Ok(Vec::new());
             }
-            found
-        } else {
-            None
-        };
-
-        let mut frontier: SmallVec<[&str; 8]> = SmallVec::new();
-        let mut next: SmallVec<[&str; 8]> = SmallVec::new();
-        let mut seen = VisitedNodes::new();
-        for &s in seeds {
-            if seen.insert(s) {
-                frontier.push(s);
-            }
-        }
-        if frontier.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let mut reached: Vec<&str> = Vec::new();
-        let depth = depth.clamp(1, 3);
-        for _ in 0..depth {
-            next.clear();
-            if let Some(by_node) = by_node {
+            let depth = depth.clamp(1, 3);
+            for _ in 0..depth {
+                next.clear();
                 for &src in &frontier {
                     if let Some(list) = by_node.get(src) {
                         for dst_arc in list {
@@ -269,52 +314,111 @@ impl Db {
                         }
                     }
                 }
-            } else {
-                for &src in &frontier {
-                    for e in &self.store.edges {
-                        if e.rel == edge_rel {
-                            let dst = if reverse {
-                                if e.to == src {
-                                    Some(e.from.as_str())
-                                } else {
-                                    None
-                                }
-                            } else if e.from == src {
-                                Some(e.to.as_str())
-                            } else {
-                                None
-                            };
-                            if let Some(dst) = dst
-                                && seen.insert(dst)
-                            {
-                                next.push(dst);
-                                reached.push(dst);
-                            }
-                        }
-                    }
+                if seen.len() > self.quotas.max_graph_expansion {
+                    return Err(Error::runtime(format!(
+                        "graph expansion count {} exceeds max_graph_expansion quota {}",
+                        seen.len(),
+                        self.quotas.max_graph_expansion
+                    )));
                 }
+                if reached.len() >= 300 || next.is_empty() {
+                    break;
+                }
+                std::mem::swap(&mut frontier, &mut next);
             }
-            if seen.len() > self.quotas.max_graph_expansion {
-                return Err(Error::runtime(format!(
-                    "graph expansion count {} exceeds max_graph_expansion quota {}",
-                    seen.len(),
-                    self.quotas.max_graph_expansion
-                )));
-            }
-            if reached.len() >= 300 || next.is_empty() {
-                break;
-            }
-            std::mem::swap(&mut frontier, &mut next);
+        } else {
+            return self.hop_seeds_csr(
+                self.store.graph_view(),
+                primary,
+                seeds,
+                edge_rel,
+                reverse,
+                depth,
+            );
         }
 
         if reached.is_empty() {
             return Ok(Vec::new());
         }
         reached.sort_unstable();
+        self.materialize_hop_keys(primary, reached.into_iter())
+    }
 
-        let mut out = Vec::with_capacity(reached.len().min(300));
-        // A cold collection resolves the reached keys with point reads on the engine
-        // instead of the in-memory id maps, which would pull it into memory.
+    fn hop_seeds_csr<'a>(
+        &self,
+        gv: GraphView<'a>,
+        primary: &str,
+        seeds: &[&str],
+        edge_rel: &str,
+        reverse: bool,
+        depth: i64,
+    ) -> Result<Vec<Row>, Error> {
+        let Some(rid) = gv.lookup_rel(edge_rel) else {
+            return Ok(Vec::new());
+        };
+        let num_v = gv.num_vertices();
+        let mut seen = AdaptiveVisitedVids::new(num_v);
+        let mut frontier: SmallVec<[Vid; 16]> = SmallVec::new();
+        let mut next: SmallVec<[Vid; 16]> = SmallVec::new();
+        // Count distinct seed strings (even seeds absent from `gv` count toward visited quota).
+        let mut extra_seed_count = 0usize;
+        let mut extra_seeds: SmallVec<[&str; 4]> = SmallVec::new();
+        for &s in seeds {
+            if let Some(vid) = gv.lookup_vid(s) {
+                if seen.insert(vid) {
+                    frontier.push(vid);
+                }
+            } else if !extra_seeds.contains(&s) {
+                extra_seeds.push(s);
+                extra_seed_count += 1;
+            }
+        }
+        if frontier.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut reached_vids: SmallVec<[Vid; 32]> = SmallVec::new();
+        let depth = depth.clamp(1, 3);
+        for _ in 0..depth {
+            next.clear();
+            for &u in &frontier {
+                for &v in gv.neighbors(rid, u, reverse) {
+                    if seen.insert(v) {
+                        next.push(v);
+                        reached_vids.push(v);
+                    }
+                }
+            }
+            let total_seen = seen.len() + extra_seed_count;
+            if total_seen > self.quotas.max_graph_expansion {
+                return Err(Error::runtime(format!(
+                    "graph expansion count {} exceeds max_graph_expansion quota {}",
+                    total_seen, self.quotas.max_graph_expansion
+                )));
+            }
+            if reached_vids.len() >= 300 || next.is_empty() {
+                break;
+            }
+            std::mem::swap(&mut frontier, &mut next);
+        }
+
+        if reached_vids.is_empty() {
+            return Ok(Vec::new());
+        }
+        // `Vid` order IS UTF-8 lexicographical order — integer sort replaces string comparisons!
+        reached_vids.sort_unstable();
+        self.materialize_hop_keys(
+            primary,
+            reached_vids.into_iter().map(|vid| gv.vertex_str(vid)),
+        )
+    }
+
+    fn materialize_hop_keys<'a>(
+        &self,
+        primary: &str,
+        reached: impl Iterator<Item = &'a str>,
+    ) -> Result<Vec<Row>, Error> {
+        let mut out = Vec::new();
         let docs_cold = self.store.is_disk_backed("docs");
         let primary_cold = self.store.is_disk_backed(primary);
         if docs_cold || primary_cold {
@@ -339,9 +443,9 @@ impl Db {
                 };
                 if let Some(row) = row {
                     out.push(row);
-                }
-                if out.len() >= 300 {
-                    break;
+                    if out.len() >= 300 {
+                        break;
+                    }
                 }
             }
             return Ok(out);
@@ -380,7 +484,8 @@ impl Db {
         rel: &str,
         depth: i64,
     ) -> Result<Vec<Row>, Error> {
-        let (edge_rel, reverse) = match self.catalog.rel(rel).and_then(|r| r.reverse_of.as_deref()) {
+        let (edge_rel, reverse) = match self.catalog.rel(rel).and_then(|r| r.reverse_of.as_deref())
+        {
             Some(of) => (of, true),
             _ => (rel, false),
         };
@@ -388,7 +493,7 @@ impl Db {
         if self.gpu.is_some() {
             return self.gpu_walk_rows("docs", rows, edge_rel, reverse, depth, true);
         }
-        if rows.is_empty() || self.store.edges.is_empty() {
+        if rows.is_empty() || !self.store.has_any_edges() {
             return Ok(Vec::new());
         }
 
@@ -415,26 +520,30 @@ impl Db {
         reverse: bool,
         depth: i64,
     ) -> Result<Vec<Row>, Error> {
-        if seeds.is_empty() || self.store.edges.is_empty() {
+        if seeds.is_empty() || !self.store.has_any_edges() {
             return Ok(Vec::new());
         }
 
-        let synced = edges_index_synced(&self.store);
-        let by_node: Option<&FxHashMap<Arc<str>, Vec<Arc<str>>>> = if synced {
-            let map = if reverse {
-                &self.store.edges_in
-            } else {
-                &self.store.edges_out
-            };
-            let found = map.get(edge_rel);
-            if found.is_none() {
-                return Ok(Vec::new());
-            }
-            found
-        } else {
-            None
-        };
+        if let Some(gv) = self.store.adaptive_graph_view() {
+            return self.graph_edges_seeds_csr(gv, seeds, edge_rel, rel_cell, reverse, depth);
+        }
 
+        // Single-shot unsealed fallback over CoW `GraphAdjIndex`.
+        if !self.store.is_adj_synced() {
+            return self.graph_edges_seeds_csr(
+                self.store.graph_view(),
+                seeds,
+                edge_rel,
+                rel_cell,
+                reverse,
+                depth,
+            );
+        }
+        let g = &self.store.graph_adj.inner;
+        let map = if reverse { &g.edges_in } else { &g.edges_out };
+        let Some(by_node) = map.get(edge_rel) else {
+            return Ok(Vec::new());
+        };
         let mut frontier: SmallVec<[&str; 8]> = SmallVec::new();
         let mut next: SmallVec<[&str; 8]> = SmallVec::new();
         let mut seen_nodes = VisitedNodes::new();
@@ -447,36 +556,29 @@ impl Db {
             return Ok(Vec::new());
         }
 
-        let mut seen_edges = VisitedEdges::new();
+        let mut seen_edges = VisitedStrEdges::new();
         let mut out = Vec::new();
         let depth = depth.clamp(1, 3);
         let shape = edge_shape();
 
         for _ in 0..depth {
             next.clear();
-            if let Some(by_node) = by_node {
-                let mut active_src: Option<(&Arc<str>, &[Arc<str>])> = None;
-                let mut multi_active = false;
-                for &src in &frontier {
-                    if let Some((src_arc, list)) = by_node.get_key_value(src)
-                        && !list.is_empty()
-                    {
-                        if active_src.is_some() {
-                            multi_active = true;
-                            break;
-                        }
-                        active_src = Some((src_arc, list.as_slice()));
-                    }
-                }
-                if !multi_active {
-                    let Some((src_arc, list)) = active_src else {
-                        break;
-                    };
-                    let src = src_arc.as_ref();
+            frontier.sort_unstable();
+            for &src in &frontier {
+                if let Some((src_arc, list)) = by_node.get_key_value(src)
+                    && !list.is_empty()
+                {
+                    let src_s = src_arc.as_ref();
                     let src_cell = Cell::from_arc_str(src_arc);
-                    for dst_arc in list {
-                        let dst = dst_arc.as_ref();
-                        let edge_pair = if reverse { (dst, src) } else { (src, dst) };
+                    let mut sorted_dsts: SmallVec<[&Arc<str>; 16]> = list.iter().collect();
+                    sorted_dsts.sort_unstable();
+                    for dst_arc in sorted_dsts {
+                        let dst_s = dst_arc.as_ref();
+                        let edge_pair = if reverse {
+                            (dst_s, src_s)
+                        } else {
+                            (src_s, dst_s)
+                        };
                         if seen_edges.insert(edge_pair) {
                             let (from_cell, to_cell) = if reverse {
                                 (Cell::from_arc_str(dst_arc), src_cell.clone_for_borrow())
@@ -491,58 +593,10 @@ impl Db {
                                 return Ok(out);
                             }
                         }
-                        if seen_nodes.insert(dst) {
-                            next.push(dst);
+                        if seen_nodes.insert(dst_s) {
+                            next.push(dst_s);
                         }
                     }
-                    if seen_nodes.len() > self.quotas.max_graph_expansion {
-                        return Err(Error::runtime(format!(
-                            "graph expansion count {} exceeds max_graph_expansion quota {}",
-                            seen_nodes.len(),
-                            self.quotas.max_graph_expansion
-                        )));
-                    }
-                    if next.is_empty() {
-                        break;
-                    }
-                    std::mem::swap(&mut frontier, &mut next);
-                    continue;
-                }
-            }
-
-            let mut frontier_set = VisitedNodes::new();
-            for &n in &frontier {
-                frontier_set.insert(n);
-            }
-            for e in &self.store.edges {
-                if e.rel != edge_rel {
-                    continue;
-                }
-                let (src, dst) = if reverse {
-                    (e.to.as_str(), e.from.as_str())
-                } else {
-                    (e.from.as_str(), e.to.as_str())
-                };
-                if !frontier_set.contains(src) {
-                    continue;
-                }
-                let from_s = e.from.as_str();
-                let to_s = e.to.as_str();
-                if seen_edges.insert((from_s, to_s)) {
-                    out.push(Row::from_parts(
-                        Arc::clone(shape),
-                        [
-                            Cell::from_text(from_s),
-                            rel_cell.clone_for_borrow(),
-                            Cell::from_text(to_s),
-                        ],
-                    ));
-                    if out.len() >= 300 {
-                        return Ok(out);
-                    }
-                }
-                if seen_nodes.insert(dst) {
-                    next.push(dst);
                 }
             }
             if seen_nodes.len() > self.quotas.max_graph_expansion {
@@ -550,6 +604,94 @@ impl Db {
                     "graph expansion count {} exceeds max_graph_expansion quota {}",
                     seen_nodes.len(),
                     self.quotas.max_graph_expansion
+                )));
+            }
+            if next.is_empty() {
+                break;
+            }
+            std::mem::swap(&mut frontier, &mut next);
+        }
+        Ok(out)
+    }
+
+    fn graph_edges_seeds_csr(
+        &self,
+        gv: GraphView<'_>,
+        seeds: &[&str],
+        edge_rel: &str,
+        rel_cell: &Cell,
+        reverse: bool,
+        depth: i64,
+    ) -> Result<Vec<Row>, Error> {
+        let Some(rid) = gv.lookup_rel(edge_rel) else {
+            return Ok(Vec::new());
+        };
+        let num_v = gv.num_vertices();
+        let mut seen_nodes = AdaptiveVisitedVids::new(num_v);
+        let mut frontier: SmallVec<[Vid; 16]> = SmallVec::new();
+        let mut next: SmallVec<[Vid; 16]> = SmallVec::new();
+        let mut extra_seed_count = 0usize;
+        let mut extra_seeds: SmallVec<[&str; 4]> = SmallVec::new();
+        for &s in seeds {
+            if let Some(vid) = gv.lookup_vid(s) {
+                if seen_nodes.insert(vid) {
+                    frontier.push(vid);
+                }
+            } else if !extra_seeds.contains(&s) {
+                extra_seeds.push(s);
+                extra_seed_count += 1;
+            }
+        }
+        if frontier.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut seen_edges = VisitedPackedEdges::new();
+        let mut out = Vec::new();
+        let depth = depth.clamp(1, 3);
+        let shape = edge_shape();
+
+        for _ in 0..depth {
+            next.clear();
+            if frontier.len() > 1 {
+                frontier.sort_unstable();
+            }
+            for &src_vid in &frontier {
+                let nbrs = gv.neighbors(rid, src_vid, reverse);
+                if nbrs.is_empty() {
+                    continue;
+                }
+                let src_cell = gv.vertex_cell(src_vid);
+                for &dst_vid in nbrs {
+                    let (from_vid, to_vid) = if reverse {
+                        (dst_vid, src_vid)
+                    } else {
+                        (src_vid, dst_vid)
+                    };
+                    if seen_edges.insert(from_vid, to_vid) {
+                        let (from_cell, to_cell) = if reverse {
+                            (gv.vertex_cell(dst_vid), src_cell.clone_for_borrow())
+                        } else {
+                            (src_cell.clone_for_borrow(), gv.vertex_cell(dst_vid))
+                        };
+                        out.push(Row::from_parts(
+                            Arc::clone(shape),
+                            [from_cell, rel_cell.clone_for_borrow(), to_cell],
+                        ));
+                        if out.len() >= 300 {
+                            return Ok(out);
+                        }
+                    }
+                    if seen_nodes.insert(dst_vid) {
+                        next.push(dst_vid);
+                    }
+                }
+            }
+            let total_seen = seen_nodes.len() + extra_seed_count;
+            if total_seen > self.quotas.max_graph_expansion {
+                return Err(Error::runtime(format!(
+                    "graph expansion count {} exceeds max_graph_expansion quota {}",
+                    total_seen, self.quotas.max_graph_expansion
                 )));
             }
             if next.is_empty() {
@@ -577,12 +719,24 @@ impl Db {
                 }
             }
         }
+        if !self.store.has_any_edges() {
+            return if hops.is_empty() {
+                Ok(cur)
+            } else {
+                Ok(Vec::new())
+            };
+        }
+        let gv = self.store.graph_view();
         let mut prev_bind = start;
         for hop in hops {
             if cur.is_empty() {
                 break;
             }
-            let (edge_rel, rev_catalog) = match self.catalog.rel(&hop.rel).and_then(|r| r.reverse_of.as_deref()) {
+            let (edge_rel, rev_catalog) = match self
+                .catalog
+                .rel(&hop.rel)
+                .and_then(|r| r.reverse_of.as_deref())
+            {
                 Some(of) => (of, true),
                 _ => (hop.rel.as_str(), false),
             };
@@ -604,17 +758,7 @@ impl Db {
                 )
             });
             let rel_cell = Cell::from_text(edge_rel);
-            let synced = edges_index_synced(&self.store);
-            let by_node = if synced {
-                let map = if reverse {
-                    &self.store.edges_in
-                } else {
-                    &self.store.edges_out
-                };
-                map.get(edge_rel)
-            } else {
-                None
-            };
+            let rid_opt = gv.lookup_rel(edge_rel);
 
             let mut id_slot = FieldSlot::new(id_key);
             let mut uri_slot = FieldSlot::new(uri_key);
@@ -647,21 +791,22 @@ impl Db {
                     }
                     continue;
                 }
-                self.match_expand_hop_cpu(
-                    primary,
-                    row,
-                    hop,
-                    &keys,
-                    edge_rel,
-                    &rel_cell,
-                    reverse,
-                    synced,
-                    by_node,
-                    edge_out_keys.as_ref(),
-                    &mut next_rows,
-                )?;
-                if next_rows.len() >= 300 {
-                    return Ok(next_rows);
+                if let Some(rid) = rid_opt {
+                    self.match_expand_hop_csr(
+                        gv,
+                        rid,
+                        primary,
+                        row,
+                        hop,
+                        &keys,
+                        &rel_cell,
+                        reverse,
+                        edge_out_keys.as_ref(),
+                        &mut next_rows,
+                    )?;
+                    if next_rows.len() >= 300 {
+                        return Ok(next_rows);
+                    }
                 }
             }
             cur = next_rows;
@@ -671,31 +816,28 @@ impl Db {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn match_expand_hop_cpu(
+    fn match_expand_hop_csr(
         &self,
+        gv: GraphView<'_>,
+        rid: RelId,
         primary: &str,
         row: &Row,
         hop: &MatchHop,
         keys: &[&str],
-        edge_rel: &str,
         rel_cell: &Cell,
         reverse: bool,
-        synced: bool,
-        by_node: Option<&FxHashMap<Arc<str>, Vec<Arc<str>>>>,
         edge_out_keys: Option<&(String, String, String)>,
         out: &mut Vec<Row>,
     ) -> Result<(), Error> {
-        type VisitedPath<'a> = SmallVec<[&'a str; 8]>;
-        type GraphSearchFrame<'a> = (
-            &'a str,
-            i64,
-            VisitedPath<'a>,
-            Option<(&'a str, &'a str)>,
-        );
+        type VisitedPath = SmallVec<[Vid; 8]>;
+        type GraphSearchFrame = (Vid, i64, VisitedPath, Option<(Vid, Vid)>);
+
         for &start_key in keys {
-            let mut stack: Vec<GraphSearchFrame<'_>> =
-                vec![(start_key, 0, SmallVec::new(), None)];
-            let mut expansions = 0;
+            let Some(start_vid) = gv.lookup_vid(start_key) else {
+                continue;
+            };
+            let mut stack: Vec<GraphSearchFrame> = vec![(start_vid, 0, SmallVec::new(), None)];
+            let mut expansions = 0usize;
             while let Some((at, depth, mut visited, last_edge)) = stack.pop() {
                 expansions += 1;
                 if expansions > self.quotas.max_graph_expansion {
@@ -707,17 +849,23 @@ impl Db {
                 if depth > 0
                     && depth >= hop.min_depth
                     && depth <= hop.max_depth
-                    && let Some(node) = self.resolve_node_ref(primary, at)
+                    && let Some(node) = self.resolve_node_cow(primary, gv.vertex_str(at))
                 {
                     let mut merged = row.clone();
-                    for (k, v) in node {
-                        super::join::insert_prefixed(&mut merged, &hop.bind, k, v.clone_for_borrow());
+                    for (k, v) in node.as_ref() {
+                        super::join::insert_prefixed(
+                            &mut merged,
+                            &hop.bind,
+                            k,
+                            v.clone_for_borrow(),
+                        );
                     }
-                    if let (Some((k_rel, k_from, k_to)), Some((f, t))) = (edge_out_keys, last_edge)
+                    if let (Some((k_rel, k_from, k_to)), Some((f_vid, t_vid))) =
+                        (edge_out_keys, last_edge)
                     {
                         merged.insert(k_rel.as_str(), rel_cell.clone_for_borrow());
-                        merged.insert(k_from.as_str(), Cell::from_text(f));
-                        merged.insert(k_to.as_str(), Cell::from_text(t));
+                        merged.insert(k_from.as_str(), gv.vertex_cell(f_vid));
+                        merged.insert(k_to.as_str(), gv.vertex_cell(t_vid));
                     }
                     out.push(merged);
                     if out.len() >= 300 {
@@ -728,40 +876,19 @@ impl Db {
                     continue;
                 }
                 visited.push(at);
-                if let Some(by_node) = by_node {
-                    if let Some(list) = by_node.get(at) {
-                        for dst_arc in list {
-                            let dst = dst_arc.as_ref();
-                            if visited.contains(&dst) {
-                                continue;
-                            }
-                            let (from, to) = if reverse { (dst, at) } else { (at, dst) };
-                            stack.push((dst, depth + 1, visited.clone(), Some((from, to))));
-                        }
+                for &dst in gv.neighbors(rid, at, reverse) {
+                    if visited.contains(&dst) {
+                        continue;
                     }
-                } else if !synced || self.store.edges.len() <= 16 {
-                    for e in &self.store.edges {
-                        if e.rel == edge_rel {
-                            let dst = if reverse {
-                                (e.to == at).then_some(e.from.as_str())
-                            } else {
-                                (e.from == at).then_some(e.to.as_str())
-                            };
-                            if let Some(dst) = dst {
-                                if visited.contains(&dst) {
-                                    continue;
-                                }
-                                let (from, to) = if reverse { (dst, at) } else { (at, dst) };
-                                stack.push((dst, depth + 1, visited.clone(), Some((from, to))));
-                            }
-                        }
-                    }
+                    let (from_v, to_v) = if reverse { (dst, at) } else { (at, dst) };
+                    stack.push((dst, depth + 1, visited.clone(), Some((from_v, to_v))));
                 }
             }
         }
         Ok(())
     }
 
+    #[cfg(feature = "gpu")]
     pub(super) fn resolve_node_ref(&self, primary: &str, key: &str) -> Option<&Row> {
         if let Some(row) = self.store.find_doc_key(key) {
             return Some(row);
@@ -775,6 +902,37 @@ impl Db {
                 .collection(primary)
                 .iter()
                 .find(|r| row_text(r, "id") == Some(key));
+        }
+        None
+    }
+
+    fn resolve_node_cow(&self, primary: &str, key: &str) -> Option<Cow<'_, Row>> {
+        if self.store.is_disk_backed("docs") {
+            if let Some(r) = self
+                .store
+                .disk_point_row("docs", "id", key)
+                .or_else(|| self.store.disk_point_row("docs", "uri", key))
+            {
+                return Some(Cow::Owned(r));
+            }
+        } else if let Some(row) = self.store.find_doc_key(key) {
+            return Some(Cow::Borrowed(row));
+        }
+        if primary != "docs" {
+            if self.store.is_disk_backed(primary) {
+                if let Some(r) = self.store.disk_point_row(primary, "id", key) {
+                    return Some(Cow::Owned(r));
+                }
+            } else if let Some(row) = self.store.get_by_id(primary, key) {
+                return Some(Cow::Borrowed(row));
+            } else if let Some(row) = self
+                .store
+                .collection(primary)
+                .iter()
+                .find(|r| row_text(r, "id") == Some(key))
+            {
+                return Some(Cow::Borrowed(row));
+            }
         }
         None
     }
@@ -799,7 +957,8 @@ impl Db {
         allow_node: &dyn Fn(&str) -> bool,
         allow_edge: &dyn Fn(&str, &str) -> bool,
     ) -> Result<Option<GraphTraversalExplanation>, Error> {
-        let (edge_rel, reverse) = match self.catalog.rel(rel).and_then(|r| r.reverse_of.as_deref()) {
+        let (edge_rel, reverse) = match self.catalog.rel(rel).and_then(|r| r.reverse_of.as_deref())
+        {
             Some(of) => (of, true),
             _ => (rel, false),
         };
@@ -825,7 +984,8 @@ impl Db {
         allow_node: &dyn Fn(&str) -> bool,
         edge_weight: &dyn Fn(&str, &str) -> Option<f64>,
     ) -> Result<Option<(f64, GraphTraversalExplanation)>, Error> {
-        let (edge_rel, reverse) = match self.catalog.rel(rel).and_then(|r| r.reverse_of.as_deref()) {
+        let (edge_rel, reverse) = match self.catalog.rel(rel).and_then(|r| r.reverse_of.as_deref())
+        {
             Some(of) => (of, true),
             _ => (rel, false),
         };
@@ -842,39 +1002,39 @@ impl Db {
     }
 }
 
+impl ReadDb {
+    /// Borrow or build the shared Copy-on-Write [`CsrGraph`] snapshot (`O(1)` once sealed).
+    #[inline]
+    pub fn csr_graph(&self) -> Arc<CsrGraph> {
+        self.store_ref().csr_graph()
+    }
+}
+
 #[inline]
 fn frontier_entry_bytes(node: &str) -> usize {
     node.len().saturating_add(32)
 }
 
-fn sorted_neighbors(store: &Store, rel: &str, node: &str, reverse: bool) -> Vec<String> {
-    let mut nbrs = Vec::new();
-    store.for_each_neighbor(rel, node, reverse, |dst| {
-        nbrs.push(dst.to_owned());
-    });
-    nbrs.sort_unstable();
-    nbrs.dedup();
-    nbrs
-}
-
-fn reconstruct_cell_path(parent: &FxHashMap<String, String>, start: &str, goal: &str) -> Vec<Cell> {
-    let mut rev_nodes: Vec<&str> = vec![goal];
+fn reconstruct_vid_path(gv: GraphView<'_>, parent: &[u32], start: Vid, goal: Vid) -> Vec<Cell> {
+    let mut rev_vids: Vec<Vid> = vec![goal];
     let mut cur = goal;
     while cur != start {
-        let Some(prev) = parent.get(cur) else {
+        let prev = parent[cur as usize];
+        if prev == u32::MAX {
             break;
-        };
-        rev_nodes.push(prev.as_str());
-        cur = prev.as_str();
+        }
+        rev_vids.push(prev);
+        cur = prev;
     }
-    rev_nodes
+    rev_vids
         .into_iter()
         .rev()
-        .map(Cell::from_text)
+        .map(|vid| gv.vertex_cell(vid))
         .collect()
 }
 
-/// Unweighted shortest-path BFS with node/edge filters and frontier node/byte caps
+/// Unweighted shortest-path BFS over flat `u32` CSR/CSC slices (`GraphView`) with
+/// zero per-step string allocations, bitset visited tracking, and frontier caps
 /// (`LIN-1215`, `LIN-1217`, `LIN-1218`, `LIN-1220`, `LIN-1222`, `LIN-1228`, `LIN-1239`).
 #[allow(clippy::too_many_arguments)]
 pub fn shortest_unweighted_path(
@@ -906,32 +1066,47 @@ pub fn shortest_unweighted_path(
         }));
     }
 
-    let mut queue: VecDeque<(String, usize)> = VecDeque::new();
-    let mut visited: FxHashSet<String> = FxHashSet::default();
-    let mut parent: FxHashMap<String, String> = FxHashMap::default();
+    let gv = store.graph_view();
+    let Some(rid) = gv.lookup_rel(rel) else {
+        return Ok(None);
+    };
+    let Some(start_vid) = gv.lookup_vid(start) else {
+        return Ok(None);
+    };
+    // Note: `goal` may not exist in the graph (`ISLAND`), yet BFS from `start` must still
+    // run so tight frontier budget checks trigger deterministically before exhausting!
+    let goal_vid_opt = gv.lookup_vid(goal);
 
-    visited.insert(start.to_owned());
-    queue.push_back((start.to_owned(), 0));
+    let num_v = gv.num_vertices();
+    let mut queue: VecDeque<(Vid, usize)> = VecDeque::new();
+    let mut visited = VisitedBitset::with_vertices(num_v);
+    let mut parent = vec![u32::MAX; num_v];
+
+    visited.insert(start_vid);
+    queue.push_back((start_vid, 0));
     let mut frontier_bytes = init_bytes;
     let mut max_frontier_len = 1usize;
     let mut expanded_edges = 0usize;
 
-    while let Some((curr, depth)) = queue.pop_front() {
-        frontier_bytes = frontier_bytes.saturating_sub(frontier_entry_bytes(&curr));
+    while let Some((curr_vid, depth)) = queue.pop_front() {
+        let curr_s = gv.vertex_str(curr_vid);
+        frontier_bytes = frontier_bytes.saturating_sub(frontier_entry_bytes(curr_s));
         if depth >= budget.max_depth {
             continue;
         }
-        for dst in sorted_neighbors(store, rel, &curr, reverse) {
+        // `gv.neighbors` is already canonically sorted & deduplicated in `O(1)`!
+        for &dst_vid in gv.neighbors(rid, curr_vid, reverse) {
             expanded_edges += 1;
-            if !allow_node(&dst) || !allow_edge(&curr, &dst) {
+            let dst_s = gv.vertex_str(dst_vid);
+            if !allow_node(dst_s) || !allow_edge(curr_s, dst_s) {
                 continue;
             }
-            if !visited.insert(dst.clone()) {
+            if !visited.insert(dst_vid) {
                 continue;
             }
-            parent.insert(dst.clone(), curr.clone());
-            if dst == goal {
-                let path = reconstruct_cell_path(&parent, start, goal);
+            parent[dst_vid as usize] = curr_vid;
+            if Some(dst_vid) == goal_vid_opt {
+                let path = reconstruct_vid_path(gv, &parent, start_vid, dst_vid);
                 return Ok(Some(GraphTraversalExplanation {
                     visited_nodes: visited.len(),
                     expanded_edges,
@@ -939,7 +1114,7 @@ pub fn shortest_unweighted_path(
                     path,
                 }));
             }
-            let entry_b = frontier_entry_bytes(&dst);
+            let entry_b = frontier_entry_bytes(dst_s);
             let next_len = queue.len() + 1;
             let next_bytes = frontier_bytes.saturating_add(entry_b);
             if next_len > budget.max_frontier_nodes || next_bytes > budget.max_frontier_bytes {
@@ -949,7 +1124,7 @@ pub fn shortest_unweighted_path(
                 )));
             }
             frontier_bytes = next_bytes;
-            queue.push_back((dst, depth + 1));
+            queue.push_back((dst_vid, depth + 1));
             if queue.len() > max_frontier_len {
                 max_frontier_len = queue.len();
             }
@@ -959,41 +1134,43 @@ pub fn shortest_unweighted_path(
     Ok(None)
 }
 
-#[derive(Clone, Debug)]
-struct WeightedState {
+#[derive(Clone, Copy, Debug)]
+struct WeightedVidState {
     cost: f64,
     hops: usize,
-    node: String,
+    vid: Vid,
 }
 
-impl PartialEq for WeightedState {
+impl PartialEq for WeightedVidState {
     fn eq(&self, other: &Self) -> bool {
         self.cost.to_bits() == other.cost.to_bits()
             && self.hops == other.hops
-            && self.node == other.node
+            && self.vid == other.vid
     }
 }
 
-impl Eq for WeightedState {}
+impl Eq for WeightedVidState {}
 
-impl PartialOrd for WeightedState {
+impl PartialOrd for WeightedVidState {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
-impl Ord for WeightedState {
+impl Ord for WeightedVidState {
     fn cmp(&self, other: &Self) -> Ordering {
+        // Because `Vid` ordering == UTF-8 lexicographical string ordering, comparing `vid`
+        // preserves exact deterministic tie-breaking with zero heap string allocations!
         other
             .cost
             .total_cmp(&self.cost)
             .then_with(|| other.hops.cmp(&self.hops))
-            .then_with(|| other.node.cmp(&self.node))
+            .then_with(|| other.vid.cmp(&self.vid))
     }
 }
 
-/// Non-negative weighted shortest-path Dijkstra with node/edge predicates and frontier caps
-/// (`LIN-1216`..`LIN-1222`, `LIN-1228`, `LIN-1239`).
+/// Non-negative weighted shortest-path Dijkstra over flat `u32` CSR/CSC slices (`GraphView`)
+/// with dense `Vid` arrays and bitsets (`LIN-1216`..`LIN-1222`, `LIN-1228`, `LIN-1239`).
 #[allow(clippy::too_many_arguments)]
 pub fn shortest_weighted_path(
     store: &Store,
@@ -1027,28 +1204,39 @@ pub fn shortest_weighted_path(
         )));
     }
 
-    let mut heap: BinaryHeap<WeightedState> = BinaryHeap::new();
-    let mut best_cost: FxHashMap<String, f64> = FxHashMap::default();
-    let mut settled: FxHashSet<String> = FxHashSet::default();
-    let mut parent: FxHashMap<String, String> = FxHashMap::default();
+    let gv = store.graph_view();
+    let Some(rid) = gv.lookup_rel(rel) else {
+        return Ok(None);
+    };
+    let Some(start_vid) = gv.lookup_vid(start) else {
+        return Ok(None);
+    };
+    let goal_vid_opt = gv.lookup_vid(goal);
 
-    best_cost.insert(start.to_owned(), 0.0);
-    heap.push(WeightedState {
+    let num_v = gv.num_vertices();
+    let mut heap: BinaryHeap<WeightedVidState> = BinaryHeap::new();
+    let mut best_cost = vec![f64::INFINITY; num_v];
+    let mut settled = VisitedBitset::with_vertices(num_v);
+    let mut parent = vec![u32::MAX; num_v];
+
+    best_cost[start_vid as usize] = 0.0;
+    heap.push(WeightedVidState {
         cost: 0.0,
         hops: 0,
-        node: start.to_owned(),
+        vid: start_vid,
     });
     let mut frontier_bytes = init_bytes;
     let mut max_frontier_len = 1usize;
     let mut expanded_edges = 0usize;
 
-    while let Some(WeightedState { cost, hops, node }) = heap.pop() {
-        frontier_bytes = frontier_bytes.saturating_sub(frontier_entry_bytes(&node));
-        if !settled.insert(node.clone()) {
+    while let Some(WeightedVidState { cost, hops, vid }) = heap.pop() {
+        let node_s = gv.vertex_str(vid);
+        frontier_bytes = frontier_bytes.saturating_sub(frontier_entry_bytes(node_s));
+        if !settled.insert(vid) {
             continue;
         }
-        if node == goal {
-            let path = reconstruct_cell_path(&parent, start, goal);
+        if Some(vid) == goal_vid_opt {
+            let path = reconstruct_vid_path(gv, &parent, start_vid, vid);
             return Ok(Some((
                 cost,
                 GraphTraversalExplanation {
@@ -1062,26 +1250,26 @@ pub fn shortest_weighted_path(
         if hops >= budget.max_depth {
             continue;
         }
-        for dst in sorted_neighbors(store, rel, &node, reverse) {
+        for &dst_vid in gv.neighbors(rid, vid, reverse) {
             expanded_edges += 1;
-            if settled.contains(&dst) || !allow_node(&dst) {
+            if settled.contains(dst_vid) {
                 continue;
             }
-            let Some(w) = edge_weight(&node, &dst) else {
+            let dst_s = gv.vertex_str(dst_vid);
+            if !allow_node(dst_s) {
+                continue;
+            }
+            let Some(w) = edge_weight(node_s, dst_s) else {
                 continue;
             };
             if !w.is_finite() || w < 0.0 {
                 return Err(Error::runtime(format!(
-                    "dijkstra edge weight on ({node} -> {dst}) must be finite and >= 0.0, got {w}"
+                    "dijkstra edge weight on ({node_s} -> {dst_s}) must be finite and >= 0.0, got {w}"
                 )));
             }
             let next_cost = cost + w;
-            let improve = match best_cost.get(&dst) {
-                None => true,
-                Some(&prev) => next_cost < prev,
-            };
-            if improve {
-                let entry_b = frontier_entry_bytes(&dst);
+            if next_cost < best_cost[dst_vid as usize] {
+                let entry_b = frontier_entry_bytes(dst_s);
                 let next_len = heap.len() + 1;
                 let next_bytes = frontier_bytes.saturating_add(entry_b);
                 if next_len > budget.max_frontier_nodes || next_bytes > budget.max_frontier_bytes {
@@ -1090,13 +1278,13 @@ pub fn shortest_weighted_path(
                         budget.max_frontier_nodes, budget.max_frontier_bytes
                     )));
                 }
-                best_cost.insert(dst.clone(), next_cost);
-                parent.insert(dst.clone(), node.clone());
+                best_cost[dst_vid as usize] = next_cost;
+                parent[dst_vid as usize] = vid;
                 frontier_bytes = next_bytes;
-                heap.push(WeightedState {
+                heap.push(WeightedVidState {
                     cost: next_cost,
                     hops: hops + 1,
-                    node: dst,
+                    vid: dst_vid,
                 });
                 if heap.len() > max_frontier_len {
                     max_frontier_len = heap.len();

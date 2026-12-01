@@ -1,164 +1,119 @@
 //! Immutable snapshot-pinned graph cursors (`LIN-1229`), lazy bounded-memory streaming
 //! path iterators (`LIN-1230`), and authenticated stateless continuation tokens (`LIN-1232`).
+//!
+//! Backed directly by [`Arc<CsrGraph>`] so pinning a [`GraphSnapshotCursor`] from [`Db`] or
+//! [`ReadDb`] is **`O(1)`** once the CSR snapshot is sealed, with zero string sorting or
+//! hash-map cloning per cursor.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
+use smallvec::SmallVec;
 
 use crate::error::{Error, ErrorCode};
 use crate::exec::{Db, ReadDb};
 use crate::store::Store;
+use crate::store::graph_csr::{CsrGraph, RelId, Vid, VisitedBitset};
 
 // ============================================================================
-// LIN-1229: GraphSnapshotCursor (Immutable Snapshot-Pinned Adjacency Cursor)
+// LIN-1229: GraphSnapshotCursor (O(1) Immutable CSR-Pinned Adjacency Cursor)
 // ============================================================================
-
-type FrozenRelAdj = FxHashMap<Arc<str>, Arc<[Arc<str>]>>;
-
-#[derive(Debug, Default)]
-struct FrozenGraphSnapshot {
-    snapshot_gen: u64,
-    edge_count: usize,
-    edges_out: FxHashMap<Arc<str>, FrozenRelAdj>,
-    edges_in: FxHashMap<Arc<str>, FrozenRelAdj>,
-}
-
-impl FrozenGraphSnapshot {
-    fn capture(store: &Store) -> Arc<Self> {
-        let mut out_tmp: FxHashMap<Arc<str>, FxHashMap<Arc<str>, Vec<Arc<str>>>> =
-            FxHashMap::default();
-        let mut in_tmp: FxHashMap<Arc<str>, FxHashMap<Arc<str>, Vec<Arc<str>>>> =
-            FxHashMap::default();
-
-        for e in &store.edges {
-            let rel: Arc<str> = Arc::from(e.rel.as_str());
-            let from: Arc<str> = Arc::from(e.from.as_str());
-            let to: Arc<str> = Arc::from(e.to.as_str());
-            out_tmp
-                .entry(Arc::clone(&rel))
-                .or_default()
-                .entry(Arc::clone(&from))
-                .or_default()
-                .push(Arc::clone(&to));
-            in_tmp
-                .entry(rel)
-                .or_default()
-                .entry(to)
-                .or_default()
-                .push(from);
-        }
-
-        let freeze_map =
-            |mut m: FxHashMap<Arc<str>, FxHashMap<Arc<str>, Vec<Arc<str>>>>|
-             -> FxHashMap<Arc<str>, FrozenRelAdj> {
-                m.drain()
-                    .map(|(rel, mut by_node)| {
-                        let frozen_nodes: FrozenRelAdj = by_node
-                            .drain()
-                            .map(|(node, mut dsts)| {
-                                // Canonical deterministic neighbor ordering for reproducible pagination!
-                                dsts.sort();
-                                dsts.dedup();
-                                (node, dsts.into())
-                            })
-                            .collect();
-                        (rel, frozen_nodes)
-                    })
-                    .collect()
-            };
-
-        Arc::new(Self {
-            snapshot_gen: store.r#gen,
-            edge_count: store.edges.len(),
-            edges_out: freeze_map(out_tmp),
-            edges_in: freeze_map(in_tmp),
-        })
-    }
-
-    #[inline]
-    fn neighbors(&self, rel: &str, node: &str, reverse: bool) -> &[Arc<str>] {
-        let map = if reverse {
-            &self.edges_in
-        } else {
-            &self.edges_out
-        };
-        map.get(rel)
-            .and_then(|by_node| by_node.get(node))
-            .map(Arc::as_ref)
-            .unwrap_or(&[])
-    }
-}
 
 /// Immutable snapshot-pinned graph adjacency cursor isolated from concurrent edge
 /// insertions and deletions on the writer [`Db`] (`LIN-1229`).
 #[derive(Debug, Clone)]
 pub struct GraphSnapshotCursor {
-    snapshot: Arc<FrozenGraphSnapshot>,
-    active_list: Option<Arc<[Arc<str>]>>,
+    csr: Arc<CsrGraph>,
+    snapshot_gen: u64,
+    active_rel: Option<RelId>,
+    active_vid: Option<Vid>,
+    active_reverse: bool,
     pos: usize,
 }
 
 impl GraphSnapshotCursor {
-    /// Pin an immutable graph adjacency snapshot from a [`Db`] at its current `store.gen`.
+    /// Pin an immutable CSR graph snapshot from a [`Db`] at its current `store.gen` (`O(1)` once sealed).
     pub fn from_db(db: &Db) -> Self {
         Self::from_store(&db.store)
     }
 
-    /// Pin an immutable graph adjacency snapshot from a [`ReadDb`] snapshot.
+    /// Pin an immutable CSR graph snapshot from a [`ReadDb`] snapshot (`O(1)` once sealed).
     pub fn from_read_db(rdb: &ReadDb) -> Self {
         Self::from_store(rdb.store_ref())
     }
 
-    /// Pin an immutable graph adjacency snapshot directly from a [`Store`].
+    /// Pin an immutable CSR graph snapshot directly from a [`Store`].
     pub fn from_store(store: &Store) -> Self {
         Self {
-            snapshot: FrozenGraphSnapshot::capture(store),
-            active_list: None,
+            csr: store.csr_graph(),
+            snapshot_gen: store.r#gen,
+            active_rel: None,
+            active_vid: None,
+            active_reverse: false,
             pos: 0,
         }
     }
 
     #[inline]
     pub fn snapshot_gen(&self) -> u64 {
-        self.snapshot.snapshot_gen
+        self.snapshot_gen
     }
 
     #[inline]
     pub fn edge_count(&self) -> usize {
-        self.snapshot.edge_count
+        self.csr.total_edges()
     }
 
-    /// Borrow all neighbors of `node` along `rel` (`reverse == false` outgoing, `true` incoming).
     #[inline]
-    pub fn neighbors(&self, rel: &str, node: &str, reverse: bool) -> &[Arc<str>] {
-        self.snapshot.neighbors(rel, node, reverse)
+    pub fn csr(&self) -> &Arc<CsrGraph> {
+        &self.csr
+    }
+
+    /// Borrow sorted neighbor `Vid`s of `node` along `rel` in `O(1)` zero-copy slice lookup.
+    #[inline]
+    pub fn neighbors_vids(&self, rel: &str, node: &str, reverse: bool) -> &[Vid] {
+        let Some(rid) = self.csr.lookup_rel(rel) else {
+            return &[];
+        };
+        let Some(vid) = self.csr.lookup_vid(node) else {
+            return &[];
+        };
+        self.csr.neighbors(rid, vid, reverse)
+    }
+
+    /// Iterate all neighbor string keys of `node` along `rel` in canonical lexicographical order.
+    #[inline]
+    pub fn neighbors<'a>(
+        &'a self,
+        rel: &str,
+        node: &str,
+        reverse: bool,
+    ) -> impl ExactSizeIterator<Item = &'a str> {
+        let vids = self.neighbors_vids(rel, node, reverse);
+        vids.iter().map(move |&vid| self.csr.vertex_str(vid))
     }
 
     /// Position this cursor on `(rel, node, reverse)` for step-by-step neighbor iteration.
     pub fn seek(&mut self, rel: &str, node: &str, reverse: bool) {
-        let map = if reverse {
-            &self.snapshot.edges_in
-        } else {
-            &self.snapshot.edges_out
-        };
-        self.active_list = map
-            .get(rel)
-            .and_then(|by_node| by_node.get(node))
-            .map(Arc::clone);
+        self.active_rel = self.csr.lookup_rel(rel);
+        self.active_vid = self.csr.lookup_vid(node);
+        self.active_reverse = reverse;
         self.pos = 0;
     }
 
-    /// Advance and return the next neighbor in the currently sought adjacency list.
+    /// Advance and return the next neighbor in the currently sought CSR adjacency slice (`O(1)`).
     pub fn next_neighbor(&mut self) -> Option<&str> {
-        let list = self.active_list.as_ref()?;
-        let item = list.get(self.pos)?;
+        let rid = self.active_rel?;
+        let vid = self.active_vid?;
+        let list = self.csr.neighbors(rid, vid, self.active_reverse);
+        let &dst_vid = list.get(self.pos)?;
         self.pos += 1;
-        Some(item.as_ref())
+        Some(self.csr.vertex_str(dst_vid))
     }
 
-    /// Construct a lazy [`StreamingPathIter`] over this pinned snapshot (`LIN-1230`).
+    /// Construct a lazy [`StreamingPathIter`] over this pinned CSR snapshot (`LIN-1230`).
     pub fn streaming_paths(
         &self,
         seeds: &[&str],
@@ -168,7 +123,8 @@ impl GraphSnapshotCursor {
         max_frontier_nodes: usize,
     ) -> StreamingPathIter {
         StreamingPathIter::new(
-            Arc::clone(&self.snapshot),
+            Arc::clone(&self.csr),
+            self.snapshot_gen,
             seeds,
             rel,
             reverse,
@@ -186,7 +142,7 @@ impl ReadDb {
 }
 
 // ============================================================================
-// LIN-1230: StreamingPathIter & GraphPath
+// LIN-1230: StreamingPathIter & GraphPath (Vid-Frontier & Bitset Backed)
 // ============================================================================
 
 /// One incrementally yielded reachable path from [`StreamingPathIter`] (`LIN-1230`).
@@ -205,19 +161,23 @@ impl GraphPath {
 }
 
 /// Lazy bounded-memory BFS / shortest-path iterator yielding [`GraphPath`] items
-/// one by one without materializing all reachable paths upfront (`LIN-1230`).
+/// one by one over [`CsrGraph`] without materializing all reachable paths upfront (`LIN-1230`).
 #[derive(Debug)]
 pub struct StreamingPathIter {
-    snapshot: Arc<FrozenGraphSnapshot>,
+    csr: Arc<CsrGraph>,
+    snapshot_gen: u64,
     rel: String,
+    rel_id: Option<RelId>,
     reverse: bool,
     max_depth: usize,
     max_frontier_nodes: usize,
-    /// Queue of paths whose tail node still needs neighbor expansion or emission.
-    frontier: VecDeque<Vec<String>>,
+    /// Queue of `Vid` paths whose tail vertex still needs CSR neighbor expansion.
+    frontier: VecDeque<SmallVec<[Vid; 8]>>,
     /// Buffer of discovered paths ready to yield before expanding further hops.
     ready: VecDeque<GraphPath>,
-    visited: FxHashSet<String>,
+    visited_vids: VisitedBitset,
+    /// Seeds absent from the CSR dictionary (have zero incident edges, tracked for exact `visited_count`).
+    extra_visited: FxHashSet<String>,
     peak_frontier: usize,
     emitted_count: u64,
     aborted: bool,
@@ -225,7 +185,8 @@ pub struct StreamingPathIter {
 
 impl StreamingPathIter {
     fn new(
-        snapshot: Arc<FrozenGraphSnapshot>,
+        csr: Arc<CsrGraph>,
+        snapshot_gen: u64,
         seeds: &[&str],
         rel: &str,
         reverse: bool,
@@ -233,23 +194,34 @@ impl StreamingPathIter {
         max_frontier_nodes: usize,
     ) -> Self {
         let cap = max_frontier_nodes.max(1);
-        let mut visited = FxHashSet::default();
-        let mut frontier = VecDeque::new();
+        let rel_id = csr.lookup_rel(rel);
+        let mut visited_vids = VisitedBitset::with_vertices(csr.num_vertices());
+        let mut extra_visited = FxHashSet::default();
+        let mut frontier: VecDeque<SmallVec<[Vid; 8]>> = VecDeque::new();
         for &seed in seeds {
-            if visited.insert(seed.to_string()) && max_depth >= 1 {
-                frontier.push_back(vec![seed.to_string()]);
+            if let Some(vid) = csr.lookup_vid(seed) {
+                if visited_vids.insert(vid) && max_depth >= 1 {
+                    let mut p = SmallVec::new();
+                    p.push(vid);
+                    frontier.push_back(p);
+                }
+            } else {
+                extra_visited.insert(seed.to_string());
             }
         }
         let peak_frontier = frontier.len();
         Self {
-            snapshot,
+            csr,
+            snapshot_gen,
             rel: rel.to_string(),
+            rel_id,
             reverse,
             max_depth,
             max_frontier_nodes: cap,
             frontier,
             ready: VecDeque::new(),
-            visited,
+            visited_vids,
+            extra_visited,
             peak_frontier,
             emitted_count: 0,
             aborted: false,
@@ -257,7 +229,7 @@ impl StreamingPathIter {
     }
 
     pub fn snapshot_gen(&self) -> u64 {
-        self.snapshot.snapshot_gen
+        self.snapshot_gen
     }
 
     pub fn peak_frontier_len(&self) -> usize {
@@ -265,7 +237,7 @@ impl StreamingPathIter {
     }
 
     pub fn visited_count(&self) -> usize {
-        self.visited.len()
+        self.visited_vids.len() + self.extra_visited.len()
     }
 
     pub fn emitted_count(&self) -> u64 {
@@ -273,6 +245,10 @@ impl StreamingPathIter {
     }
 
     fn expand_until_ready(&mut self) -> Result<bool, Error> {
+        let Some(rid) = self.rel_id else {
+            self.frontier.clear();
+            return Ok(!self.ready.is_empty());
+        };
         while self.ready.is_empty() {
             let Some(prefix) = self.frontier.pop_front() else {
                 return Ok(false);
@@ -281,14 +257,11 @@ impl StreamingPathIter {
             if cur_depth >= self.max_depth {
                 continue;
             }
-            let tail = prefix.last().unwrap().as_str();
-            let nbrs = self.snapshot.neighbors(&self.rel, tail, self.reverse);
-            for dst in nbrs {
-                if self.visited.insert(dst.to_string()) {
-                    let mut next_path = Vec::with_capacity(prefix.len() + 1);
-                    next_path.extend(prefix.iter().cloned());
-                    next_path.push(dst.to_string());
-                    let next_depth = next_path.len() - 1;
+            let tail = *prefix.last().unwrap();
+            let nbrs = self.csr.neighbors(rid, tail, self.reverse);
+            for &dst_vid in nbrs {
+                if self.visited_vids.insert(dst_vid) {
+                    let next_depth = prefix.len();
                     if next_depth < self.max_depth {
                         if self.frontier.len() + 1 > self.max_frontier_nodes {
                             self.aborted = true;
@@ -297,15 +270,22 @@ impl StreamingPathIter {
                                 self.max_frontier_nodes
                             )));
                         }
-                        self.frontier.push_back(next_path.clone());
+                        let mut next_vid_path = prefix.clone();
+                        next_vid_path.push(dst_vid);
+                        self.frontier.push_back(next_vid_path);
                         if self.frontier.len() > self.peak_frontier {
                             self.peak_frontier = self.frontier.len();
                         }
                     }
+                    let mut nodes = Vec::with_capacity(prefix.len() + 1);
+                    for &v in &prefix {
+                        nodes.push(self.csr.vertex_str(v).to_owned());
+                    }
+                    nodes.push(self.csr.vertex_str(dst_vid).to_owned());
                     self.ready.push_back(GraphPath {
                         rel: self.rel.clone(),
                         depth: next_depth,
-                        nodes: next_path,
+                        nodes,
                     });
                 }
             }
@@ -328,7 +308,6 @@ impl StreamingPathIter {
                 None => return Ok((page, None)),
             }
         }
-        // Peek whether any further work exists so we return `None` token on exact boundary end.
         let has_more = if !self.ready.is_empty() {
             true
         } else {
@@ -343,15 +322,30 @@ impl StreamingPathIter {
 
     /// Snapshot the current traversal state into a [`TraversalContinuationToken`] (`LIN-1232`).
     pub fn export_token(&self) -> TraversalContinuationToken {
-        let mut visited: Vec<String> = self.visited.iter().cloned().collect();
-        visited.sort();
+        let mut visited: Vec<String> = Vec::with_capacity(self.visited_count());
+        for vid in self.visited_vids.iter_ones() {
+            visited.push(self.csr.vertex_str(vid).to_owned());
+        }
+        if !self.extra_visited.is_empty() {
+            visited.extend(self.extra_visited.iter().cloned());
+            visited.sort();
+        }
+        let frontier: Vec<Vec<String>> = self
+            .frontier
+            .iter()
+            .map(|p| {
+                p.iter()
+                    .map(|&v| self.csr.vertex_str(v).to_owned())
+                    .collect()
+            })
+            .collect();
         TraversalContinuationToken {
-            snapshot_gen: self.snapshot.snapshot_gen,
+            snapshot_gen: self.snapshot_gen,
             rel: self.rel.clone(),
             reverse: self.reverse,
             max_depth: self.max_depth,
             max_frontier_nodes: self.max_frontier_nodes,
-            frontier: self.frontier.iter().cloned().collect(),
+            frontier,
             ready: self.ready.iter().cloned().collect(),
             visited,
             emitted_count: self.emitted_count,
@@ -374,17 +368,47 @@ impl StreamingPathIter {
             ))
             .with_code(ErrorCode::CasMismatch));
         }
-        let frontier: VecDeque<Vec<String>> = tok.frontier.into();
+        let csr = Arc::clone(&cursor.csr);
+        let rel_id = csr.lookup_rel(&tok.rel);
+        let mut visited_vids = VisitedBitset::with_vertices(csr.num_vertices());
+        let mut extra_visited = FxHashSet::default();
+        for s in tok.visited {
+            if let Some(vid) = csr.lookup_vid(&s) {
+                visited_vids.insert(vid);
+            } else {
+                extra_visited.insert(s);
+            }
+        }
+        let mut frontier: VecDeque<SmallVec<[Vid; 8]>> =
+            VecDeque::with_capacity(tok.frontier.len());
+        for path_strs in tok.frontier {
+            let mut vids = SmallVec::with_capacity(path_strs.len());
+            let mut all_valid = true;
+            for s in &path_strs {
+                if let Some(vid) = csr.lookup_vid(s) {
+                    vids.push(vid);
+                } else {
+                    all_valid = false;
+                    break;
+                }
+            }
+            if all_valid && !vids.is_empty() {
+                frontier.push_back(vids);
+            }
+        }
         let peak_frontier = frontier.len();
         Ok(Self {
-            snapshot: Arc::clone(&cursor.snapshot),
+            csr,
+            snapshot_gen: tok.snapshot_gen,
             rel: tok.rel,
+            rel_id,
             reverse: tok.reverse,
             max_depth: tok.max_depth,
             max_frontier_nodes: tok.max_frontier_nodes.max(1),
             frontier,
             ready: tok.ready.into(),
-            visited: tok.visited.into_iter().collect(),
+            visited_vids,
+            extra_visited,
             peak_frontier,
             emitted_count: tok.emitted_count,
             aborted: false,
@@ -458,7 +482,11 @@ fn compute_token_mac16(secret: &[u8], payload: &[u8]) -> [u8; 16] {
     }
 
     let (k0, k1) = absorb(0x736f_6d65_7073_6575, 0x646f_7261_6e64_6f6d, secret);
-    let (i0, i1) = absorb(k0 ^ 0x3636_3636_3636_3636, k1 ^ 0x3636_3636_3636_3636, payload);
+    let (i0, i1) = absorb(
+        k0 ^ 0x3636_3636_3636_3636,
+        k1 ^ 0x3636_3636_3636_3636,
+        payload,
+    );
     let mut inner_bytes = [0u8; 16];
     inner_bytes[..8].copy_from_slice(&i0.to_le_bytes());
     inner_bytes[8..].copy_from_slice(&i1.to_le_bytes());
