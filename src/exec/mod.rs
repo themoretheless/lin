@@ -1063,6 +1063,196 @@ impl Db {
         Ok(db)
     }
 
+    /// Open a durable database with redundant self-healing WAL (`LIN\x07` hash chain,
+    /// `RS(K, 2)` dual-parity FEC, `head.bak`, and optional Dual-WAL mirror directory).
+    pub fn open_with_redundancy(
+        path: impl AsRef<Path>,
+        redundancy: crate::persist::WalRedundancyConfig,
+    ) -> Result<Self, Error> {
+        Self::open_with(
+            path,
+            OpenOpts::default().with_wal_redundancy(redundancy),
+        )
+    }
+
+    /// Open a durable database with maximum local redundancy + synchronous Dual-WAL mirroring.
+    pub fn open_redundant(
+        path: impl AsRef<Path>,
+        mirror_dir: impl Into<std::path::PathBuf>,
+    ) -> Result<Self, Error> {
+        Self::open_with(path, OpenOpts::default().with_wal_mirror(mirror_dir))
+    }
+
+    /// Verify the `LIN\x07` rolling hash chain and dual checksums (`CRC32C + XXH32`) of the active WAL.
+    pub fn verify_wal_chain(&self) -> Result<crate::persist::WalChainAuditReport, Error> {
+        let Some(dir) = self
+            .persist
+            .as_ref()
+            .map(|p| p.dir.as_path())
+            .or(self.store.data_dir.as_deref())
+        else {
+            return Ok(crate::persist::WalChainAuditReport {
+                valid: true,
+                terminal_chain_crc: crate::persist::WAL_CHAIN_GENESIS,
+                ..Default::default()
+            });
+        };
+        crate::persist::verify_wal_chain(dir)
+    }
+
+    /// Ranked multi-field `BM25F` search via **Block-Max WAND** (`FtsEngineV3`) without row re-scanning.
+    pub fn search_bm25f(
+        &self,
+        collection: &str,
+        query: &str,
+        cfg: &crate::fts_engine::Bm25fConfig,
+        k: usize,
+    ) -> Result<Vec<(f32, Row)>, Error> {
+        let hits = self.search_bm25f_hits(collection, query, cfg, k)?;
+        let rows = self.store.collection(collection);
+        Ok(hits
+            .into_iter()
+            .filter_map(|h| rows.get(h.doc_id as usize).map(|r| (h.score, r.clone())))
+            .collect())
+    }
+
+    /// Ranked `BM25F` `(doc_id, score)` hits via **Block-Max WAND** without cloning `Row`s.
+    pub fn search_bm25f_hits(
+        &self,
+        collection: &str,
+        query: &str,
+        cfg: &crate::fts_engine::Bm25fConfig,
+        k: usize,
+    ) -> Result<Vec<crate::fts_engine::FtsScoredHit>, Error> {
+        let Some(fts) = self.store.fts_get(collection) else {
+            return Err(Error::runtime(format!(
+                "collection '{collection}' does not have an FTS index"
+            )));
+        };
+        let rows = self.store.collection(collection);
+        let eng = fts.engine_v3(rows);
+        Ok(eng.search_bm25f_wand(query, cfg, k))
+    }
+
+    /// Exact positional phrase search (`"write ahead log"`), optionally restricted to `field_filter`.
+    pub fn search_phrase(
+        &self,
+        collection: &str,
+        phrase: &str,
+        field_filter: Option<&str>,
+        cfg: &crate::fts_engine::Bm25fConfig,
+        k: usize,
+    ) -> Result<Vec<(f32, Row)>, Error> {
+        let Some(fts) = self.store.fts_get(collection) else {
+            return Err(Error::runtime(format!(
+                "collection '{collection}' does not have an FTS index"
+            )));
+        };
+        let rows = self.store.collection(collection);
+        let eng = fts.engine_v3(rows);
+        let hits = eng.search_phrase(phrase, field_filter, cfg, k);
+        Ok(hits
+            .into_iter()
+            .filter_map(|h| rows.get(h.doc_id as usize).map(|r| (h.score, r.clone())))
+            .collect())
+    }
+
+    /// Positional proximity search (`NEAR/max_slop`) over `collection`.
+    pub fn search_proximity(
+        &self,
+        collection: &str,
+        query: &str,
+        max_slop: u32,
+        ordered: bool,
+        field_filter: Option<&str>,
+        cfg: &crate::fts_engine::Bm25fConfig,
+        k: usize,
+    ) -> Result<Vec<(f32, Row)>, Error> {
+        let Some(fts) = self.store.fts_get(collection) else {
+            return Err(Error::runtime(format!(
+                "collection '{collection}' does not have an FTS index"
+            )));
+        };
+        let rows = self.store.collection(collection);
+        let eng = fts.engine_v3(rows);
+        let hits = eng.search_proximity(query, max_slop, ordered, field_filter, cfg, k);
+        Ok(hits
+            .into_iter()
+            .filter_map(|h| rows.get(h.doc_id as usize).map(|r| (h.score, r.clone())))
+            .collect())
+    }
+
+    /// Persist redundant cold `mmap` FTS v3 segments (`fts/<col>.seg` + `.seg.bak`) for `collection`.
+    pub fn spill_fts_to_cold_mmap(&mut self, collection: &str) -> Result<(), Error> {
+        if collection == "docs" {
+            self.store.flush_fts_deferred_docs();
+        }
+        let Some(dir) = self
+            .persist
+            .as_ref()
+            .map(|p| p.dir.clone())
+            .or_else(|| self.store.data_dir.clone())
+        else {
+            return Err(Error::runtime(
+                "spill_fts_to_cold_mmap requires a durable data directory",
+            ));
+        };
+        let Some(fts) = self.store.fts_get(collection) else {
+            return Err(Error::runtime(format!(
+                "collection '{collection}' does not have an FTS index"
+            )));
+        };
+        let rows = self.store.collection(collection);
+        let eng = fts.engine_v3(rows);
+        crate::fts_engine::write_fts_v3_redundant(&dir, collection, self.store.r#gen, eng)
+    }
+
+    /// Open the zero-copy cold `mmap` FTS v3 segment (`fts/<col>.seg` with `.seg.bak` failover).
+    pub fn open_cold_fts_mmap(
+        &self,
+        collection: &str,
+    ) -> Result<crate::fts_engine::MmapFtsSegment, Error> {
+        let Some(dir) = self
+            .persist
+            .as_ref()
+            .map(|p| p.dir.as_path())
+            .or(self.store.data_dir.as_deref())
+        else {
+            return Err(Error::runtime(
+                "open_cold_fts_mmap requires a durable data directory",
+            ));
+        };
+        crate::fts_engine::MmapFtsSegment::open_redundant(dir, collection)
+    }
+
+    /// Scrub all 128-doc block `CRC32C + XXH32` checksums in `fts/<col>.seg` + `.seg.bak`,
+    /// healing damaged blocks from the surviving twin or rebuilding from live `Store` rows.
+    pub fn scrub_and_heal_fts(
+        &self,
+        collection: &str,
+    ) -> Result<crate::fts_engine::FtsSegmentHealthReport, Error> {
+        let Some(dir) = self
+            .persist
+            .as_ref()
+            .map(|p| p.dir.as_path())
+            .or(self.store.data_dir.as_deref())
+        else {
+            return Err(Error::runtime(
+                "scrub_and_heal_fts requires a durable data directory",
+            ));
+        };
+        let fallback = self.store.fts_get(collection).map(|fts| {
+            let fields = fts.fields.clone();
+            (self.store.r#gen, self.store.collection(collection), fields)
+        });
+        match fallback {
+            Some((g, rows, ref fields)) => {
+                crate::fts_engine::scrub_and_heal_fts_segment(dir, collection, Some((g, rows, fields)))
+            }
+            None => crate::fts_engine::scrub_and_heal_fts_segment(dir, collection, None),
+        }
+    }
+
     /// Open a durable **read-only follower** (hot standby).
     pub fn open_follower(path: impl AsRef<Path>) -> Result<Self, Error> {
         Self::open_follower_with(path, OpenOpts::default())
@@ -1585,6 +1775,7 @@ impl Db {
                     p.wal_index.push((rec.r#gen, cur_offset));
                     cur_offset += raw.len() as u64;
                 }
+                p.note_frames_appended(prev_offset)?;
                 p.writes_since_snapshot += to_apply.len() as u32;
             }
         }
@@ -2015,6 +2206,12 @@ impl Db {
             p.sync = SyncMode::Full;
             crate::persist::durable_sync(&p.log)
                 .map_err(|e| Error::runtime(format!("group commit sync failed: {e}")))?;
+            if let Some(ref red) = p.redundancy
+                && let Some(ref mlog) = red.mirror_log
+            {
+                crate::persist::durable_sync(mlog)
+                    .map_err(|e| Error::runtime(format!("mirror group commit sync failed: {e}")))?;
+            }
         }
         Ok(())
     }

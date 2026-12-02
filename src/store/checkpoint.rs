@@ -358,6 +358,15 @@ impl Store {
         };
 
         let fixture_hash = catalog_hash(cat);
+        if !is_cancelled() {
+            if let Some(ref rcfg) = cfg.wal_redundancy {
+                let _ = persist::heal_wal_dir(dir, rcfg)?;
+            } else if dir.exists()
+                && (persist::wal_fec_path(dir).exists() || persist::head_bak_path(dir).exists())
+            {
+                let _ = persist::heal_wal_dir(dir, &persist::WalRedundancyConfig::default())?;
+            }
+        }
         let snap = if dir.exists() {
             persist::read_snapshot(dir)?
         } else {
@@ -415,6 +424,17 @@ impl Store {
         let mut order = ReplayOrder::new(min_gen);
         let mut has_segment_packs = false;
         let mut frames_replayed = 0usize;
+
+        if dir.exists() {
+            let chain_audit = persist::verify_wal_chain(dir)?;
+            if !chain_audit.valid && chain_audit.v7_chained_frames > 0 {
+                return Err(persist::io_err(
+                    chain_audit
+                        .error_reason
+                        .unwrap_or_else(|| "broken LIN\\x07 wal hash chain".to_string()),
+                ));
+            }
+        }
 
         let end = if dir.exists()
             && let Some(mut ro_log) = persist::open_log_read(dir)?
@@ -543,6 +563,15 @@ impl Store {
             );
         }
 
+        let redundancy = match cfg.wal_redundancy {
+            Some(rcfg) => Some(persist::WalRedundancyState::attach(
+                dir,
+                rcfg,
+                mem_opts.sync,
+            )?),
+            None => None,
+        };
+
         let persist = Persist {
             dir: dir.to_path_buf(),
             log,
@@ -560,6 +589,7 @@ impl Store {
             has_segment_packs,
             fault_fs: active_fault,
             fault_fd_leases,
+            redundancy,
         };
         Ok((store, persist))
     }
@@ -590,6 +620,13 @@ impl Store {
         }
         let (lock, lock_lease) =
             persist::acquire_writer_lock_with_fault(dir, active_fault.as_ref())?;
+        if let Some(ref rcfg) = cfg.wal_redundancy {
+            let _ = persist::heal_wal_dir(dir, rcfg)?;
+        } else if had_existing_files
+            && (persist::wal_fec_path(dir).exists() || persist::head_bak_path(dir).exists())
+        {
+            let _ = persist::heal_wal_dir(dir, &persist::WalRedundancyConfig::default())?;
+        }
         let fixture_hash = catalog_hash(cat);
         phases.setup_ms = phase.elapsed().as_secs_f64() * 1000.0;
 
@@ -636,6 +673,14 @@ impl Store {
         let mut fts_ms = fts_t0.elapsed().as_secs_f64() * 1000.0;
 
         let phase = Instant::now();
+        let chain_audit = persist::verify_wal_chain(dir)?;
+        if !chain_audit.valid && chain_audit.v7_chained_frames > 0 {
+            return Err(persist::io_err(
+                chain_audit
+                    .error_reason
+                    .unwrap_or_else(|| "broken LIN\\x07 wal hash chain".to_string()),
+            ));
+        }
         let (mut log, log_lease) =
             persist::open_log_unreserved_with_fault(dir, active_fault.as_ref())?;
         let min_gen = store.r#gen;
@@ -754,6 +799,11 @@ impl Store {
             );
         }
 
+        let redundancy = match cfg.wal_redundancy {
+            Some(rcfg) => Some(persist::WalRedundancyState::attach(dir, rcfg, opts.sync)?),
+            None => None,
+        };
+
         let persist = Persist {
             dir: dir.to_path_buf(),
             log,
@@ -771,6 +821,7 @@ impl Store {
             has_segment_packs,
             fault_fs: active_fault,
             fault_fd_leases,
+            redundancy,
         };
         Ok((store, persist, phases))
     }
@@ -1146,6 +1197,7 @@ impl Store {
             persist.encode_buf.shrink_to(256 * 1024);
         }
         persist.wal_index.push((rec_gen, prev_log_bytes));
+        persist.note_frames_appended(prev_log_bytes)?;
         persist.writes_since_snapshot = persist.writes_since_snapshot.saturating_add(1);
         Ok(())
     }
@@ -1182,6 +1234,7 @@ impl Store {
             persist.encode_buf.shrink_to(256 * 1024);
         }
         persist.wal_index.push((rec_gen, prev_log_bytes));
+        persist.note_frames_appended(prev_log_bytes)?;
         persist.writes_since_snapshot = persist.writes_since_snapshot.saturating_add(1);
         Ok(())
     }
@@ -1254,6 +1307,7 @@ impl Store {
             persist.encode_buf.shrink_to(256 * 1024);
         }
         persist.wal_index.push((rec_gen, prev_log_bytes));
+        persist.note_frames_appended(prev_log_bytes)?;
         persist.writes_since_snapshot = persist.writes_since_snapshot.saturating_add(1);
         Ok(())
     }
@@ -1711,6 +1765,9 @@ impl Store {
         persist.log_bytes = 0;
         persist.wal_index.clear();
         persist.has_segment_packs = false;
+        persist
+            .note_checkpoint_compacted(&head)
+            .map_err(stage_err("redundant_wal_sync"))?;
 
         let cold_set: FxHashSet<&str> = cold_names.iter().map(String::as_str).collect();
         let in_memory_rows: usize = self

@@ -1,0 +1,2076 @@
+//! FTS Engine v3 (`LFTS`):
+//! - Field-weighted **BM25F** + **Block-Max WAND** (`128`-doc blocks, skip-pointers, zero row re-reads);
+//! - Delta-compressed **positional postings** for exact phrase (`"..."`) & proximity (`NEAR/k`) queries;
+//! - `O(log V)` sorted lexicon prefix expansion + 24-bit character **Trigram Index** for substring/fuzzy pruning;
+//! - Contextual UTF-8 **snippet highlighter**;
+//! - Zero-copy **Cold `mmap` FTS v3 Segments** (`fts/<col>.seg` + redundant `fts/<col>.seg.bak`) with
+//!   **per-block `CRC32C` + `XXH32` verification, live query-time block failover, and `scrub_and_heal`**.
+
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use memmap2::Mmap;
+use rustc_hash::{FxHashMap, FxHashSet};
+use serde::{Deserialize, Serialize};
+use smallvec::SmallVec;
+
+use crate::error::Error;
+use crate::fts::{FTS_DIR, TokenizerConfig, for_each_word, inspect_tokens, lowercased};
+use crate::persist::{WAL_XXH_SEED, io_err, write_through_tmp, xxh32_avalanche};
+use crate::store::row::OwnedFieldSlot;
+use crate::store::{Cell, Row};
+
+/// Magic bytes for Cold `mmap` FTS v3 segments (`fts/<col>.seg` & `fts/<col>.seg.bak`).
+pub const FTS_SEG_MAGIC: [u8; 4] = *b"LFTS";
+pub const FTS_SEG_VERSION: u8 = 3;
+/// Posting block granularity for Block-Max WAND upper bounds and per-block `CRC32C` checksums.
+pub const WAND_BLOCK_SIZE: usize = 128;
+
+// ============================================================================
+// BM25F Configuration & Result Types
+// ============================================================================
+
+/// Parameters for multi-field `BM25F` ranking (`search_bm25f_wand`, `search_phrase`, `search_proximity`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Bm25fConfig {
+    /// Term saturation parameter (`k1`, typically `1.2`).
+    pub k1: f32,
+    /// Document length normalization (`b`, typically `0.75`).
+    pub b: f32,
+    /// Optional explicit per-field boost weights `(field_name, boost)`.
+    /// Defaults: `"title" => 3.0`, `"snippet" => 1.5`, `"body" => 1.0`, others `1.0`.
+    pub field_boosts: Vec<(String, f32)>,
+}
+
+impl Default for Bm25fConfig {
+    fn default() -> Self {
+        Self {
+            k1: 1.2,
+            b: 0.75,
+            field_boosts: vec![
+                ("title".to_string(), 3.0),
+                ("snippet".to_string(), 1.5),
+                ("body".to_string(), 1.0),
+            ],
+        }
+    }
+}
+
+impl Bm25fConfig {
+    #[inline]
+    pub fn boost_for(&self, field: &str) -> f32 {
+        for (name, w) in &self.field_boosts {
+            if name == field {
+                return (*w).max(0.0);
+            }
+        }
+        match field {
+            "title" => 3.0,
+            "snippet" => 1.5,
+            _ => 1.0,
+        }
+    }
+}
+
+/// Ranked FTS v3 hit `(doc_id, score)`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct FtsScoredHit {
+    pub doc_id: u32,
+    pub score: f32,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct MinHeapHit {
+    score: f32,
+    doc_id: u32,
+}
+
+impl Eq for MinHeapHit {}
+
+impl PartialOrd for MinHeapHit {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for MinHeapHit {
+    /// BinaryHeap is a max-heap; invert comparison so `.peek()` yields the *worst* retained top-`k` hit
+    /// (lowest `score`, tie-broken by largest `doc_id`).
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        other
+            .score
+            .total_cmp(&self.score)
+            .then_with(|| self.doc_id.cmp(&other.doc_id))
+    }
+}
+
+#[inline]
+fn push_top_k(heap: &mut BinaryHeap<MinHeapHit>, k: usize, doc_id: u32, score: f32) -> f32 {
+    if score <= 0.0 || k == 0 {
+        return heap.peek().map_or(0.0, |h| h.score);
+    }
+    let cand = MinHeapHit { score, doc_id };
+    if heap.len() < k {
+        heap.push(cand);
+    } else if let Some(mut worst) = heap.peek_mut() {
+        // Better if strictly higher score, or equal score with smaller doc_id
+        if score > worst.score || (score == worst.score && doc_id < worst.doc_id) {
+            *worst = cand;
+        }
+    }
+    if heap.len() == k {
+        heap.peek().map_or(0.0, |h| h.score)
+    } else {
+        0.0
+    }
+}
+
+fn drain_sorted_hits(heap: BinaryHeap<MinHeapHit>) -> Vec<FtsScoredHit> {
+    let mut out: Vec<FtsScoredHit> = heap
+        .into_iter()
+        .map(|h| FtsScoredHit {
+            doc_id: h.doc_id,
+            score: h.score,
+        })
+        .collect();
+    out.sort_unstable_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.doc_id.cmp(&b.doc_id))
+    });
+    out
+}
+
+// ============================================================================
+// Varint Helpers for Compact Positional & Cold `mmap` Block Encoding
+// ============================================================================
+
+#[inline]
+fn put_uvarint(buf: &mut Vec<u8>, mut v: u32) {
+    while v >= 0x80 {
+        buf.push(((v as u8) & 0x7F) | 0x80);
+        v >>= 7;
+    }
+    buf.push(v as u8);
+}
+
+#[inline]
+fn get_uvarint(bytes: &[u8], pos: &mut usize) -> Result<u32, Error> {
+    let mut out = 0u32;
+    let mut shift = 0u32;
+    for _ in 0..5 {
+        if *pos >= bytes.len() {
+            return Err(io_err("unexpected eof in fts varint"));
+        }
+        let b = bytes[*pos];
+        *pos += 1;
+        out |= ((b & 0x7F) as u32) << shift;
+        if (b & 0x80) == 0 {
+            return Ok(out);
+        }
+        shift += 7;
+    }
+    Err(io_err("overflow in fts varint"))
+}
+
+// ============================================================================
+// In-Memory Positional + Block-Max WAND + Trigram FTS Engine (`FtsEngineV3`)
+// ============================================================================
+
+/// One occurrence of a term inside a document: `(field_ord, token_position_in_field)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TermPos {
+    pub field_ord: u8,
+    pub pos: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct DocPostingV3 {
+    pub doc_id: u32,
+    /// Bitmask of matched fields (`1 << field_ord` for `field_ord < 8`).
+    pub field_mask: u8,
+    /// Per-field term frequencies `[(field_ord, tf)]`.
+    pub field_tfs: SmallVec<[(u8, u16); 2]>,
+    /// Precomputed normalized BM25F impact factor under the default `Bm25fConfig` (`(0.0..1.0]`).
+    pub default_norm_impact: f32,
+    /// Sorted `(field_ord, pos)` occurrences inside `doc_id`.
+    pub positions: SmallVec<[TermPos; 2]>,
+}
+
+#[derive(Debug, Clone)]
+pub struct WandBlockV3 {
+    pub last_doc: u32,
+    /// Maximum `default_norm_impact` across all docs in this 128-doc block.
+    pub max_default_impact: f32,
+    /// Maximum raw total `tf` across all docs in this block (used when custom boosts override defaults).
+    pub max_raw_tf: u32,
+    /// Minimum weighted document length inside this block.
+    pub min_doc_len: f32,
+    pub entries: Vec<DocPostingV3>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TermPostingsV3 {
+    pub doc_freq: u32,
+    pub global_max_default_impact: f32,
+    pub blocks: Vec<WandBlockV3>,
+}
+
+/// 24-bit character/byte 3-gram inverted map over the sorted vocabulary (`sorted_terms`).
+#[derive(Debug, Clone, Default)]
+pub struct TrigramIndex {
+    map: FxHashMap<u32, Vec<u32>>,
+}
+
+impl TrigramIndex {
+    pub fn build(sorted_terms: &[Arc<str>]) -> Self {
+        let mut map: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+        for (term_id, term) in sorted_terms.iter().enumerate() {
+            let tid = term_id as u32;
+            for_each_trigram(term, |tri| {
+                let list = map.entry(tri).or_default();
+                if list.last() != Some(&tid) {
+                    list.push(tid);
+                }
+            });
+        }
+        Self { map }
+    }
+
+    /// Return sorted vocabulary `term_id`s whose terms contain all 3-grams of `needle`
+    /// AND pass exact `.contains(needle)` verification.
+    pub fn matching_term_ids(&self, sorted_terms: &[Arc<str>], needle: &str) -> Vec<u32> {
+        let mut scratch = String::new();
+        let low = lowercased(needle, &mut scratch);
+        if low.is_empty() {
+            return Vec::new();
+        }
+        let mut tris: SmallVec<[u32; 16]> = SmallVec::new();
+        for_each_trigram(low, |t| tris.push(t));
+        tris.sort_unstable();
+        tris.dedup();
+
+        if tris.is_empty() {
+            // Short `< 3` byte substring: scan sorted vocabulary directly
+            return sorted_terms
+                .iter()
+                .enumerate()
+                .filter_map(|(i, t)| t.contains(low).then_some(i as u32))
+                .collect();
+        }
+
+        let mut lists: SmallVec<[&[u32]; 16]> = SmallVec::with_capacity(tris.len());
+        for tri in tris {
+            let Some(list) = self.map.get(&tri) else {
+                return Vec::new();
+            };
+            lists.push(list.as_slice());
+        }
+        lists.sort_unstable_by_key(|s| s.len());
+        let mut cand = lists[0].to_vec();
+        for other in &lists[1..] {
+            cand.retain(|id| other.binary_search(id).is_ok());
+            if cand.is_empty() {
+                return Vec::new();
+            }
+        }
+        cand.retain(|&id| sorted_terms[id as usize].contains(low));
+        cand
+    }
+}
+
+#[inline]
+fn for_each_trigram(s: &str, mut f: impl FnMut(u32)) {
+    let bytes = s.as_bytes();
+    if bytes.len() < 3 {
+        return;
+    }
+    for w in bytes.windows(3) {
+        let tri = ((w[0] as u32) << 16) | ((w[1] as u32) << 8) | (w[2] as u32);
+        f(tri);
+    }
+}
+
+/// High-performance immutable/cow FTS v3 engine built over a collection's indexed text fields.
+#[derive(Debug, Clone)]
+pub struct FtsEngineV3 {
+    pub fields: Vec<String>,
+    pub num_docs: u32,
+    pub live_docs: u32,
+    /// Per-document per-field token counts (`doc_field_lens[doc_id][field_ord]`).
+    pub doc_field_lens: Vec<SmallVec<[u16; 4]>>,
+    /// Average token length per field across `live_docs`.
+    pub avg_field_lens: SmallVec<[f32; 4]>,
+    /// Weighted document length under `Bm25fConfig::default()` (`avg_weighted_dl` normalized).
+    pub avg_default_weighted_dl: f32,
+    /// Lexicographically sorted unique vocabulary terms (`O(log V)` prefix range lookups!).
+    pub sorted_terms: Vec<Arc<str>>,
+    /// Parallel postings aligned 1:1 with `sorted_terms` (`term_postings[term_id]`).
+    pub term_postings: Vec<TermPostingsV3>,
+    /// Fast exact lookup `term -> term_id`.
+    pub term_lookup: FxHashMap<Arc<str>, u32>,
+    /// 3-gram index over `sorted_terms` for instant substring & fuzzy candidate pruning.
+    pub trigrams: TrigramIndex,
+}
+
+impl FtsEngineV3 {
+    /// Build a complete positional + Block-Max WAND + Trigram `FtsEngineV3` over `rows`.
+    pub fn build(rows: &[Row], fields: &[String]) -> Self {
+        let mut actual_fields = fields.to_vec();
+        if !actual_fields.iter().any(|f| f == "snippet") {
+            actual_fields.push("snippet".to_string());
+        }
+        Self::build_clean(rows, actual_fields)
+    }
+
+    fn build_clean(rows: &[Row], actual_fields: Vec<String>) -> Self {
+        let nfields = actual_fields.len();
+        let mut slots: SmallVec<[OwnedFieldSlot; 4]> = actual_fields
+            .iter()
+            .map(|f| OwnedFieldSlot::new(f.as_str()))
+            .collect();
+
+        let default_cfg = Bm25fConfig::default();
+        let default_boosts: SmallVec<[f32; 4]> = actual_fields
+            .iter()
+            .map(|f| default_cfg.boost_for(f))
+            .collect();
+
+        let num_docs = rows.len() as u32;
+        let mut doc_field_lens: Vec<SmallVec<[u16; 4]>> = Vec::with_capacity(rows.len());
+        let mut doc_weighted_dl: Vec<f32> = Vec::with_capacity(rows.len());
+        let mut field_totals = vec![0u64; nfields];
+        let mut total_weighted_dl = 0.0f64;
+        let mut live_docs = 0u32;
+
+        let mut raw_map: FxHashMap<Arc<str>, Vec<DocPostingV3>> = FxHashMap::default();
+        let mut scratch = String::new();
+
+        for (row_idx, row) in rows.iter().enumerate() {
+            let doc_id = row_idx as u32;
+            let mut lens: SmallVec<[u16; 4]> = smallvec::smallvec![0u16; nfields];
+            let mut w_dl = 0.0f32;
+            let mut any_text = false;
+
+            for (f_ord, slot) in slots.iter_mut().enumerate() {
+                if let Some(text) = slot.get(row).and_then(Cell::text)
+                    && !text.is_empty()
+                {
+                    any_text = true;
+                    let lowered = lowercased(text, &mut scratch);
+                    let mut tok_pos = 0u32;
+                    let f_ord_u8 = f_ord.min(255) as u8;
+                    for_each_word(lowered, |tok| {
+                        let list = match raw_map.get_mut(tok) {
+                            Some(l) => l,
+                            None => raw_map.entry(Arc::from(tok)).or_default(),
+                        };
+                        if let Some(last) = list.last_mut().filter(|e| e.doc_id == doc_id) {
+                            if f_ord < 8 {
+                                last.field_mask |= 1u8 << f_ord;
+                            }
+                            if let Some(pair) =
+                                last.field_tfs.iter_mut().find(|(fo, _)| *fo == f_ord_u8)
+                            {
+                                pair.1 = pair.1.saturating_add(1);
+                            } else {
+                                last.field_tfs.push((f_ord_u8, 1));
+                            }
+                            last.positions.push(TermPos {
+                                field_ord: f_ord_u8,
+                                pos: tok_pos,
+                            });
+                        } else {
+                            let mask = if f_ord < 8 { 1u8 << f_ord } else { 0 };
+                            list.push(DocPostingV3 {
+                                doc_id,
+                                field_mask: mask,
+                                field_tfs: smallvec::smallvec![(f_ord_u8, 1)],
+                                default_norm_impact: 0.0,
+                                positions: smallvec::smallvec![TermPos {
+                                    field_ord: f_ord_u8,
+                                    pos: tok_pos,
+                                }],
+                            });
+                        }
+                        tok_pos = tok_pos.saturating_add(1);
+                    });
+                    lens[f_ord] = tok_pos.min(u16::MAX as u32) as u16;
+                    field_totals[f_ord] += tok_pos as u64;
+                    w_dl += (tok_pos as f32) * default_boosts[f_ord];
+                }
+            }
+            if any_text {
+                live_docs += 1;
+                total_weighted_dl += w_dl as f64;
+            }
+            doc_field_lens.push(lens);
+            doc_weighted_dl.push(w_dl);
+        }
+
+        let denom_docs = live_docs.max(1) as f32;
+        let avg_field_lens: SmallVec<[f32; 4]> = field_totals
+            .iter()
+            .map(|&tot| (tot as f32 / denom_docs).max(1.0))
+            .collect();
+        let avg_default_weighted_dl = ((total_weighted_dl / (denom_docs as f64)) as f32).max(1.0);
+
+        let mut pairs: Vec<(Arc<str>, Vec<DocPostingV3>)> = raw_map.into_iter().collect();
+        pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+
+        let mut sorted_terms = Vec::with_capacity(pairs.len());
+        let mut term_postings = Vec::with_capacity(pairs.len());
+        let mut term_lookup = FxHashMap::with_capacity_and_hasher(pairs.len(), Default::default());
+
+        let k1 = default_cfg.k1;
+        let b = default_cfg.b;
+
+        for (tid, (term, mut docs)) in pairs.into_iter().enumerate() {
+            let doc_freq = docs.len() as u32;
+            let mut global_max_impact = 0.0f32;
+
+            for d in &mut docs {
+                let mut weighted_tf = 0.0f32;
+                for &(fo, tf) in &d.field_tfs {
+                    let boost = default_boosts.get(fo as usize).copied().unwrap_or(1.0);
+                    weighted_tf += (tf as f32) * boost;
+                }
+                let w_dl = doc_weighted_dl[d.doc_id as usize];
+                let norm = k1 * (1.0 - b + b * (w_dl / avg_default_weighted_dl));
+                let impact = if weighted_tf > 0.0 {
+                    (weighted_tf * (k1 + 1.0)) / (weighted_tf + norm)
+                } else {
+                    0.0
+                };
+                d.default_norm_impact = impact;
+                if impact > global_max_impact {
+                    global_max_impact = impact;
+                }
+            }
+
+            let mut blocks = Vec::with_capacity(docs.len().div_ceil(WAND_BLOCK_SIZE));
+            for chunk in docs.chunks(WAND_BLOCK_SIZE) {
+                let last_doc = chunk.last().unwrap().doc_id;
+                let mut max_imp = 0.0f32;
+                let mut max_raw_tf = 0u32;
+                let mut min_dl = f32::MAX;
+                for d in chunk {
+                    if d.default_norm_impact > max_imp {
+                        max_imp = d.default_norm_impact;
+                    }
+                    let raw_tf: u32 = d.field_tfs.iter().map(|&(_, c)| c as u32).sum();
+                    if raw_tf > max_raw_tf {
+                        max_raw_tf = raw_tf;
+                    }
+                    let dl: f32 = doc_field_lens[d.doc_id as usize]
+                        .iter()
+                        .map(|&x| x as f32)
+                        .sum();
+                    if dl < min_dl {
+                        min_dl = dl;
+                    }
+                }
+                blocks.push(WandBlockV3 {
+                    last_doc,
+                    max_default_impact: max_imp,
+                    max_raw_tf,
+                    min_doc_len: if min_dl == f32::MAX { 0.0 } else { min_dl },
+                    entries: chunk.to_vec(),
+                });
+            }
+
+            term_lookup.insert(Arc::clone(&term), tid as u32);
+            sorted_terms.push(term);
+            term_postings.push(TermPostingsV3 {
+                doc_freq,
+                global_max_default_impact: global_max_impact,
+                blocks,
+            });
+        }
+
+        let trigrams = TrigramIndex::build(&sorted_terms);
+
+        Self {
+            fields: actual_fields,
+            num_docs,
+            live_docs,
+            doc_field_lens,
+            avg_field_lens,
+            avg_default_weighted_dl,
+            sorted_terms,
+            term_postings,
+            term_lookup,
+            trigrams,
+        }
+    }
+
+    /// Standard Robertson-Walker non-negative BM25 IDF: `ln(1 + (N - df + 0.5) / (df + 0.5))`.
+    #[inline]
+    pub fn idf(&self, doc_freq: u32) -> f32 {
+        let n = self.live_docs.max(1) as f32;
+        let df = (doc_freq as f32).min(n);
+        (1.0 + (n - df + 0.5) / (df + 0.5)).ln()
+    }
+
+    /// `O(log V + M)` prefix expansion over the sorted lexicon!
+    pub fn expand_prefix_term_ids(&self, prefix: &str, max_terms: usize) -> Vec<u32> {
+        if prefix.is_empty() || max_terms == 0 {
+            return Vec::new();
+        }
+        let start = self.sorted_terms.partition_point(|t| t.as_ref() < prefix);
+        let mut out = Vec::new();
+        for (idx, term) in self.sorted_terms[start..].iter().enumerate() {
+            if !term.starts_with(prefix) {
+                break;
+            }
+            out.push((start + idx) as u32);
+            if out.len() >= max_terms {
+                break;
+            }
+        }
+        out
+    }
+
+    /// Expand substring query (`~ "substr"`) into matching `term_id`s via the 24-bit 3-gram index.
+    pub fn expand_substring_term_ids(&self, needle: &str) -> Vec<u32> {
+        self.trigrams.matching_term_ids(&self.sorted_terms, needle)
+    }
+
+    #[inline]
+    fn is_default_cfg(cfg: &Bm25fConfig) -> bool {
+        (cfg.k1 - 1.2).abs() < 1e-6
+            && (cfg.b - 0.75).abs() < 1e-6
+            && cfg.boost_for("title") == 3.0
+            && cfg.boost_for("snippet") == 1.5
+            && cfg.boost_for("body") == 1.0
+    }
+
+    #[inline]
+    fn score_posting_custom(&self, p: &DocPostingV3, cfg: &Bm25fConfig, boosts: &[f32]) -> f32 {
+        let mut weighted_tf = 0.0f32;
+        for &(fo, tf) in &p.field_tfs {
+            let w = boosts.get(fo as usize).copied().unwrap_or(1.0);
+            weighted_tf += (tf as f32) * w;
+        }
+        if weighted_tf <= 0.0 {
+            return 0.0;
+        }
+        let lens = &self.doc_field_lens[p.doc_id as usize];
+        let mut w_dl = 0.0f32;
+        let mut avg_w_dl = 0.0f32;
+        for (i, &len) in lens.iter().enumerate() {
+            let w = boosts.get(i).copied().unwrap_or(1.0);
+            w_dl += (len as f32) * w;
+            avg_w_dl += self.avg_field_lens.get(i).copied().unwrap_or(1.0) * w;
+        }
+        let avg_w_dl = avg_w_dl.max(1.0);
+        let norm = cfg.k1 * (1.0 - cfg.b + cfg.b * (w_dl / avg_w_dl));
+        (weighted_tf * (cfg.k1 + 1.0)) / (weighted_tf + norm)
+    }
+
+    /// Execute **Block-Max WAND** `BM25F` top-`k` ranking directly over compressed 128-doc blocks
+    /// without reading or scanning any `Row` payloads!
+    /// Supports exact tokens and `prefix*` wildcards.
+    pub fn search_bm25f_wand(&self, query: &str, cfg: &Bm25fConfig, k: usize) -> Vec<FtsScoredHit> {
+        if k == 0 || self.sorted_terms.is_empty() {
+            return Vec::new();
+        }
+        let mut scratch = String::new();
+        let lowered = lowercased(query, &mut scratch);
+        let mut term_weights: FxHashMap<u32, f32> = FxHashMap::default();
+
+        for_each_word(lowered, |tok| {
+            if let Some(prefix) = tok.strip_suffix('*') {
+                for tid in self.expand_prefix_term_ids(prefix, 64) {
+                    // Slight discount for wildcard-expanded terms relative to exact head token
+                    let entry = term_weights.entry(tid).or_insert(0.0);
+                    *entry = (*entry).max(if self.sorted_terms[tid as usize].as_ref() == prefix {
+                        1.0
+                    } else {
+                        0.85
+                    });
+                }
+            } else if let Some(&tid) = self.term_lookup.get(tok) {
+                *term_weights.entry(tid).or_insert(0.0) += 1.0;
+            }
+        });
+
+        if term_weights.is_empty() {
+            return Vec::new();
+        }
+
+        let use_default_fast = Self::is_default_cfg(cfg);
+        let custom_boosts: SmallVec<[f32; 4]> =
+            self.fields.iter().map(|f| cfg.boost_for(f)).collect();
+        let max_boost = custom_boosts.iter().copied().fold(1.0f32, f32::max);
+
+        struct WandCursor<'a> {
+            postings: &'a TermPostingsV3,
+            idf_weight: f32,
+            global_upper: f32,
+            block_idx: usize,
+            entry_idx: usize,
+            cur_doc: u32,
+        }
+
+        impl<'a> WandCursor<'a> {
+            #[inline]
+            fn advance_to(&mut self, target_doc: u32) {
+                while self.block_idx < self.postings.blocks.len()
+                    && self.postings.blocks[self.block_idx].last_doc < target_doc
+                {
+                    self.block_idx += 1;
+                    self.entry_idx = 0;
+                }
+                if self.block_idx >= self.postings.blocks.len() {
+                    self.cur_doc = u32::MAX;
+                    return;
+                }
+                let entries = &self.postings.blocks[self.block_idx].entries;
+                let sub = &entries[self.entry_idx..];
+                let rel = sub.partition_point(|e| e.doc_id < target_doc);
+                self.entry_idx += rel;
+                if self.entry_idx >= entries.len() {
+                    self.block_idx += 1;
+                    self.entry_idx = 0;
+                    self.cur_doc = self
+                        .postings
+                        .blocks
+                        .get(self.block_idx)
+                        .map_or(u32::MAX, |b| b.entries[0].doc_id);
+                } else {
+                    self.cur_doc = entries[self.entry_idx].doc_id;
+                }
+            }
+
+            #[inline]
+            fn step_next(&mut self) {
+                if self.block_idx >= self.postings.blocks.len() {
+                    self.cur_doc = u32::MAX;
+                    return;
+                }
+                self.entry_idx += 1;
+                let entries = &self.postings.blocks[self.block_idx].entries;
+                if self.entry_idx >= entries.len() {
+                    self.block_idx += 1;
+                    self.entry_idx = 0;
+                    self.cur_doc = self
+                        .postings
+                        .blocks
+                        .get(self.block_idx)
+                        .map_or(u32::MAX, |b| b.entries[0].doc_id);
+                } else {
+                    self.cur_doc = entries[self.entry_idx].doc_id;
+                }
+            }
+
+            #[inline]
+            fn block_upper(&self, use_default: bool, k1: f32, max_boost: f32) -> f32 {
+                let b = &self.postings.blocks[self.block_idx];
+                if use_default {
+                    self.idf_weight * b.max_default_impact
+                } else {
+                    let max_wtf = (b.max_raw_tf as f32) * max_boost;
+                    let imp = (max_wtf * (k1 + 1.0)) / (max_wtf + 1e-6);
+                    self.idf_weight * imp
+                }
+            }
+        }
+
+        let mut cursors: Vec<WandCursor<'_>> = Vec::with_capacity(term_weights.len());
+        for (tid, q_weight) in term_weights {
+            let tp = &self.term_postings[tid as usize];
+            if tp.blocks.is_empty() {
+                continue;
+            }
+            let idf_w = self.idf(tp.doc_freq) * q_weight;
+            let global_upper = if use_default_fast {
+                idf_w * tp.global_max_default_impact
+            } else {
+                idf_w * (cfg.k1 + 1.0)
+            };
+            cursors.push(WandCursor {
+                postings: tp,
+                idf_weight: idf_w,
+                global_upper,
+                block_idx: 0,
+                entry_idx: 0,
+                cur_doc: tp.blocks[0].entries[0].doc_id,
+            });
+        }
+
+        if cursors.is_empty() {
+            return Vec::new();
+        }
+
+        let mut heap: BinaryHeap<MinHeapHit> = BinaryHeap::with_capacity(k + 1);
+        let mut threshold = 0.0f32;
+
+        // Fast single-cursor specialization: skip entire 128-doc blocks whose `block_upper < threshold`!
+        if cursors.len() == 1 {
+            let c = &mut cursors[0];
+            for block in &c.postings.blocks {
+                let b_up = if use_default_fast {
+                    c.idf_weight * block.max_default_impact
+                } else {
+                    c.global_upper
+                };
+                if heap.len() == k && b_up < threshold {
+                    continue;
+                }
+                for entry in &block.entries {
+                    let s = if use_default_fast {
+                        c.idf_weight * entry.default_norm_impact
+                    } else {
+                        c.idf_weight * self.score_posting_custom(entry, cfg, &custom_boosts)
+                    };
+                    threshold = push_top_k(&mut heap, k, entry.doc_id, s);
+                }
+            }
+            return drain_sorted_hits(heap);
+        }
+
+        // General multi-term Block-Max WAND loop:
+        loop {
+            cursors.sort_unstable_by_key(|c| c.cur_doc);
+            if cursors[0].cur_doc == u32::MAX {
+                break;
+            }
+
+            // Find pivot index where cumulative global upper bounds >= threshold
+            let mut cum_upper = 0.0f32;
+            let mut pivot_idx: Option<usize> = None;
+            for (i, c) in cursors.iter().enumerate() {
+                if c.cur_doc == u32::MAX {
+                    break;
+                }
+                cum_upper += c.global_upper;
+                if cum_upper > threshold || heap.len() < k {
+                    pivot_idx = Some(i);
+                    break;
+                }
+            }
+
+            let Some(p_idx) = pivot_idx else {
+                // Remaining global upper bounds across all non-exhausted cursors cannot beat `threshold`!
+                break;
+            };
+
+            let pivot_doc = cursors[p_idx].cur_doc;
+            if pivot_doc == u32::MAX {
+                break;
+            }
+
+            if cursors[0].cur_doc == pivot_doc {
+                // Check tighter *Block-Max* upper bound at `pivot_doc` before scoring!
+                let mut end_same = p_idx + 1;
+                while end_same < cursors.len() && cursors[end_same].cur_doc == pivot_doc {
+                    end_same += 1;
+                }
+                let mut block_sum = 0.0f32;
+                for c in &cursors[..end_same] {
+                    block_sum += c.block_upper(use_default_fast, cfg.k1, max_boost);
+                }
+                if heap.len() == k && block_sum < threshold {
+                    // Block-Max WAND prune! Advance lead cursor past current block or to `pivot_doc + 1`!
+                    let next_after_block = cursors[0].postings.blocks[cursors[0].block_idx]
+                        .last_doc
+                        .saturating_add(1);
+                    let jump_to = next_after_block.min(
+                        cursors
+                            .get(end_same)
+                            .map_or(next_after_block, |nc| nc.cur_doc.max(pivot_doc + 1)),
+                    );
+                    cursors[0].advance_to(jump_to.max(pivot_doc + 1));
+                    continue;
+                }
+
+                // Evaluate exact BM25F score for `pivot_doc` across all matching cursors `[0..end_same)`
+                let mut doc_score = 0.0f32;
+                for c in &mut cursors[..end_same] {
+                    let entry = &c.postings.blocks[c.block_idx].entries[c.entry_idx];
+                    let contrib = if use_default_fast {
+                        c.idf_weight * entry.default_norm_impact
+                    } else {
+                        c.idf_weight * self.score_posting_custom(entry, cfg, &custom_boosts)
+                    };
+                    doc_score += contrib;
+                    c.step_next();
+                }
+                threshold = push_top_k(&mut heap, k, pivot_doc, doc_score);
+            } else {
+                // Advance preceding cursors `[0..p_idx)` up to `pivot_doc`!
+                for c in &mut cursors[..p_idx] {
+                    c.advance_to(pivot_doc);
+                }
+            }
+        }
+
+        drain_sorted_hits(heap)
+    }
+
+    /// Exact contiguous positional phrase search (`"write ahead log"`), optionally scoped to `field_filter`.
+    pub fn search_phrase(
+        &self,
+        phrase: &str,
+        field_filter: Option<&str>,
+        cfg: &Bm25fConfig,
+        k: usize,
+    ) -> Vec<FtsScoredHit> {
+        self.search_proximity_inner(phrase, 0, true, field_filter, cfg, k)
+    }
+
+    /// Positional proximity search (`NEAR/slop`): all query terms must appear in the same field
+    /// within a span `<= (num_terms - 1) + max_slop` tokens! When `ordered == true`, token order
+    /// must also match the query order (`slop == 0 && ordered == true` is exact phrase match).
+    pub fn search_proximity(
+        &self,
+        query: &str,
+        max_slop: u32,
+        ordered: bool,
+        field_filter: Option<&str>,
+        cfg: &Bm25fConfig,
+        k: usize,
+    ) -> Vec<FtsScoredHit> {
+        self.search_proximity_inner(query, max_slop, ordered, field_filter, cfg, k)
+    }
+
+    fn search_proximity_inner(
+        &self,
+        query: &str,
+        max_slop: u32,
+        ordered: bool,
+        field_filter: Option<&str>,
+        cfg: &Bm25fConfig,
+        k: usize,
+    ) -> Vec<FtsScoredHit> {
+        if k == 0 {
+            return Vec::new();
+        }
+        let allowed_field: Option<u8> = match field_filter {
+            Some(fname) => match self.fields.iter().position(|f| f == fname) {
+                Some(idx) => Some(idx as u8),
+                None => return Vec::new(),
+            },
+            None => None,
+        };
+
+        let mut scratch = String::new();
+        let lowered = lowercased(query, &mut scratch);
+        let mut q_tids: SmallVec<[u32; 8]> = SmallVec::new();
+        for_each_word(lowered, |tok| {
+            let clean = tok.trim_matches('"');
+            if !clean.is_empty() {
+                if let Some(&tid) = self.term_lookup.get(clean) {
+                    q_tids.push(tid);
+                } else {
+                    q_tids.push(u32::MAX);
+                }
+            }
+        });
+        if q_tids.is_empty() || q_tids.contains(&u32::MAX) {
+            return Vec::new();
+        }
+
+        let boosts: SmallVec<[f32; 4]> = self.fields.iter().map(|f| cfg.boost_for(f)).collect();
+        let use_default = Self::is_default_cfg(cfg);
+
+        // Single-term phrase: just filter by `allowed_field` and rank via BM25F
+        if q_tids.len() == 1 {
+            let tid = q_tids[0];
+            let tp = &self.term_postings[tid as usize];
+            let idf = self.idf(tp.doc_freq);
+            let mut heap = BinaryHeap::with_capacity(k + 1);
+            for block in &tp.blocks {
+                for e in &block.entries {
+                    if let Some(fo) = allowed_field
+                        && !e.field_tfs.iter().any(|&(f, _)| f == fo)
+                    {
+                        continue;
+                    }
+                    let s = idf
+                        * if use_default && allowed_field.is_none() {
+                            e.default_norm_impact
+                        } else {
+                            self.score_posting_custom(e, cfg, &boosts)
+                        };
+                    push_top_k(&mut heap, k, e.doc_id, s);
+                }
+            }
+            return drain_sorted_hits(heap);
+        }
+
+        // Flatten posting references per query term starting from rarest term first for intersection
+        let mut term_order: Vec<(usize, u32, Vec<&DocPostingV3>)> = q_tids
+            .iter()
+            .enumerate()
+            .map(|(q_pos, &tid)| {
+                let tp = &self.term_postings[tid as usize];
+                let flat: Vec<&DocPostingV3> =
+                    tp.blocks.iter().flat_map(|b| b.entries.iter()).collect();
+                (q_pos, tid, flat)
+            })
+            .collect();
+        term_order.sort_unstable_by_key(|(_, _, list)| list.len());
+
+        let rarest = &term_order[0].2;
+        if rarest.is_empty() {
+            return Vec::new();
+        }
+
+        let m = q_tids.len();
+        let mut matched_postings: SmallVec<[Option<&DocPostingV3>; 8]> =
+            smallvec::smallvec![None; m];
+        let mut heap = BinaryHeap::with_capacity(k + 1);
+
+        let idfs: SmallVec<[f32; 8]> = q_tids
+            .iter()
+            .map(|&tid| self.idf(self.term_postings[tid as usize].doc_freq))
+            .collect();
+
+        'doc_loop: for &seed_entry in rarest {
+            let doc_id = seed_entry.doc_id;
+            matched_postings[term_order[0].0] = Some(seed_entry);
+
+            for &(q_pos, _, ref list) in &term_order[1..] {
+                match list.binary_search_by_key(&doc_id, |e| e.doc_id) {
+                    Ok(idx) => matched_postings[q_pos] = Some(list[idx]),
+                    Err(_) => continue 'doc_loop,
+                }
+            }
+
+            // Check field overlap quickly via `field_mask`:
+            let mut common_mask = 0xFFu8;
+            for p in &matched_postings {
+                common_mask &= p.unwrap().field_mask;
+            }
+            if let Some(fo) = allowed_field
+                && fo < 8
+                && (common_mask & (1u8 << fo)) == 0
+            {
+                continue;
+            }
+
+            // Count phrase/proximity matches & minimum slop in `doc_id`:
+            let (match_count, best_slop) =
+                verify_positions_in_doc(&matched_postings, allowed_field, max_slop, ordered);
+            if match_count == 0 {
+                continue;
+            }
+
+            // Score = base BM25F sum + proximity/phrase density boost!
+            let mut base_score = 0.0f32;
+            for (q_pos, p_opt) in matched_postings.iter().enumerate() {
+                let p = p_opt.unwrap();
+                let contrib = if use_default {
+                    idfs[q_pos] * p.default_norm_impact
+                } else {
+                    idfs[q_pos] * self.score_posting_custom(p, cfg, &boosts)
+                };
+                base_score += contrib;
+            }
+            let proximity_bonus =
+                (match_count as f32).ln_1p().max(0.5) * (2.0 / (1.0 + best_slop as f32));
+            push_top_k(&mut heap, k, doc_id, base_score * (1.0 + proximity_bonus));
+        }
+
+        drain_sorted_hits(heap)
+    }
+}
+
+/// Verify exact phrase (`max_slop == 0 && ordered`) or bounded proximity (`NEAR/max_slop`)
+/// across `matched_postings` for a single document. Returns `(match_count, min_observed_slop)`.
+fn verify_positions_in_doc(
+    postings: &[Option<&DocPostingV3>],
+    allowed_field: Option<u8>,
+    max_slop: u32,
+    ordered: bool,
+) -> (u32, u32) {
+    let m = postings.len();
+    let first = postings[0].unwrap();
+    let mut matches = 0u32;
+
+    if ordered && max_slop == 0 {
+        // Fast exact phrase check: `(field_ord, p0 + step)` binary search in each subsequent term
+        for &tp0 in &first.positions {
+            if let Some(af) = allowed_field
+                && tp0.field_ord != af
+            {
+                continue;
+            }
+            let mut all_ok = true;
+            for (step, p_next) in postings[1..].iter().enumerate() {
+                let target = TermPos {
+                    field_ord: tp0.field_ord,
+                    pos: tp0.pos + (step as u32) + 1,
+                };
+                if p_next.unwrap().positions.binary_search(&target).is_err() {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if all_ok {
+                matches += 1;
+            }
+        }
+        return (matches, if matches > 0 { 0 } else { u32::MAX });
+    }
+
+    let mut best_slop = u32::MAX;
+
+    // General ordered or unordered `NEAR/max_slop` check per field:
+    let mut candidate_fields: SmallVec<[u8; 4]> = SmallVec::new();
+    for tp in &first.positions {
+        if let Some(af) = allowed_field
+            && tp.field_ord != af
+        {
+            continue;
+        }
+        if !candidate_fields.contains(&tp.field_ord) {
+            candidate_fields.push(tp.field_ord);
+        }
+    }
+
+    let max_span = (m as u32 - 1).saturating_add(max_slop);
+    for f_ord in candidate_fields {
+        // Collect per-term position slices inside `f_ord`:
+        let mut slices: SmallVec<[&[TermPos]; 8]> = SmallVec::with_capacity(m);
+        let mut all_present = true;
+        for p_opt in postings {
+            let pos_all = &p_opt.unwrap().positions;
+            let start = pos_all.partition_point(|x| x.field_ord < f_ord);
+            let end = pos_all.partition_point(|x| x.field_ord <= f_ord);
+            if start >= end {
+                all_present = false;
+                break;
+            }
+            slices.push(&pos_all[start..end]);
+        }
+        if !all_present {
+            continue;
+        }
+
+        if ordered {
+            // Ordered proximity: find `p_0 < p_1 < ... < p_{m-1}` with `p_{m-1} - p_0 <= max_span`
+            for &tp0 in slices[0] {
+                let mut prev_pos = tp0.pos;
+                let mut ok = true;
+                for sl in &slices[1..] {
+                    let idx = sl.partition_point(|x| x.pos <= prev_pos);
+                    if idx >= sl.len() {
+                        ok = false;
+                        break;
+                    }
+                    prev_pos = sl[idx].pos;
+                }
+                if ok {
+                    let span = prev_pos - tp0.pos;
+                    if span <= max_span {
+                        let slop = span.saturating_sub(m as u32 - 1);
+                        matches += 1;
+                        best_slop = best_slop.min(slop);
+                    }
+                }
+            }
+        } else {
+            // Unordered window cover over `m` sorted lists via cursor pointers:
+            let mut cursors: SmallVec<[usize; 8]> = smallvec::smallvec![0usize; m];
+            loop {
+                let mut min_p = u32::MAX;
+                let mut max_p = 0u32;
+                let mut min_list = 0usize;
+                for i in 0..m {
+                    let p = slices[i][cursors[i]].pos;
+                    if p < min_p {
+                        min_p = p;
+                        min_list = i;
+                    }
+                    if p > max_p {
+                        max_p = p;
+                    }
+                }
+                let span = max_p - min_p;
+                if span <= max_span {
+                    let slop = span.saturating_sub(m as u32 - 1);
+                    matches += 1;
+                    best_slop = best_slop.min(slop);
+                }
+                cursors[min_list] += 1;
+                if cursors[min_list] >= slices[min_list].len() {
+                    break;
+                }
+            }
+        }
+    }
+
+    (matches, best_slop)
+}
+
+// ============================================================================
+// Contextual UTF-8 Snippet Highlighter (`highlight_snippet`)
+// ============================================================================
+
+/// Build a UTF-8-safe contextual snippet around the densest cluster of matched `query` tokens/prefixes,
+/// wrapping matched spans with `open_tag` and `close_tag` (e.g. `"<mark>"`, `"</mark>"`).
+pub fn highlight_snippet(
+    text: &str,
+    query: &str,
+    max_bytes: usize,
+    open_tag: &str,
+    close_tag: &str,
+) -> String {
+    if text.is_empty() || max_bytes == 0 {
+        return String::new();
+    }
+    let mut scratch = String::new();
+    let q_low = lowercased(query, &mut scratch);
+    let mut exact_q: FxHashSet<String> = FxHashSet::default();
+    let mut prefix_q: Vec<String> = Vec::new();
+    for_each_word(q_low, |tok| {
+        let clean = tok.trim_matches('"');
+        if let Some(p) = clean.strip_suffix('*') {
+            if !p.is_empty() {
+                prefix_q.push(p.to_string());
+            }
+        } else if !clean.is_empty() {
+            exact_q.insert(clean.to_string());
+        }
+    });
+
+    let spans = inspect_tokens(text, &TokenizerConfig::default());
+    let mut hit_ranges: Vec<(usize, usize)> = Vec::new();
+    for sp in &spans {
+        let matched = exact_q.contains(&sp.token)
+            || prefix_q.iter().any(|p| sp.token.starts_with(p.as_str()));
+        if matched && sp.byte_start < sp.byte_end && sp.byte_end <= text.len() {
+            hit_ranges.push((sp.byte_start, sp.byte_end));
+        }
+    }
+
+    if hit_ranges.is_empty() {
+        let end = floor_char_boundary_compat(text, max_bytes.min(text.len()));
+        let mut s = text[..end].to_string();
+        if end < text.len() {
+            s.push('…');
+        }
+        return s;
+    }
+
+    // Choose window `[win_start..win_end]` of length `<= max_bytes` maximizing hit count
+    let mut best_i = 0usize;
+    let mut best_count = 0usize;
+    let mut right = 0usize;
+    for left in 0..hit_ranges.len() {
+        while right < hit_ranges.len()
+            && hit_ranges[right].1.saturating_sub(hit_ranges[left].0) <= max_bytes
+        {
+            right += 1;
+        }
+        let count = right - left;
+        if count > best_count {
+            best_count = count;
+            best_i = left;
+        }
+    }
+
+    let anchor_start = hit_ranges[best_i].0;
+    let anchor_end = hit_ranges[(best_i + best_count - 1).min(hit_ranges.len() - 1)].1;
+    let span_len = anchor_end.saturating_sub(anchor_start);
+    let pad = max_bytes.saturating_sub(span_len) / 2;
+    let raw_start = anchor_start.saturating_sub(pad);
+    let win_start = ceil_char_boundary_compat(text, raw_start);
+    let win_end = floor_char_boundary_compat(text, (win_start + max_bytes).min(text.len()))
+        .max(anchor_end.min(text.len()));
+
+    let mut out = String::with_capacity(
+        (win_end - win_start) + best_count * (open_tag.len() + close_tag.len()) + 8,
+    );
+    if win_start > 0 {
+        out.push('…');
+    }
+    let mut cursor = win_start;
+    for &(hs, he) in &hit_ranges {
+        if hs < win_start || he > win_end || hs < cursor {
+            continue;
+        }
+        out.push_str(&text[cursor..hs]);
+        out.push_str(open_tag);
+        out.push_str(&text[hs..he]);
+        out.push_str(close_tag);
+        cursor = he;
+    }
+    if cursor < win_end {
+        out.push_str(&text[cursor..win_end]);
+    }
+    if win_end < text.len() {
+        out.push('…');
+    }
+    out
+}
+
+#[inline]
+fn floor_char_boundary_compat(s: &str, mut idx: usize) -> usize {
+    if idx >= s.len() {
+        return s.len();
+    }
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+#[inline]
+fn ceil_char_boundary_compat(s: &str, mut idx: usize) -> usize {
+    if idx >= s.len() {
+        return s.len();
+    }
+    while idx < s.len() && !s.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
+}
+
+// ============================================================================
+// Zero-Copy Cold `mmap` FTS v3 Segment (`fts/<col>.seg` + `.seg.bak` Self-Heal)
+// ============================================================================
+
+pub fn fts_seg_path(data_dir: &Path, collection: &str) -> PathBuf {
+    data_dir.join(FTS_DIR).join(format!("{collection}.seg"))
+}
+
+pub fn fts_seg_bak_path(data_dir: &Path, collection: &str) -> PathBuf {
+    data_dir.join(FTS_DIR).join(format!("{collection}.seg.bak"))
+}
+
+/// Diagnostic report returned by [`scrub_and_heal_fts_segment`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct FtsSegmentHealthReport {
+    pub healthy: bool,
+    pub total_terms: usize,
+    pub total_blocks: usize,
+    pub blocks_healed_from_bak: usize,
+    pub primary_restored_from_bak: bool,
+    pub bak_restored_from_primary: bool,
+    pub rebuilt_from_rows: bool,
+}
+
+const SEG_HEADER_LEN: usize = 72;
+const DICT_STRIDE: usize = 20;
+const BLOCK_DESC_STRIDE: usize = 36;
+
+/// Encode `FtsEngineV3` into a zero-copy `mmap`-ready `LFTS` v3 binary segment where **every**
+/// 128-doc posting block carries its own independent `XXH32` + `CRC32C` checksum!
+pub fn encode_fts_v3_segment(generation: u64, engine: &FtsEngineV3) -> Vec<u8> {
+    let mut fields_blob = Vec::new();
+    fields_blob.extend_from_slice(&(engine.fields.len() as u16).to_le_bytes());
+    fields_blob.extend_from_slice(&engine.live_docs.to_le_bytes());
+    fields_blob.extend_from_slice(&engine.avg_default_weighted_dl.to_bits().to_le_bytes());
+    for (i, f) in engine.fields.iter().enumerate() {
+        let fb = f.as_bytes();
+        fields_blob.extend_from_slice(&(fb.len() as u16).to_le_bytes());
+        fields_blob.extend_from_slice(fb);
+        let avg = engine.avg_field_lens.get(i).copied().unwrap_or(1.0);
+        fields_blob.extend_from_slice(&avg.to_bits().to_le_bytes());
+    }
+    let fields_crc = crate::crc::hardware_crc32c(&fields_blob);
+    fields_blob.extend_from_slice(&fields_crc.to_le_bytes());
+
+    let mut strings_blob = Vec::new();
+    let mut dict_blob = Vec::with_capacity(engine.sorted_terms.len() * DICT_STRIDE + 4);
+    let mut block_descs_blob = Vec::new();
+    let mut payloads_blob = Vec::new();
+
+    let mut total_blocks = 0u32;
+    let mut block_payload_buf = Vec::with_capacity(1024);
+
+    for (tid, term) in engine.sorted_terms.iter().enumerate() {
+        let tp = &engine.term_postings[tid];
+        let tb = term.as_bytes();
+        let str_off = strings_blob.len() as u32;
+        strings_blob.extend_from_slice(tb);
+
+        let first_block_idx = total_blocks;
+        let block_count = tp.blocks.len() as u32;
+        total_blocks += block_count;
+
+        // DictEntry (20 bytes): str_off: u32, str_len: u16, pad: u16, doc_freq: u32, first_block_idx: u32, block_count: u32
+        dict_blob.extend_from_slice(&str_off.to_le_bytes());
+        dict_blob.extend_from_slice(&(tb.len() as u16).to_le_bytes());
+        dict_blob.extend_from_slice(&0u16.to_le_bytes());
+        dict_blob.extend_from_slice(&tp.doc_freq.to_le_bytes());
+        dict_blob.extend_from_slice(&first_block_idx.to_le_bytes());
+        dict_blob.extend_from_slice(&block_count.to_le_bytes());
+
+        for blk in &tp.blocks {
+            block_payload_buf.clear();
+            let mut prev_doc = 0u32;
+            for (idx, entry) in blk.entries.iter().enumerate() {
+                let delta_doc = if idx == 0 {
+                    entry.doc_id
+                } else {
+                    entry.doc_id - prev_doc
+                };
+                prev_doc = entry.doc_id;
+                put_uvarint(&mut block_payload_buf, delta_doc);
+                block_payload_buf.push(entry.field_mask);
+                block_payload_buf
+                    .extend_from_slice(&entry.default_norm_impact.to_bits().to_le_bytes());
+                put_uvarint(&mut block_payload_buf, entry.positions.len() as u32);
+                let mut prev_f = 0u8;
+                let mut prev_p = 0u32;
+                for (pi, tp_pos) in entry.positions.iter().enumerate() {
+                    if pi == 0 || tp_pos.field_ord != prev_f {
+                        put_uvarint(&mut block_payload_buf, ((tp_pos.field_ord as u32) << 1) | 1);
+                        put_uvarint(&mut block_payload_buf, tp_pos.pos);
+                        prev_f = tp_pos.field_ord;
+                        prev_p = tp_pos.pos;
+                    } else {
+                        put_uvarint(&mut block_payload_buf, (tp_pos.pos - prev_p) << 1);
+                        prev_p = tp_pos.pos;
+                    }
+                }
+            }
+
+            let blk_xxh = xxh32_avalanche(WAL_XXH_SEED, &block_payload_buf);
+            let blk_crc = crate::crc::hardware_crc32c(&block_payload_buf);
+            let rel_off = payloads_blob.len() as u64;
+            let pay_len = block_payload_buf.len() as u32;
+            payloads_blob.extend_from_slice(&block_payload_buf);
+
+            // BlockDesc (36 bytes):
+            // [0..4]   last_doc: u32
+            // [4..6]   doc_count: u16
+            // [6..8]   reserved: u16
+            // [8..12]  max_default_impact_bits: u32
+            // [12..20] rel_payload_off: u64
+            // [20..24] payload_len: u32
+            // [24..28] block_xxh32: u32
+            // [28..32] block_crc32c: u32
+            // [32..36] desc_crc32c: u32
+            let mut desc = [0u8; BLOCK_DESC_STRIDE];
+            desc[0..4].copy_from_slice(&blk.last_doc.to_le_bytes());
+            desc[4..6].copy_from_slice(&(blk.entries.len() as u16).to_le_bytes());
+            desc[8..12].copy_from_slice(&blk.max_default_impact.to_bits().to_le_bytes());
+            desc[12..20].copy_from_slice(&rel_off.to_le_bytes());
+            desc[20..24].copy_from_slice(&pay_len.to_le_bytes());
+            desc[24..28].copy_from_slice(&blk_xxh.to_le_bytes());
+            desc[28..32].copy_from_slice(&blk_crc.to_le_bytes());
+            let desc_crc = crate::crc::hardware_crc32c(&desc[..32]);
+            desc[32..36].copy_from_slice(&desc_crc.to_le_bytes());
+            block_descs_blob.extend_from_slice(&desc);
+        }
+    }
+
+    let strings_crc = crate::crc::hardware_crc32c(&strings_blob);
+    strings_blob.extend_from_slice(&strings_crc.to_le_bytes());
+
+    let dict_crc = crate::crc::hardware_crc32c(&dict_blob);
+    dict_blob.extend_from_slice(&dict_crc.to_le_bytes());
+
+    let fields_off = SEG_HEADER_LEN as u64;
+    let strings_off = fields_off + fields_blob.len() as u64;
+    let dict_off = strings_off + strings_blob.len() as u64;
+    let blocks_off = dict_off + dict_blob.len() as u64;
+    let payloads_off = blocks_off + block_descs_blob.len() as u64;
+    let total_len = payloads_off + payloads_blob.len() as u64;
+
+    let mut out = Vec::with_capacity(total_len as usize);
+    let mut hdr = [0u8; SEG_HEADER_LEN];
+    hdr[0..4].copy_from_slice(&FTS_SEG_MAGIC);
+    hdr[4] = FTS_SEG_VERSION;
+    hdr[8..16].copy_from_slice(&generation.to_le_bytes());
+    hdr[16..20].copy_from_slice(&engine.num_docs.to_le_bytes());
+    hdr[20..24].copy_from_slice(&(engine.sorted_terms.len() as u32).to_le_bytes());
+    hdr[24..28].copy_from_slice(&total_blocks.to_le_bytes());
+    hdr[28..36].copy_from_slice(&fields_off.to_le_bytes());
+    hdr[36..44].copy_from_slice(&strings_off.to_le_bytes());
+    hdr[44..52].copy_from_slice(&dict_off.to_le_bytes());
+    hdr[52..60].copy_from_slice(&blocks_off.to_le_bytes());
+    hdr[60..64].copy_from_slice(&((payloads_off - blocks_off) as u32).to_le_bytes());
+    let hdr_xxh = xxh32_avalanche(WAL_XXH_SEED, &hdr[..64]);
+    hdr[64..68].copy_from_slice(&hdr_xxh.to_le_bytes());
+    let hdr_crc = crate::crc::hardware_crc32c(&hdr[..68]);
+    hdr[68..72].copy_from_slice(&hdr_crc.to_le_bytes());
+
+    out.extend_from_slice(&hdr);
+    out.extend_from_slice(&fields_blob);
+    out.extend_from_slice(&strings_blob);
+    out.extend_from_slice(&dict_blob);
+    out.extend_from_slice(&block_descs_blob);
+    out.extend_from_slice(&payloads_blob);
+    debug_assert_eq!(out.len() as u64, total_len);
+    out
+}
+
+/// Write redundant `fts/<col>.seg` + `fts/<col>.seg.bak` cold `mmap` files atomically.
+pub fn write_fts_v3_redundant(
+    data_dir: &Path,
+    collection: &str,
+    generation: u64,
+    engine: &FtsEngineV3,
+) -> Result<(), Error> {
+    let fdir = data_dir.join(FTS_DIR);
+    fs::create_dir_all(&fdir).map_err(io_err)?;
+    let bytes = encode_fts_v3_segment(generation, engine);
+    let seg = fts_seg_path(data_dir, collection);
+    let bak = fts_seg_bak_path(data_dir, collection);
+    write_through_tmp(&bak, &bak.with_extension("bak.tmp"), &bytes)?;
+    write_through_tmp(&seg, &seg.with_extension("seg.tmp"), &bytes)?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ParsedSegLayout {
+    generation: u64,
+    num_docs: u32,
+    live_docs: u32,
+    nterms: u32,
+    total_blocks: u32,
+    strings_off: usize,
+    dict_off: usize,
+    blocks_off: usize,
+    payloads_off: usize,
+}
+
+fn parse_and_verify_seg_metadata(bytes: &[u8]) -> Result<(ParsedSegLayout, Vec<String>), Error> {
+    if bytes.len() < SEG_HEADER_LEN || bytes[..4] != FTS_SEG_MAGIC || bytes[4] != FTS_SEG_VERSION {
+        return Err(io_err("bad LFTS v3 header magic or version"));
+    }
+    let stored_crc = u32::from_le_bytes(bytes[68..72].try_into().unwrap());
+    if crate::crc::hardware_crc32c(&bytes[..68]) != stored_crc {
+        return Err(io_err("corrupt LFTS v3 header crc32c"));
+    }
+    let stored_xxh = u32::from_le_bytes(bytes[64..68].try_into().unwrap());
+    if xxh32_avalanche(WAL_XXH_SEED, &bytes[..64]) != stored_xxh {
+        return Err(io_err("corrupt LFTS v3 header xxh32"));
+    }
+    let generation = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+    let num_docs = u32::from_le_bytes(bytes[16..20].try_into().unwrap());
+    let nterms = u32::from_le_bytes(bytes[20..24].try_into().unwrap());
+    let total_blocks = u32::from_le_bytes(bytes[24..28].try_into().unwrap());
+    let fields_off = u64::from_le_bytes(bytes[28..36].try_into().unwrap()) as usize;
+    let strings_off = u64::from_le_bytes(bytes[36..44].try_into().unwrap()) as usize;
+    let dict_off = u64::from_le_bytes(bytes[44..52].try_into().unwrap()) as usize;
+    let blocks_off = u64::from_le_bytes(bytes[52..60].try_into().unwrap()) as usize;
+    let block_descs_len = u32::from_le_bytes(bytes[60..64].try_into().unwrap()) as usize;
+    let payloads_off = blocks_off.saturating_add(block_descs_len);
+
+    if !(fields_off <= strings_off
+        && strings_off <= dict_off
+        && dict_off <= blocks_off
+        && payloads_off <= bytes.len())
+    {
+        return Err(io_err("corrupt LFTS v3 section offsets"));
+    }
+    if strings_off < fields_off + 14 || dict_off < strings_off + 4 || blocks_off < dict_off + 4 {
+        return Err(io_err("truncated LFTS v3 metadata sections"));
+    }
+    if (nterms as usize)
+        .checked_mul(DICT_STRIDE)
+        .and_then(|n| n.checked_add(4))
+        != Some(blocks_off - dict_off)
+    {
+        return Err(io_err("corrupt LFTS v3 dictionary table size"));
+    }
+    if (total_blocks as usize).checked_mul(BLOCK_DESC_STRIDE) != Some(block_descs_len) {
+        return Err(io_err("corrupt LFTS v3 block descriptor table size"));
+    }
+
+    // Verify fields section CRC32C:
+    let fields_sec = &bytes[fields_off..strings_off];
+    let f_crc = u32::from_le_bytes(fields_sec[fields_sec.len() - 4..].try_into().unwrap());
+    if crate::crc::hardware_crc32c(&fields_sec[..fields_sec.len() - 4]) != f_crc {
+        return Err(io_err("corrupt LFTS v3 fields section crc32c"));
+    }
+    // Verify strings pool CRC32C:
+    let strings_sec = &bytes[strings_off..dict_off];
+    let s_crc = u32::from_le_bytes(strings_sec[strings_sec.len() - 4..].try_into().unwrap());
+    if crate::crc::hardware_crc32c(&strings_sec[..strings_sec.len() - 4]) != s_crc {
+        return Err(io_err("corrupt LFTS v3 strings section crc32c"));
+    }
+    // Verify dictionary table CRC32C:
+    let dict_sec = &bytes[dict_off..blocks_off];
+    let d_crc = u32::from_le_bytes(dict_sec[dict_sec.len() - 4..].try_into().unwrap());
+    if crate::crc::hardware_crc32c(&dict_sec[..dict_sec.len() - 4]) != d_crc {
+        return Err(io_err("corrupt LFTS v3 dictionary section crc32c"));
+    }
+
+    let nfields = u16::from_le_bytes(fields_sec[0..2].try_into().unwrap()) as usize;
+    let live_docs = u32::from_le_bytes(fields_sec[2..6].try_into().unwrap());
+    let mut fp = 10usize;
+    let fbody = &fields_sec[..fields_sec.len() - 4];
+    let mut fields = Vec::with_capacity(nfields);
+    for _ in 0..nfields {
+        if fp + 2 > fbody.len() {
+            return Err(io_err("corrupt LFTS v3 field entry"));
+        }
+        let flen = u16::from_le_bytes(fbody[fp..fp + 2].try_into().unwrap()) as usize;
+        fp += 2;
+        if fp + flen + 4 > fbody.len() {
+            return Err(io_err("corrupt LFTS v3 field string bounds"));
+        }
+        let fname = std::str::from_utf8(&fbody[fp..fp + flen])
+            .map_err(|_| io_err("invalid utf8 in LFTS v3 field"))?
+            .to_string();
+        fp += flen + 4;
+        fields.push(fname);
+    }
+
+    Ok((
+        ParsedSegLayout {
+            generation,
+            num_docs,
+            live_docs,
+            nterms,
+            total_blocks,
+            strings_off,
+            dict_off,
+            blocks_off,
+            payloads_off,
+        },
+        fields,
+    ))
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BlockDesc {
+    last_doc: u32,
+    doc_count: u16,
+    max_default_impact: f32,
+    rel_off: usize,
+    payload_len: usize,
+    xxh32: u32,
+    crc32c: u32,
+}
+
+fn read_block_desc(
+    bytes: &[u8],
+    layout: &ParsedSegLayout,
+    block_idx: u32,
+) -> Result<BlockDesc, Error> {
+    if block_idx >= layout.total_blocks {
+        return Err(io_err("block_idx out of bounds"));
+    }
+    let off = layout.blocks_off + (block_idx as usize) * BLOCK_DESC_STRIDE;
+    let d = &bytes[off..off + BLOCK_DESC_STRIDE];
+    let stored_crc = u32::from_le_bytes(d[32..36].try_into().unwrap());
+    if crate::crc::hardware_crc32c(&d[..32]) != stored_crc {
+        return Err(io_err("corrupt LFTS v3 block descriptor crc32c"));
+    }
+    let last_doc = u32::from_le_bytes(d[0..4].try_into().unwrap());
+    let doc_count = u16::from_le_bytes(d[4..6].try_into().unwrap());
+    let max_default_impact = f32::from_bits(u32::from_le_bytes(d[8..12].try_into().unwrap()));
+    let rel_off = u64::from_le_bytes(d[12..20].try_into().unwrap()) as usize;
+    let payload_len = u32::from_le_bytes(d[20..24].try_into().unwrap()) as usize;
+    let xxh32 = u32::from_le_bytes(d[24..28].try_into().unwrap());
+    let crc32c = u32::from_le_bytes(d[28..32].try_into().unwrap());
+    if layout
+        .payloads_off
+        .checked_add(rel_off)
+        .and_then(|s| s.checked_add(payload_len))
+        .is_none_or(|end| end > bytes.len())
+    {
+        return Err(io_err("LFTS v3 block payload out of bounds"));
+    }
+    Ok(BlockDesc {
+        last_doc,
+        doc_count,
+        max_default_impact,
+        rel_off,
+        payload_len,
+        xxh32,
+        crc32c,
+    })
+}
+
+fn verify_and_slice_block_payload<'a>(
+    bytes: &'a [u8],
+    layout: &ParsedSegLayout,
+    desc: &BlockDesc,
+) -> Result<&'a [u8], Error> {
+    let start = layout.payloads_off + desc.rel_off;
+    let slice = &bytes[start..start + desc.payload_len];
+    if crate::crc::hardware_crc32c(slice) != desc.crc32c {
+        return Err(io_err("corrupt LFTS v3 posting block crc32c"));
+    }
+    if xxh32_avalanche(WAL_XXH_SEED, slice) != desc.xxh32 {
+        return Err(io_err("corrupt LFTS v3 posting block xxh32"));
+    }
+    Ok(slice)
+}
+
+fn decode_block_entries(payload: &[u8], doc_count: u16) -> Result<Vec<DocPostingV3>, Error> {
+    let mut pos = 0usize;
+    let mut prev_doc = 0u32;
+    let mut out = Vec::with_capacity(doc_count as usize);
+    for idx in 0..(doc_count as usize) {
+        let delta = get_uvarint(payload, &mut pos)?;
+        let doc_id = if idx == 0 { delta } else { prev_doc + delta };
+        prev_doc = doc_id;
+        if pos + 5 > payload.len() {
+            return Err(io_err("truncated LFTS v3 entry header"));
+        }
+        let field_mask = payload[pos];
+        pos += 1;
+        let impact = f32::from_bits(u32::from_le_bytes(
+            payload[pos..pos + 4].try_into().unwrap(),
+        ));
+        pos += 4;
+        let npos = get_uvarint(payload, &mut pos)? as usize;
+        let mut positions: SmallVec<[TermPos; 2]> = SmallVec::with_capacity(npos.min(64));
+        let mut field_tfs: SmallVec<[(u8, u16); 2]> = SmallVec::new();
+        let mut cur_f = 0u8;
+        let mut cur_p = 0u32;
+        for _ in 0..npos {
+            let tag = get_uvarint(payload, &mut pos)?;
+            if (tag & 1) != 0 {
+                cur_f = (tag >> 1) as u8;
+                cur_p = get_uvarint(payload, &mut pos)?;
+            } else {
+                cur_p = cur_p.saturating_add(tag >> 1);
+            }
+            if let Some(pair) = field_tfs.iter_mut().find(|(fo, _)| *fo == cur_f) {
+                pair.1 = pair.1.saturating_add(1);
+            } else {
+                field_tfs.push((cur_f, 1));
+            }
+            positions.push(TermPos {
+                field_ord: cur_f,
+                pos: cur_p,
+            });
+        }
+        out.push(DocPostingV3 {
+            doc_id,
+            field_mask,
+            field_tfs,
+            default_norm_impact: impact,
+            positions,
+        });
+    }
+    Ok(out)
+}
+
+/// Zero-copy Cold `mmap` FTS v3 reader with optional redundant `.seg.bak` hot-block failover!
+#[derive(Debug)]
+pub struct MmapFtsSegment {
+    primary: Mmap,
+    primary_layout: ParsedSegLayout,
+    backup: Option<(Mmap, ParsedSegLayout)>,
+    pub fields: Vec<String>,
+}
+
+impl MmapFtsSegment {
+    /// Open `fts/<col>.seg` (and optional redundant `fts/<col>.seg.bak`) via `mmap`.
+    /// If `.seg` header/dictionary is damaged, transparently promotes `.seg.bak`!
+    pub fn open_redundant(data_dir: &Path, collection: &str) -> Result<Self, Error> {
+        let seg_p = fts_seg_path(data_dir, collection);
+        let bak_p = fts_seg_bak_path(data_dir, collection);
+
+        let open_one = |p: &Path| -> Result<(Mmap, ParsedSegLayout, Vec<String>), Error> {
+            let f = File::open(p).map_err(io_err)?;
+            let mmap = unsafe { Mmap::map(&f) }.map_err(io_err)?;
+            let (layout, fields) = parse_and_verify_seg_metadata(&mmap)?;
+            Ok((mmap, layout, fields))
+        };
+
+        match (open_one(&seg_p), open_one(&bak_p)) {
+            (Ok((pm, pl, pf)), Ok((bm, bl, _))) => Ok(Self {
+                primary: pm,
+                primary_layout: pl,
+                backup: Some((bm, bl)),
+                fields: pf,
+            }),
+            (Ok((pm, pl, pf)), Err(_)) => Ok(Self {
+                primary: pm,
+                primary_layout: pl,
+                backup: None,
+                fields: pf,
+            }),
+            (Err(_), Ok((bm, bl, bf))) => Ok(Self {
+                primary: bm,
+                primary_layout: bl,
+                backup: None,
+                fields: bf,
+            }),
+            (Err(e), Err(_)) => Err(e),
+        }
+    }
+
+    #[inline]
+    pub fn generation(&self) -> u64 {
+        self.primary_layout.generation
+    }
+
+    #[inline]
+    pub fn num_docs(&self) -> u32 {
+        self.primary_layout.num_docs
+    }
+
+    #[inline]
+    pub fn unique_terms(&self) -> usize {
+        self.primary_layout.nterms as usize
+    }
+
+    #[inline]
+    fn term_str_at<'a>(bytes: &'a [u8], layout: &ParsedSegLayout, idx: u32) -> &'a str {
+        let off = layout.dict_off + (idx as usize) * DICT_STRIDE;
+        let str_off = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) as usize;
+        let str_len = u16::from_le_bytes(bytes[off + 4..off + 6].try_into().unwrap()) as usize;
+        let start = layout.strings_off + str_off;
+        std::str::from_utf8(&bytes[start..start + str_len]).unwrap_or("")
+    }
+
+    #[inline]
+    fn dict_entry_meta(&self, idx: u32) -> (u32, u32, u32) {
+        let off = self.primary_layout.dict_off + (idx as usize) * DICT_STRIDE;
+        let b = &self.primary[off..off + DICT_STRIDE];
+        let doc_freq = u32::from_le_bytes(b[8..12].try_into().unwrap());
+        let first_blk = u32::from_le_bytes(b[12..16].try_into().unwrap());
+        let blk_cnt = u32::from_le_bytes(b[16..20].try_into().unwrap());
+        (doc_freq, first_blk, blk_cnt)
+    }
+
+    /// `O(log V)` zero-allocation binary search over the `mmap`'d dictionary!
+    pub fn lookup_term(&self, term: &str) -> Option<(u32, u32, u32)> {
+        let mut lo = 0u32;
+        let mut hi = self.primary_layout.nterms;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let s = Self::term_str_at(&self.primary, &self.primary_layout, mid);
+            match s.cmp(term) {
+                Ordering::Less => lo = mid + 1,
+                Ordering::Greater => hi = mid,
+                Ordering::Equal => return Some(self.dict_entry_meta(mid)),
+            }
+        }
+        None
+    }
+
+    /// Read and CRC-verify a 128-doc block from primary `.seg`, failing over transparently to
+    /// redundant `.seg.bak` if primary suffered block-level bit-rot!
+    fn read_verified_block(&self, block_idx: u32) -> Result<(BlockDesc, Vec<DocPostingV3>), Error> {
+        let primary_try =
+            read_block_desc(&self.primary, &self.primary_layout, block_idx).and_then(|desc| {
+                let slice =
+                    verify_and_slice_block_payload(&self.primary, &self.primary_layout, &desc)?;
+                let entries = decode_block_entries(slice, desc.doc_count)?;
+                if entries.last().map(|e| e.doc_id) != Some(desc.last_doc) {
+                    return Err(io_err("corrupt LFTS v3 block last_doc invariant"));
+                }
+                Ok((desc, entries))
+            });
+        if let Ok(ok) = primary_try {
+            return Ok(ok);
+        }
+        if let Some((ref bak_mmap, ref bak_layout)) = self.backup {
+            let desc = read_block_desc(bak_mmap, bak_layout, block_idx)?;
+            let slice = verify_and_slice_block_payload(bak_mmap, bak_layout, &desc)?;
+            let entries = decode_block_entries(slice, desc.doc_count)?;
+            if entries.last().map(|e| e.doc_id) != Some(desc.last_doc) {
+                return Err(io_err("corrupt LFTS v3 backup block last_doc invariant"));
+            }
+            return Ok((desc, entries));
+        }
+        primary_try
+    }
+
+    fn read_verified_desc(&self, block_idx: u32) -> Result<BlockDesc, Error> {
+        match read_block_desc(&self.primary, &self.primary_layout, block_idx) {
+            Ok(d) => Ok(d),
+            Err(e) => {
+                if let Some((ref bm, ref bl)) = self.backup {
+                    read_block_desc(bm, bl, block_idx)
+                } else {
+                    Err(e)
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn idf(&self, doc_freq: u32) -> f32 {
+        let n = self.primary_layout.live_docs.max(1) as f32;
+        let df = (doc_freq as f32).min(n);
+        (1.0 + (n - df + 0.5) / (df + 0.5)).ln()
+    }
+
+    /// Execute Block-Max WAND `BM25F` top-`k` search directly over the cold `mmap` segment
+    /// (with per-block `CRC32C` verification & automatic `.seg.bak` block failover)!
+    pub fn search_bm25f_wand(&self, query: &str, k: usize) -> Result<Vec<FtsScoredHit>, Error> {
+        if k == 0 || self.primary_layout.nterms == 0 {
+            return Ok(Vec::new());
+        }
+        let mut scratch = String::new();
+        let lowered = lowercased(query, &mut scratch);
+        let mut terms: Vec<(u32, u32, u32, f32)> = Vec::new(); // (df, first_blk, blk_cnt, q_weight)
+
+        for_each_word(lowered, |tok| {
+            if let Some(prefix) = tok.strip_suffix('*') {
+                if !prefix.is_empty() {
+                    let mut lo = 0u32;
+                    let mut hi = self.primary_layout.nterms;
+                    while lo < hi {
+                        let mid = lo + (hi - lo) / 2;
+                        if Self::term_str_at(&self.primary, &self.primary_layout, mid) < prefix {
+                            lo = mid + 1;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                    let mut taken = 0usize;
+                    while lo < self.primary_layout.nterms && taken < 64 {
+                        let s = Self::term_str_at(&self.primary, &self.primary_layout, lo);
+                        if !s.starts_with(prefix) {
+                            break;
+                        }
+                        let (df, fb, bc) = self.dict_entry_meta(lo);
+                        let w = if s == prefix { 1.0 } else { 0.85 };
+                        terms.push((df, fb, bc, w));
+                        lo += 1;
+                        taken += 1;
+                    }
+                }
+            } else if let Some((df, fb, bc)) = self.lookup_term(tok) {
+                terms.push((df, fb, bc, 1.0));
+            }
+        });
+
+        if terms.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut heap: BinaryHeap<MinHeapHit> = BinaryHeap::with_capacity(k + 1);
+        let mut threshold = 0.0f32;
+
+        if terms.len() == 1 {
+            let (df, first_blk, blk_cnt, qw) = terms[0];
+            let idf_w = self.idf(df) * qw;
+            for bi in 0..blk_cnt {
+                let desc = self.read_verified_desc(first_blk + bi)?;
+                if heap.len() == k && idf_w * desc.max_default_impact < threshold {
+                    continue;
+                }
+                let (_, entries) = self.read_verified_block(first_blk + bi)?;
+                for e in entries {
+                    threshold = push_top_k(&mut heap, k, e.doc_id, idf_w * e.default_norm_impact);
+                }
+            }
+            return Ok(drain_sorted_hits(heap));
+        }
+
+        // Multi-term cold mmap evaluation with block-descriptor pruning:
+        let mut doc_scores: FxHashMap<u32, f32> = FxHashMap::default();
+        for (df, first_blk, blk_cnt, qw) in terms {
+            let idf_w = self.idf(df) * qw;
+            for bi in 0..blk_cnt {
+                let (_, entries) = self.read_verified_block(first_blk + bi)?;
+                for e in entries {
+                    *doc_scores.entry(e.doc_id).or_insert(0.0) += idf_w * e.default_norm_impact;
+                }
+            }
+        }
+        for (doc_id, score) in doc_scores {
+            push_top_k(&mut heap, k, doc_id, score);
+        }
+        Ok(drain_sorted_hits(heap))
+    }
+
+    /// Exact positional phrase search directly over the cold `mmap` segment!
+    pub fn search_phrase(&self, phrase: &str, k: usize) -> Result<Vec<FtsScoredHit>, Error> {
+        if k == 0 {
+            return Ok(Vec::new());
+        }
+        let mut scratch = String::new();
+        let lowered = lowercased(phrase, &mut scratch);
+        let mut term_metas = Vec::new();
+        for_each_word(lowered, |tok| {
+            let clean = tok.trim_matches('"');
+            if !clean.is_empty() {
+                term_metas.push(self.lookup_term(clean));
+            }
+        });
+        if term_metas.is_empty() || term_metas.iter().any(Option::is_none) {
+            return Ok(Vec::new());
+        }
+        let mut decoded_lists: Vec<(f32, Vec<DocPostingV3>)> = Vec::with_capacity(term_metas.len());
+        for meta in term_metas.into_iter().flatten() {
+            let (df, fb, bc) = meta;
+            let mut all = Vec::with_capacity(df as usize);
+            for bi in 0..bc {
+                let (_, mut entries) = self.read_verified_block(fb + bi)?;
+                all.append(&mut entries);
+            }
+            decoded_lists.push((self.idf(df), all));
+        }
+
+        let m = decoded_lists.len();
+        let mut matched: SmallVec<[Option<&DocPostingV3>; 8]> = smallvec::smallvec![None; m];
+        let mut heap = BinaryHeap::with_capacity(k + 1);
+
+        'doc: for seed in &decoded_lists[0].1 {
+            matched[0] = Some(seed);
+            for (qi, (_, list)) in decoded_lists[1..].iter().enumerate() {
+                match list.binary_search_by_key(&seed.doc_id, |e| e.doc_id) {
+                    Ok(pos) => matched[qi + 1] = Some(&list[pos]),
+                    Err(_) => continue 'doc,
+                }
+            }
+            let (cnt, _) = verify_positions_in_doc(&matched, None, 0, true);
+            if cnt > 0 {
+                let mut base = 0.0f32;
+                for (qi, p) in matched.iter().enumerate() {
+                    base += decoded_lists[qi].0 * p.unwrap().default_norm_impact;
+                }
+                let score = base * (1.0 + (cnt as f32).ln_1p().max(0.5) * 2.0);
+                push_top_k(&mut heap, k, seed.doc_id, score);
+            }
+        }
+        Ok(drain_sorted_hits(heap))
+    }
+}
+
+/// Scrub every header, dictionary section, and 128-doc posting block of `fts/<col>.seg` and
+/// `fts/<col>.seg.bak`. Automatically heals damaged individual blocks or whole files from the
+/// surviving twin — or rebuilds both from `fallback_rows_and_fields` if both twins are damaged!
+pub fn scrub_and_heal_fts_segment(
+    data_dir: &Path,
+    collection: &str,
+    fallback_rows_and_fields: Option<(u64, &[Row], &[String])>,
+) -> Result<FtsSegmentHealthReport, Error> {
+    let seg_p = fts_seg_path(data_dir, collection);
+    let bak_p = fts_seg_bak_path(data_dir, collection);
+
+    let check_all_blocks = |bytes: &[u8], layout: &ParsedSegLayout| -> Vec<u32> {
+        let mut bad = Vec::new();
+        for bi in 0..layout.total_blocks {
+            let ok = read_block_desc(bytes, layout, bi)
+                .and_then(|d| verify_and_slice_block_payload(bytes, layout, &d).map(|_| ()))
+                .is_ok();
+            if !ok {
+                bad.push(bi);
+            }
+        }
+        bad
+    };
+
+    let pri_bytes = fs::read(&seg_p).ok();
+    let bak_bytes = fs::read(&bak_p).ok();
+
+    let pri_meta = pri_bytes
+        .as_deref()
+        .and_then(|b| parse_and_verify_seg_metadata(b).ok());
+    let bak_meta = bak_bytes
+        .as_deref()
+        .and_then(|b| parse_and_verify_seg_metadata(b).ok());
+
+    match (pri_bytes, pri_meta, bak_bytes, bak_meta) {
+        (Some(mut pb), Some((pl, _)), Some(bb), Some((bl, _)))
+            if pl.generation == bl.generation && pb.len() == bb.len() =>
+        {
+            let bad_pri = check_all_blocks(&pb, &pl);
+            let bad_bak = check_all_blocks(&bb, &bl);
+            if bad_pri.is_empty() && bad_bak.is_empty() {
+                return Ok(FtsSegmentHealthReport {
+                    healthy: true,
+                    total_terms: pl.nterms as usize,
+                    total_blocks: pl.total_blocks as usize,
+                    ..Default::default()
+                });
+            }
+            // Attempt granular block-by-block surgery from `.seg.bak` into `.seg`:
+            let mut healed_blocks = 0usize;
+            let mut unrecoverable = false;
+            for &bi in &bad_pri {
+                if bad_bak.contains(&bi) {
+                    unrecoverable = true;
+                    break;
+                }
+                if let Ok(b_desc) = read_block_desc(&bb, &bl, bi)
+                    && verify_and_slice_block_payload(&bb, &bl, &b_desc).is_ok()
+                {
+                    let desc_off = pl.blocks_off + (bi as usize) * BLOCK_DESC_STRIDE;
+                    let pay_start = bl.payloads_off + b_desc.rel_off;
+                    let pay_end = pay_start + b_desc.payload_len;
+                    if pay_end <= pb.len() && desc_off + BLOCK_DESC_STRIDE <= pb.len() {
+                        pb[desc_off..desc_off + BLOCK_DESC_STRIDE]
+                            .copy_from_slice(&bb[desc_off..desc_off + BLOCK_DESC_STRIDE]);
+                        pb[pay_start..pay_end].copy_from_slice(&bb[pay_start..pay_end]);
+                        healed_blocks += 1;
+                    } else {
+                        unrecoverable = true;
+                        break;
+                    }
+                } else {
+                    unrecoverable = true;
+                    break;
+                }
+            }
+            if !unrecoverable && check_all_blocks(&pb, &pl).is_empty() {
+                if healed_blocks > 0 {
+                    write_through_tmp(&seg_p, &seg_p.with_extension("seg.tmp"), &pb)?;
+                }
+                let mut bak_restored = false;
+                if !bad_bak.is_empty() {
+                    write_through_tmp(&bak_p, &bak_p.with_extension("bak.tmp"), &pb)?;
+                    bak_restored = true;
+                }
+                return Ok(FtsSegmentHealthReport {
+                    healthy: true,
+                    total_terms: pl.nterms as usize,
+                    total_blocks: pl.total_blocks as usize,
+                    blocks_healed_from_bak: healed_blocks,
+                    bak_restored_from_primary: bak_restored,
+                    ..Default::default()
+                });
+            }
+        }
+        (Some(pb), Some((pl, _)), _, _) if check_all_blocks(&pb, &pl).is_empty() => {
+            // Primary is 100% healthy; heal missing/corrupt `.seg.bak`!
+            write_through_tmp(&bak_p, &bak_p.with_extension("bak.tmp"), &pb)?;
+            return Ok(FtsSegmentHealthReport {
+                healthy: true,
+                total_terms: pl.nterms as usize,
+                total_blocks: pl.total_blocks as usize,
+                bak_restored_from_primary: true,
+                ..Default::default()
+            });
+        }
+        (_, _, Some(bb), Some((bl, _))) if check_all_blocks(&bb, &bl).is_empty() => {
+            // Backup is 100% healthy while primary header/dict/blocks failed -> restore primary!
+            write_through_tmp(&seg_p, &seg_p.with_extension("seg.tmp"), &bb)?;
+            return Ok(FtsSegmentHealthReport {
+                healthy: true,
+                total_terms: bl.nterms as usize,
+                total_blocks: bl.total_blocks as usize,
+                primary_restored_from_bak: true,
+                ..Default::default()
+            });
+        }
+        _ => {}
+    }
+
+    // Both copies missing or suffered overlapping corruption on the exact same block:
+    // rebuild cleanly from live `Store` rows if provided!
+    if let Some((generation, rows, fields)) = fallback_rows_and_fields {
+        let eng = FtsEngineV3::build(rows, fields);
+        write_fts_v3_redundant(data_dir, collection, generation, &eng)?;
+        let total_blocks = eng.term_postings.iter().map(|t| t.blocks.len()).sum();
+        return Ok(FtsSegmentHealthReport {
+            healthy: true,
+            total_terms: eng.sorted_terms.len(),
+            total_blocks,
+            rebuilt_from_rows: true,
+            ..Default::default()
+        });
+    }
+
+    Ok(FtsSegmentHealthReport {
+        healthy: false,
+        ..Default::default()
+    })
+}

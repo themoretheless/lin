@@ -85,7 +85,8 @@ use super::snapshot::{
     decode_snapshot_bytes_checked, validate_msgpack_header_limits,
 };
 use super::types::{
-    Head, LOG_MAGIC_CHECKSUM, LOG_MAGIC_V1, LOG_MAGIC_V2, LogRecord, MAX_RECORD, Pack,
+    Head, LOG_MAGIC_CHAINED, LOG_MAGIC_CHECKSUM, LOG_MAGIC_V1, LOG_MAGIC_V2, LogRecord,
+    MAX_RECORD, Pack,
     SNAPSHOT_MAGIC, SnapshotHeader,
 };
 use super::wal::{
@@ -377,7 +378,11 @@ fn inspect_wal_slice(full_bytes: &[u8], start_offset: u64) -> (WalInspectionRepo
             break;
         }
         let head: [u8; 4] = full_bytes[pos..pos + 4].try_into().unwrap();
-        if head == LOG_MAGIC_V1 || head == LOG_MAGIC_V2 || head == LOG_MAGIC_CHECKSUM {
+        if head == LOG_MAGIC_V1
+            || head == LOG_MAGIC_V2
+            || head == LOG_MAGIC_CHECKSUM
+            || head == LOG_MAGIC_CHAINED
+        {
             if pos + 8 > total_len {
                 let rem = total_len - pos;
                 damaged_offset = Some(off_u64);
@@ -421,7 +426,59 @@ fn inspect_wal_slice(full_bytes: &[u8], start_offset: u64) -> (WalInspectionRepo
             let payload = &full_bytes[pos + 8..pos + 8 + need];
             let frame_byte_len = (8 + need) as u64;
 
-            if head == LOG_MAGIC_CHECKSUM {
+            if head == LOG_MAGIC_CHAINED {
+                match super::wal_redundant::verify_v7_frame_payload(payload) {
+                    Ok(env) => {
+                        if !CodecCapabilities::supports_wal_codec(env.codec) {
+                            damaged_offset = Some(off_u64);
+                            damaged_reason = Some(format!(
+                                "unsupported wal codec {} at byte offset {off_u64}",
+                                env.codec
+                            ));
+                            failed_frame_hexdump =
+                                Some(format_hexdump_window(full_bytes, off_u64));
+                            damage_class = Some(DamageClass::Corrupt);
+                            break;
+                        }
+                        match decode_frame(&head, payload) {
+                            Ok(rec) => {
+                                frames.push(WalFrameInfo {
+                                    frame_index: frames.len(),
+                                    byte_offset: off_u64,
+                                    byte_len: frame_byte_len,
+                                    codec: env.codec,
+                                    r#gen: rec.r#gen,
+                                    next_id: rec.next_id,
+                                    pack_kind: pack_kind_name(&rec.pack).to_string(),
+                                    crc_valid: true,
+                                });
+                                pos += 8 + need;
+                            }
+                            Err(e) => {
+                                damaged_offset = Some(off_u64);
+                                damaged_reason = Some(format!(
+                                    "corrupt v7 payload at byte offset {off_u64}: {}",
+                                    e.message
+                                ));
+                                failed_frame_hexdump =
+                                    Some(format_hexdump_window(full_bytes, off_u64));
+                                damage_class = Some(DamageClass::Corrupt);
+                                break;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        damaged_offset = Some(off_u64);
+                        damaged_reason = Some(format!(
+                            "v7 integrity mismatch at byte offset {off_u64}: {}",
+                            e.message
+                        ));
+                        failed_frame_hexdump = Some(format_hexdump_window(full_bytes, off_u64));
+                        damage_class = Some(DamageClass::Corrupt);
+                        break;
+                    }
+                }
+            } else if head == LOG_MAGIC_CHECKSUM {
                 if payload.len() < 5 {
                     damaged_offset = Some(off_u64);
                     damaged_reason = Some(format!(

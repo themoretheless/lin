@@ -13,9 +13,9 @@ use super::codec::{
     decode_v2,
 };
 use super::types::{
-    FENCE_NAME, HEAD_NAME, Head, LOCK_NAME, LOG_MAGIC_CHECKSUM, LOG_MAGIC_DICTIONARY,
-    LOG_MAGIC_SPARSE, LOG_MAGIC_V1, LOG_MAGIC_V2, LOG_NAME, LogRecord, MAX_RECORD, Pack,
-    SNAPSHOT_NAME, SyncMode, V2_FACTS_BULK, V2_INSERT_COLS,
+    FENCE_NAME, HEAD_NAME, Head, LOCK_NAME, LOG_MAGIC_CHAINED, LOG_MAGIC_CHECKSUM,
+    LOG_MAGIC_DICTIONARY, LOG_MAGIC_SPARSE, LOG_MAGIC_V1, LOG_MAGIC_V2, LOG_NAME, LogRecord,
+    MAX_RECORD, Pack, SNAPSHOT_NAME, SyncMode, V2_FACTS_BULK, V2_INSERT_COLS,
 };
 
 
@@ -315,7 +315,11 @@ pub(crate) fn prune_bins(dir: &Path, keep: &[String]) -> Result<(), Error> {
         let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
         let stale = match extension {
             Some("tmp") => true,
-            Some("bin") => !keep.iter().any(|k| k == stem),
+            Some("bin") | Some("seg") => !keep.iter().any(|k| k == stem),
+            Some("bak") => match stem.strip_suffix(".seg") {
+                Some(col_stem) => !keep.iter().any(|k| k == col_stem),
+                None => false,
+            },
             _ => false,
         };
         if stale {
@@ -1097,8 +1101,12 @@ pub(super) fn read_one_reader<R: Read>(
         Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return ReadOne::Truncated,
         Err(e) => return ReadOne::Io(io_err(e)),
     }
-    // v1/v2/v3 framed: magic + u32 len + payload
-    if head == LOG_MAGIC_V1 || head == LOG_MAGIC_V2 || head == LOG_MAGIC_CHECKSUM {
+    // v1/v2/v3/v7 framed: magic + u32 len + payload
+    if head == LOG_MAGIC_V1
+        || head == LOG_MAGIC_V2
+        || head == LOG_MAGIC_CHECKSUM
+        || head == LOG_MAGIC_CHAINED
+    {
         let mut len_buf = [0u8; 4];
         match log.read_exact(&mut len_buf) {
             Ok(()) => {}
@@ -1135,25 +1143,39 @@ pub(super) fn read_one_reader<R: Read>(
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return ReadOne::Truncated,
             Err(e) => return ReadOne::Io(io_err(e)),
         }
-        if let Some(max_skip_gen) = skip_up_to
-            && head == LOG_MAGIC_CHECKSUM
-            && len >= 14
-            && matches!(buf[8], 2 | 3 | 5)
-            && let Some(rec_gen) = peek_column_gen(&buf[9..18])
-            && rec_gen > 0
-            && rec_gen <= max_skip_gen
-        {
-            let crc_off = buf.len() - 4;
-            let expected = u32::from_le_bytes(buf[crc_off..].try_into().unwrap());
-            let body = &buf[8..crc_off];
-            let hw_crc = crate::crc::hardware_crc32c(body);
-            if hw_crc == expected || crc32fast::hash(body) == expected {
-                return ReadOne::Skipped {
-                    rec_gen,
-                    next: pos + 8 + need,
-                };
+        if let Some(max_skip_gen) = skip_up_to {
+            if head == LOG_MAGIC_CHECKSUM
+                && len >= 14
+                && matches!(buf[8], 2 | 3 | 5)
+                && let Some(rec_gen) = peek_column_gen(&buf[9..18])
+                && rec_gen > 0
+                && rec_gen <= max_skip_gen
+            {
+                let crc_off = buf.len() - 4;
+                let expected = u32::from_le_bytes(buf[crc_off..].try_into().unwrap());
+                let body = &buf[8..crc_off];
+                let hw_crc = crate::crc::hardware_crc32c(body);
+                if hw_crc == expected || crc32fast::hash(body) == expected {
+                    return ReadOne::Skipped {
+                        rec_gen,
+                        next: pos + 8 + need,
+                    };
+                }
+                return ReadOne::Corrupt;
             }
-            return ReadOne::Corrupt;
+            if head == LOG_MAGIC_CHAINED
+                && let Some(rec_gen) = super::wal_redundant::peek_v7_column_gen(&buf[8..])
+                && rec_gen > 0
+                && rec_gen <= max_skip_gen
+            {
+                if super::wal_redundant::verify_v7_frame_payload(&buf[8..]).is_ok() {
+                    return ReadOne::Skipped {
+                        rec_gen,
+                        next: pos + 8 + need,
+                    };
+                }
+                return ReadOne::Corrupt;
+            }
         }
         let rec = match decode_frame(&head, &buf[8..]) {
             Ok(r) => r,
@@ -1410,7 +1432,11 @@ pub fn peek_wal_bounds(dir: &Path) -> Result<(u64, Option<u64>, u64), Error> {
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
             Err(e) => return Err(io_err(e)),
         }
-        if head == LOG_MAGIC_V1 || head == LOG_MAGIC_V2 || head == LOG_MAGIC_CHECKSUM {
+        if head == LOG_MAGIC_V1
+            || head == LOG_MAGIC_V2
+            || head == LOG_MAGIC_CHECKSUM
+            || head == LOG_MAGIC_CHAINED
+        {
             let mut len_buf = [0u8; 4];
             match reader.read_exact(&mut len_buf) {
                 Ok(()) => {}
@@ -1535,6 +1561,35 @@ fn expand_segment_pack_for_export(dir: &Path, pack: &Pack) -> Result<Option<Pack
 pub(super) const MAX_COMPRESSED_RECORD_DECODED: usize = super::types::MAX_SPARSE_DECODED_BYTES;
 
 pub(super) fn decode_frame(magic: &[u8; 4], payload: &[u8]) -> Result<LogRecord, Error> {
+    if *magic == LOG_MAGIC_CHAINED {
+        let env = super::wal_redundant::verify_v7_frame_payload(payload)?;
+        if !super::inspect::CodecCapabilities::supports_wal_codec(env.codec) {
+            return Err(io_err("unknown wal codec"));
+        }
+        let codec = match env.codec {
+            1 => LOG_MAGIC_V1,
+            2 => LOG_MAGIC_V2,
+            3 => LOG_MAGIC_SPARSE,
+            5 => LOG_MAGIC_DICTIONARY,
+            #[cfg(any(feature = "compress-wal", feature = "compress-flate"))]
+            4 => {
+                use flate2::read::GzDecoder;
+                use std::io::Read;
+                let limit = MAX_COMPRESSED_RECORD_DECODED as u64;
+                let mut raw = Vec::new();
+                GzDecoder::new(env.inner_payload)
+                    .take(limit + 1)
+                    .read_to_end(&mut raw)
+                    .map_err(io_err)?;
+                if raw.len() as u64 > limit {
+                    return Err(io_err("compressed wal record exceeds the decoded size limit"));
+                }
+                return rmp_serde::from_slice(&raw).map_err(io_err);
+            }
+            _ => return Err(io_err("unknown wal codec")),
+        };
+        return decode_frame(&codec, env.inner_payload);
+    }
     if *magic == LOG_MAGIC_CHECKSUM {
         if payload.len() < 5 {
             return Err(io_err("short checksummed wal payload"));

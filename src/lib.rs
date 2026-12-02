@@ -68,6 +68,7 @@ mod exact_sum;
 pub mod exec;
 mod explain;
 pub mod fts;
+pub mod fts_engine;
 #[cfg(feature = "gpu")]
 pub mod gpu;
 #[cfg(feature = "gpu")]
@@ -153,6 +154,15 @@ pub use exec::{
     SharedTransaction, StatementExecutionSummary, Stats, SyncMode, Transaction,
 };
 pub use fts::FuzzySearchConfig;
+pub use fts_engine::{
+    Bm25fConfig, FtsEngineV3, FtsScoredHit, FtsSegmentHealthReport, MmapFtsSegment, TrigramIndex,
+    fts_seg_bak_path, fts_seg_path, highlight_snippet, scrub_and_heal_fts_segment,
+    write_fts_v3_redundant,
+};
+pub use persist::{
+    WalChainAuditReport, WalHealReport, WalRedundancyConfig, heal_wal_dir, read_head_redundant,
+    verify_wal_chain, write_head_redundant,
+};
 pub use security::{try_alloc_bytes, try_alloc_rows};
 pub use graph::GraphFmt;
 pub use plan::Plan;

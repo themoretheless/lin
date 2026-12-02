@@ -154,6 +154,7 @@ pub struct FtsIndex {
     pub fields: Vec<String>,
     slots: SmallVec<[OwnedFieldSlot; 4]>,
     inner: Arc<FtsInner>,
+    v3_cache: Arc<std::sync::OnceLock<Arc<crate::fts_engine::FtsEngineV3>>>,
 }
 
 impl Default for FtsIndex {
@@ -343,11 +344,26 @@ impl FtsInner {
 }
 
 impl FtsIndex {
+    #[inline]
+    fn invalidate_v3(&mut self) {
+        if self.v3_cache.get().is_some() {
+            self.v3_cache = Arc::new(std::sync::OnceLock::new());
+        }
+    }
+
+    /// Lazily build or return the cached positional + Block-Max WAND + Trigram [`crate::fts_engine::FtsEngineV3`]
+    /// aligned with `rows`. Automatically invalidated on any row/posting mutation.
+    pub fn engine_v3(&self, rows: &[Row]) -> &Arc<crate::fts_engine::FtsEngineV3> {
+        self.v3_cache
+            .get_or_init(|| Arc::new(crate::fts_engine::FtsEngineV3::build(rows, &self.fields)))
+    }
+
     pub fn empty(fields: &[String]) -> Self {
         Self {
             fields: fields.to_vec(),
             slots: build_fts_slots(fields),
             inner: Arc::new(FtsInner::default()),
+            v3_cache: Arc::new(std::sync::OnceLock::new()),
         }
     }
 
@@ -359,6 +375,7 @@ impl FtsIndex {
     }
 
     pub fn rebuild_in_place(&mut self, rows: &[Row], fields: &[String]) {
+        self.invalidate_v3();
         if self.fields != fields {
             self.fields.clear();
             self.fields.extend_from_slice(fields);
@@ -391,6 +408,7 @@ impl FtsIndex {
     /// straight into the base list, which keeps appends allocation-cheap.
     #[allow(dead_code)]
     pub fn append_row(&mut self, row_idx: usize, row: &Row) {
+        self.invalidate_v3();
         // Caller should provide scratch buffer if batching; single-row path uses one-off.
         let mut scratch = String::with_capacity(128);
         let inner = Arc::make_mut(&mut self.inner);
@@ -403,6 +421,7 @@ impl FtsIndex {
         if rows.is_empty() {
             return;
         }
+        self.invalidate_v3();
         if self.inner.adds.is_empty() && self.inner.dels.is_empty() {
             let first = &rows[0];
             // The slot mask below is computed from the first row's field positions, so
@@ -469,6 +488,7 @@ impl FtsIndex {
     /// base list already references (a swap-move or an undo restore) is
     /// registered through the delta set.
     pub fn insert_row(&mut self, row_idx: usize, row: &Row) {
+        self.invalidate_v3();
         collect_row_tokens(row, &mut self.slots);
         let inner = Arc::make_mut(&mut self.inner);
         with_collected_tokens(|tok| {
@@ -480,6 +500,7 @@ impl FtsIndex {
     /// tokens are visited, so the cost is per-row rather than per-vocabulary.
     /// Callers must invoke it while `row` still sits at `row_idx`.
     pub fn remove_row(&mut self, row_idx: usize, row: &Row) {
+        self.invalidate_v3();
         collect_row_tokens(row, &mut self.slots);
         let inner = Arc::make_mut(&mut self.inner);
         with_collected_tokens(|tok| {
@@ -681,6 +702,7 @@ impl FtsIndex {
     /// own and does not change, so it is computed once instead of per edit —
     /// which is what a swap-move needs, since it moves one row between slots.
     pub fn move_row(&mut self, from: usize, to: usize, row: &Row) {
+        self.invalidate_v3();
         collect_row_tokens(row, &mut self.slots);
         let inner = Arc::make_mut(&mut self.inner);
         with_collected_tokens(|tok| {
@@ -696,6 +718,7 @@ impl FtsIndex {
     /// is dropped. Tokens common to both `doomed` and `tail` remain present at
     /// slot `p` without any edit.
     pub fn swap_remove_row(&mut self, p: usize, doomed: &Row, last: usize, tail: &Row) {
+        self.invalidate_v3();
         let inner = Arc::make_mut(&mut self.inner);
         let slots = &mut self.slots;
         FTS_SCRATCH.with(|pair_cell| {
@@ -748,6 +771,7 @@ impl FtsIndex {
         {
             return;
         }
+        self.invalidate_v3();
         let inner = Arc::make_mut(&mut self.inner);
         let slots = &mut self.slots;
         FTS_SCRATCH.with(|pair_cell| {
@@ -1033,6 +1057,7 @@ impl FtsIndex {
                     dels: FxHashMap::default(),
                     adds: FxHashMap::default(),
                 }),
+                v3_cache: Arc::new(std::sync::OnceLock::new()),
             },
         ))
     }

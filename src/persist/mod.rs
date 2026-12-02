@@ -35,6 +35,7 @@ pub use inspect::*;
 pub use spill::Spillable;
 mod types;
 mod wal;
+pub mod wal_redundant;
 
 #[cfg(test)]
 mod tests;
@@ -72,9 +73,18 @@ pub use snapshot::encode_snapshot_ref_bytes;
 pub use snapshot::encode_snapshot_compressed;
 
 pub use types::{
-    BACKUP_MAGIC, ColData, ColSnap, FENCE_NAME, HEAD_NAME, Head, IndexSnap, LOCK_NAME, LOG_NAME,
-    LogRecord, OpenConfig, OpenMemOpts, Pack, Persist, RelSnap, SNAPSHOT_EVERY, SNAPSHOT_MAGIC,
-    SNAPSHOT_NAME, Snapshot, SnapshotRef, SyncMode,
+    BACKUP_MAGIC, ColData, ColSnap, FENCE_NAME, HEAD_NAME, Head, IndexSnap, LOCK_NAME,
+    LOG_MAGIC_CHAINED, LOG_NAME, LogRecord, OpenConfig, OpenMemOpts, Pack, Persist, RelSnap,
+    SNAPSHOT_EVERY, SNAPSHOT_MAGIC, SNAPSHOT_NAME, Snapshot, SnapshotRef, SyncMode,
+};
+pub use wal_redundant::{
+    FecFrameMeta, FecStripeRecord, HEAD_BAK_NAME, V7FrameEnvelope, WAL_CHAIN_GENESIS,
+    WAL_FEC_NAME, WAL_XXH_SEED, WalChainAuditReport, WalHealReport, WalRedundancyConfig,
+    WalRedundancyState, check_raw_wal_frame, encode_v7_chained_frame, gf256_generator, gf256_inv,
+    gf256_mul, head_bak_path, heal_wal_dir, is_data_dir_healthy, next_chain_crc, read_fec_file,
+    read_head_redundant, rebuild_fec_from_log, sync_directory_to_mirror, upgrade_v6_frame_to_v7,
+    verify_v7_frame_payload, verify_wal_chain, wal_fec_path, write_fec_file,
+    write_head_redundant, xxh32_avalanche,
 };
 
 pub(crate) use wal::open_writer_lock;

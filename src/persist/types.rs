@@ -34,6 +34,8 @@ pub(super) const MAX_SPARSE_DECODED_BYTES: usize = 64 * 1024 * 1024;
 pub(super) const SPARSE_VECTOR_THRESHOLD: usize = 64 * 1024;
 /// Checksummed envelope: codec byte (1/2/3), encoded record, CRC32 of codec + record.
 pub(super) const LOG_MAGIC_CHECKSUM: [u8; 4] = *b"LIN\x06";
+/// Hash-chained dual-CRC envelope (`lsn` + `prev_chain_crc` + `xxh_tag` + `crc32c`).
+pub const LOG_MAGIC_CHAINED: [u8; 4] = *b"LIN\x07";
 pub(super) const V2_FACTS_BULK: u8 = 1;
 pub(super) const V2_INSERT_COLS: u8 = 2;
 
@@ -391,6 +393,7 @@ impl OpenMemOpts {
             opts: self,
             wal_dictionary: Some(enabled),
             fault_fs: None,
+            wal_redundancy: None,
         }
     }
 
@@ -400,7 +403,28 @@ impl OpenMemOpts {
             opts: self,
             wal_dictionary: None,
             fault_fs: Some(fault_fs),
+            wal_redundancy: None,
         }
+    }
+
+    /// Enable redundant self-healing WAL (`LIN\x07` hash chain, `RS(K,2)` FEC parity, `head.bak`, optional mirror).
+    pub fn with_wal_redundancy(
+        self,
+        redundancy: super::wal_redundant::WalRedundancyConfig,
+    ) -> OpenConfig {
+        OpenConfig {
+            opts: self,
+            wal_dictionary: None,
+            fault_fs: None,
+            wal_redundancy: Some(redundancy),
+        }
+    }
+
+    /// Enable maximum local + Dual-WAL synchronous mirroring to `mirror_dir`.
+    pub fn with_wal_mirror(self, mirror_dir: impl Into<PathBuf>) -> OpenConfig {
+        self.with_wal_redundancy(super::wal_redundant::WalRedundancyConfig::mirrored(
+            mirror_dir,
+        ))
     }
 }
 
@@ -412,12 +436,15 @@ pub struct OpenConfig {
     pub wal_dictionary: Option<bool>,
     /// Optional pluggable filesystem & I/O fault-injection shim (`LIN-1705`).
     pub fault_fs: Option<std::sync::Arc<super::fault_fs::FaultFs>>,
+    /// Optional redundant self-healing WAL configuration (`LIN\x07` chain + FEC + mirror).
+    pub wal_redundancy: Option<super::wal_redundant::WalRedundancyConfig>,
 }
 
 impl PartialEq for OpenConfig {
     fn eq(&self, other: &Self) -> bool {
         self.opts == other.opts
             && self.wal_dictionary == other.wal_dictionary
+            && self.wal_redundancy == other.wal_redundancy
             && match (&self.fault_fs, &other.fault_fs) {
                 (None, None) => true,
                 (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
@@ -434,6 +461,7 @@ impl OpenConfig {
             opts,
             wal_dictionary: None,
             fault_fs: None,
+            wal_redundancy: None,
         }
     }
 
@@ -446,6 +474,20 @@ impl OpenConfig {
         self.fault_fs = Some(fault_fs);
         self
     }
+
+    pub fn with_wal_redundancy(
+        mut self,
+        redundancy: super::wal_redundant::WalRedundancyConfig,
+    ) -> Self {
+        self.wal_redundancy = Some(redundancy);
+        self
+    }
+
+    pub fn with_wal_mirror(self, mirror_dir: impl Into<PathBuf>) -> Self {
+        self.with_wal_redundancy(super::wal_redundant::WalRedundancyConfig::mirrored(
+            mirror_dir,
+        ))
+    }
 }
 
 impl From<OpenMemOpts> for OpenConfig {
@@ -454,6 +496,7 @@ impl From<OpenMemOpts> for OpenConfig {
             opts,
             wal_dictionary: None,
             fault_fs: None,
+            wal_redundancy: None,
         }
     }
 }
@@ -487,9 +530,38 @@ pub struct Persist {
     pub fault_fs: Option<std::sync::Arc<super::fault_fs::FaultFs>>,
     /// RAII open-FD leases held by `lock` + `log` when `fault_fs` is active.
     pub(crate) fault_fd_leases: Vec<super::fault_fs::FdLease>,
+    /// Optional active redundant self-healing WAL state (`LIN\x07`, `RS(K,2)` FEC, Dual-WAL mirror).
+    pub(crate) redundancy: Option<super::wal_redundant::WalRedundancyState>,
 }
 
 impl Persist {
+    #[inline]
+    pub(crate) fn note_frames_appended(&mut self, prev_log_bytes: u64) -> Result<(), crate::error::Error> {
+        let Some(mut red) = self.redundancy.take() else {
+            return Ok(());
+        };
+        let res = red.on_frames_appended(
+            &self.dir,
+            &mut self.log,
+            prev_log_bytes,
+            &mut self.log_bytes,
+            &mut self.wal_index,
+            self.sync,
+        );
+        self.redundancy = Some(red);
+        res
+    }
+
+    #[inline]
+    pub(crate) fn note_checkpoint_compacted(&mut self, head: &Head) -> Result<(), crate::error::Error> {
+        let Some(mut red) = self.redundancy.take() else {
+            return Ok(());
+        };
+        let res = red.on_checkpoint_compacted(&self.dir, head, self.sync);
+        self.redundancy = Some(red);
+        res
+    }
+
     /// Attach or clear a [`super::fault_fs::FaultFs`] shim on an open `Persist` handle.
     pub fn set_fault_fs(&mut self, fs: Option<std::sync::Arc<super::fault_fs::FaultFs>>) {
         if self.fault_fs.is_some() {
