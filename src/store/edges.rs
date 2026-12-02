@@ -1,4 +1,4 @@
-//! Graph edge storage, `O(1)` Copy-on-Write [`EdgeList`] and [`GraphAdjIndex`],
+//! Graph edge storage, `O(1)` Copy-on-Write [`EdgeList`] and `GraphAdjIndex`,
 //! lazy lock-free [`CsrGraph`] caching, cold `mmap` [`DiskGraphSegment`] integration,
 //! and SPO fact triple indexing.
 

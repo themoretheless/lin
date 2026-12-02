@@ -131,6 +131,10 @@ pub struct DiskManifest {
     pub segments: Vec<SegmentMeta>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tombstones_crc: Option<(u64, u32)>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub constraints: BTreeMap<String, crate::constraints::NamedConstraint>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub catalog_collections: BTreeMap<String, crate::persist::ColSnap>,
 }
 
 /// Durable WAL entry for uncommitted/unflushed MemTable mutations.
@@ -1753,6 +1757,8 @@ impl DiskEngine {
                 tables: BTreeMap::new(),
                 segments: Vec::new(),
                 tombstones_crc: None,
+                constraints: BTreeMap::new(),
+                catalog_collections: BTreeMap::new(),
             };
             let bytes = serde_json::to_vec_pretty(&m).map_err(io_err)?;
             fs::write(&manifest_path, bytes).map_err(io_err)?;
@@ -1904,6 +1910,15 @@ impl DiskEngine {
             remote_tier: self.remote_tier.clone(),
             join_dim_cache: Mutex::new(None),
         }
+    }
+
+    /// Fork a writer handle preserving active [`HotCacheConfig`] (`A-15`) when `StoreDiskTier::engine_mut` detaches from a shared `Arc`.
+    pub(crate) fn fork_for_writer(&self) -> Self {
+        let mut copy = self.snapshot_view();
+        copy.hot_cache = Arc::new(HotTierCache::new(self.hot_cache.config()));
+        copy.read_only = self.read_only;
+        copy.sync_full = self.sync_full;
+        copy
     }
 
     pub fn hot_cache_stats(&self) -> HotCacheStats {
@@ -7961,6 +7976,7 @@ impl DiskEngine {
         let res = (|| -> Result<(), Error> {
             let file = OpenOptions::new()
                 .create(true)
+                .read(true)
                 .write(true)
                 .truncate(true)
                 .open(&tmp)
@@ -8055,9 +8071,20 @@ impl DiskEngine {
             let mut file = writer.into_inner().map_err(io_err)?;
             file.seek(SeekFrom::Start(count_pos)).map_err(io_err)?;
             file.write_all(&chunk_count.to_le_bytes()).map_err(io_err)?;
+            file.flush().map_err(io_err)?;
+            let mut full_bytes = Vec::new();
+            file.seek(SeekFrom::Start(0)).map_err(io_err)?;
+            file.read_to_end(&mut full_bytes).map_err(io_err)?;
+            full_bytes.extend_from_slice(b"LCRC");
+            let crc = crate::crc::hardware_crc32c(&full_bytes);
+            file.write_all(b"LCRC").map_err(io_err)?;
+            file.write_all(&crc.to_le_bytes()).map_err(io_err)?;
             file.sync_all().map_err(io_err)?;
             drop(file);
             fs::rename(&tmp, dst_file).map_err(io_err)?;
+            if let Some(parent) = dst_file.parent() {
+                crate::persist::sync_dir_checked(parent)?;
+            }
             Ok(())
         })();
         if res.is_err() {

@@ -10,7 +10,7 @@ use syn::{
     parse_macro_input, parse_quote, spanned::Spanned,
 };
 
-/// Derive [`lin::LinRow`] + [`lin::FromRow`] for a struct of named fields.
+/// Derive `lin::LinRow` + `lin::FromRow` for a struct of named fields.
 ///
 /// Struct attributes:
 /// - `#[lin(collection = "docs")]`: default collection for `Db::from_typed`

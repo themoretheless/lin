@@ -188,7 +188,7 @@ pub(crate) fn cached_single_insert_plan(cat: &Catalog, collection: &str, has_bod
             rustc_hash::FxHashMap<(u64, String, bool), Arc<Plan>>,
         > = std::cell::RefCell::new(rustc_hash::FxHashMap::default());
     }
-    let cat_hash = cat.hash_u64();
+    let cat_hash = cat.runtime_hash_u64();
     SINGLE_INSERT_PLANS.with(|cell| {
         let mut cache = cell.borrow_mut();
         for ((h, col, body), plan) in cache.iter() {
@@ -462,6 +462,7 @@ impl<'a> Transaction<'a> {
             self.db.quotas.max_query_bytes,
             self.db.quotas.max_ast_depth,
         )?;
+        self.db.check_capability_stmts(&stmts)?;
         let ast_bytes = crate::ast::estimate_ast_bytes(&stmts);
         if ast_bytes > self.db.quotas.max_ast_bytes {
             return Err(Error::new(format!(
@@ -493,7 +494,7 @@ impl<'a> Transaction<'a> {
                 | Stmt::Delete { collection, .. } = stmt
                     && self.db.store.is_disk_backed(collection)
                 {
-                    self.db.store.promote_disk_col(collection);
+                    self.db.store.try_promote_disk_col(collection)?;
                 }
             }
         }
@@ -777,7 +778,7 @@ impl<'a> Transaction<'a> {
             self.db.store.flush_fts_deferred_docs();
         }
         if self.db.store.is_disk_backed(collection) {
-            self.db.store.promote_disk_col(collection);
+            self.db.store.try_promote_disk_col(collection)?;
         }
         let needs_embed = self.db.embedder.is_some()
             && self
@@ -1109,7 +1110,7 @@ impl<'a> Transaction<'a> {
         }
         if self.db.store.is_disk_backed(&collection) {
             self.ensure_undo_flags(&[], false, true);
-            self.db.store.promote_disk_col(&collection);
+            self.db.store.try_promote_disk_col(&collection)?;
         } else if !matches!(self.undo, Undo::Append(_)) {
             self.ensure_undo_flags(&[], true, false);
         }
@@ -2287,7 +2288,7 @@ impl Db {
                 self.store.flush_fts_deferred_docs();
             }
             if self.store.is_disk_backed(&pd.collection) {
-                self.store.promote_disk_col(&pd.collection);
+                self.store.try_promote_disk_col(&pd.collection)?;
             }
             let idx = if pd.collection == "docs"
                 && pd.field == "id"
@@ -2369,7 +2370,7 @@ impl Db {
                 return Err(Error::runtime("update requires cas"));
             }
             if self.store.is_disk_backed(&pu.collection) {
-                self.store.promote_disk_col(&pu.collection);
+                self.store.try_promote_disk_col(&pu.collection)?;
             }
             let idx = if pu.collection == "docs"
                 && self.store.fts_deferred_doc_swaps.is_empty()

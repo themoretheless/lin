@@ -3146,54 +3146,63 @@ impl<E: Embedder> SafeEmbedderWrapper<E> {
         texts: &[&str],
     ) -> Result<Vec<Arc<[f32]>>, crate::error::Error> {
         self.check_batch_budget(texts)?;
+        if texts.is_empty() {
+            return Ok(Vec::new());
+        }
         let start = std::time::Instant::now();
         let _permit = match &self.limiter {
             Some(lim) => Some(lim.acquire(self.timeout)?),
             None => None,
         };
-        let mut out = Vec::with_capacity(texts.len());
+        if let Some(dur) = self.timeout
+            && start.elapsed() > dur
+        {
+            return Err(crate::error::Error::deadline_exceeded(format!(
+                "embedder '{}' batch exceeded timeout {dur:?}",
+                self.inner.id()
+            )));
+        }
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.inner.try_embed_batch_strict(texts)
+        }));
+        let vecs = match res {
+            Ok(Ok(vs)) => vs,
+            Ok(Err(e)) => return Err(e),
+            Err(payload) => {
+                let msg = panic_payload_message(payload);
+                return Err(crate::error::Error::runtime(format!(
+                    "embedder '{}' panicked in strict batch: {msg}",
+                    self.inner.id()
+                )));
+            }
+        };
+        if let Some(dur) = self.timeout
+            && start.elapsed() > dur
+        {
+            return Err(crate::error::Error::deadline_exceeded(format!(
+                "embedder '{}' batch exceeded timeout {dur:?}",
+                self.inner.id()
+            )));
+        }
+        if vecs.len() != texts.len() {
+            return Err(crate::error::Error::runtime(format!(
+                "embedder '{}' returned {} vectors for {} inputs",
+                self.inner.id(),
+                vecs.len(),
+                texts.len()
+            )));
+        }
         let mut total_bytes = 0usize;
-        for &text in texts {
-            if let Some(dur) = self.timeout
-                && start.elapsed() > dur
-            {
-                return Err(crate::error::Error::deadline_exceeded(format!(
-                    "embedder '{}' batch exceeded timeout {dur:?}",
-                    self.inner.id()
-                )));
-            }
-            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                self.inner.try_embed_strict(text)
-            }));
-            let vec = match res {
-                Ok(Ok(v)) => v,
-                Ok(Err(e)) => return Err(e),
-                Err(payload) => {
-                    let msg = panic_payload_message(payload);
-                    return Err(crate::error::Error::runtime(format!(
-                        "embedder '{}' panicked in strict batch: {msg}",
-                        self.inner.id()
-                    )));
-                }
-            };
-            if let Some(dur) = self.timeout
-                && start.elapsed() > dur
-            {
-                return Err(crate::error::Error::deadline_exceeded(format!(
-                    "embedder '{}' batch exceeded timeout {dur:?}",
-                    self.inner.id()
-                )));
-            }
-            total_bytes = total_bytes.saturating_add(self.validate_vec(&vec)?);
+        for vec in &vecs {
+            total_bytes = total_bytes.saturating_add(self.validate_vec(vec)?);
             if total_bytes > self.max_batch_output_bytes {
                 return Err(crate::error::Error::resource_limit(format!(
                     "embed batch output {total_bytes} bytes exceeds max_batch_output_bytes {}",
                     self.max_batch_output_bytes
                 )));
             }
-            out.push(vec);
         }
-        Ok(out)
+        Ok(vecs)
     }
 
     /// Embed a batch of texts, enforcing input/output budgets, concurrency bound, timeout, catching panics,

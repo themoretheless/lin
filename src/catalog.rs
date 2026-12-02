@@ -385,6 +385,23 @@ impl FieldInfo {
     }
 }
 
+/// Encode a [`FieldInfo`] back into the canonical compact `ColSnap` type string,
+/// preserving union types (`a|b`), embedding model tags, and `NonNull` (`!`) annotations (`A-06`).
+pub(crate) fn field_info_to_snap_str(info: &FieldInfo, embed_id: &str) -> String {
+    let mut s = if let Some(ref u) = info.union {
+        let parts: Vec<&str> = u.0.iter().map(|k| k.name()).collect();
+        parts.join("|")
+    } else if info.ty == Type::Vec {
+        format!("vec@{embed_id}")
+    } else {
+        info.ty.name().to_string()
+    };
+    if info.is_non_null() {
+        s.push('!');
+    }
+    s
+}
+
 pub fn field_info_from_type_expr(fname: &str, ty_expr: &TypeExpr) -> Result<FieldInfo, Error> {
     match ty_expr {
         TypeExpr::Annotated { inner, nullable } => {
@@ -922,11 +939,17 @@ pub fn with_catalog_filter<'a>(q: &'a Query, cat: &Catalog) -> Cow<'a, Query> {
 
 /// Whether [`with_catalog_filter`] would insert a step anywhere in `q`.
 fn has_catalog_filter(q: &Query, cat: &Catalog) -> bool {
-    if !q.ignore_filter
-        && let Source::Collection(name) = &q.source
-        && cat.collection(name).is_some_and(|c| c.filter.is_some())
-    {
-        return true;
+    if !q.ignore_filter {
+        let col_name = match &q.source {
+            Source::Collection(name) => Some(name.as_str()),
+            Source::Page(_) => Some("docs"),
+            _ => None,
+        };
+        if let Some(name) = col_name
+            && cat.collection(name).is_some_and(|c| c.filter.is_some())
+        {
+            return true;
+        }
     }
     q.steps
         .iter()
@@ -942,10 +965,12 @@ fn apply_catalog_filter(q: &mut Query, cat: &Catalog) {
     if q.ignore_filter {
         return;
     }
-    let Source::Collection(name) = &q.source else {
-        return;
+    let col_name = match &q.source {
+        Source::Collection(name) => name.as_str(),
+        Source::Page(_) => "docs",
+        _ => return,
     };
-    let Some(pred) = cat.collection(name).and_then(|c| c.filter.clone()) else {
+    let Some(pred) = cat.collection(col_name).and_then(|c| c.filter.clone()) else {
         return;
     };
     q.steps.insert(0, Step::Filter(pred));

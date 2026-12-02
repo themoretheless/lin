@@ -43,7 +43,7 @@ impl Db {
             p.writes_since_snapshot > 0 || (p.cold && !crate::disk::is_disk_dir(&p.dir))
         });
         if needs_ckpt {
-            let _ = self.checkpoint();
+            self.checkpoint()?;
         }
         let snap_bytes = self.capture_snapshot_wire_bytes()?;
         if let Some(d) = self.store.disk.as_mut() {
@@ -363,7 +363,7 @@ impl Db {
                     && !crate::disk::is_disk_dir(&p.dir))
         });
         if needs_ckpt {
-            let _ = self.checkpoint();
+            self.checkpoint()?;
         }
         let cur_gen = self.store.r#gen;
         let snap_bytes = self.capture_snapshot_wire_bytes()?;
@@ -395,6 +395,8 @@ impl Db {
         let has_cold = !cold_manifest_json.is_empty();
         let persist_info = self.persist.as_ref().map(|p| (p.dir.clone(), p.sync));
         let quotas = self.quotas;
+        let capability_policy = self.capability_policy.clone();
+        let embedder = self.embedder.clone();
 
         if let Some((dir, sync)) = persist_info {
             let staging_dir = if has_cold {
@@ -475,6 +477,8 @@ impl Db {
                 },
             )?;
             reopened.quotas = quotas;
+            reopened.capability_policy = capability_policy;
+            reopened.embedder = embedder;
             *self = reopened;
             return Ok(new_gen);
         }
@@ -507,6 +511,8 @@ impl Db {
         let mut rebuilt = Self::bare(catalog, store);
         rebuilt.follower = true;
         rebuilt.quotas = quotas;
+        rebuilt.capability_policy = capability_policy;
+        rebuilt.embedder = embedder;
         *self = rebuilt;
         Ok(new_gen)
     }

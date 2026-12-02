@@ -310,6 +310,24 @@ impl Validity {
                 words.len()
             )));
         }
+        if !words.is_empty() {
+            let tail_bits = len % 64;
+            if tail_bits != 0 {
+                let mask = !((1u64 << tail_bits) - 1);
+                if (words[words.len() - 1] & mask) != 0 {
+                    return Err(Error::runtime(
+                        "batch: invalid validity trailing bits set past row count",
+                    ));
+                }
+            }
+            let valid_bits: usize = words.iter().map(|w| w.count_ones() as usize).sum();
+            let expected_valid = len - nulls;
+            if valid_bits != expected_valid {
+                return Err(Error::runtime(format!(
+                    "batch: invalid validity set bits {valid_bits}, expected {expected_valid}"
+                )));
+            }
+        }
         Ok(Self { words, len, nulls })
     }
 }
@@ -1451,6 +1469,7 @@ impl Column {
             Column::Cells(c) => c.iter().filter(|v| matches!(v, Cell::Null)).count(),
         }
     }
+
 }
 
 /// Zero-copy borrowed view over a [`Column`] (`D18`: `LIN-0699`).
@@ -1527,6 +1546,7 @@ impl<'a> ColumnView<'a> {
             _ => None,
         }
     }
+
 }
 
 /// Memory and cardinality ceiling for a [`RecordBatch`] (`D18`: `LIN-0700`).
@@ -1622,6 +1642,7 @@ fn gather_validity(valid: &Validity, indices: &[u32]) -> Validity {
             nulls,
         }
     }
+
 }
 
 #[inline(always)]
@@ -1703,6 +1724,7 @@ fn collect_all_or_valid(n: usize, valid: &Validity, include_nulls: bool, out: &m
             w &= w - 1;
         }
     }
+
 }
 
 fn eval_i64_slice_cmp(
@@ -2314,6 +2336,7 @@ fn sorted_col_indices(col: &Column, desc: bool, skip: usize, end: usize) -> Vec<
             dec[skip..end].iter().map(|&(_, idx)| idx).collect()
         }
     }
+
 }
 
 /// Columns are equal when they hold the same values, whatever their representation.
@@ -2405,6 +2428,7 @@ impl PartialEq for Column {
             _ => (0..n).all(|i| self.get(i) == other.get(i)),
         }
     }
+
 }
 
 impl From<Vec<Cell>> for Column {
@@ -3781,6 +3805,7 @@ fn merge_column_segments(
             Ok(out)
         }
     }
+
 }
 
 #[inline]
@@ -3860,6 +3885,7 @@ pub(crate) fn write_wire_cell(out: &mut Vec<u8>, cell: &Cell) {
             }
         }
     }
+
 }
 
 pub(crate) fn read_wire_cell(cur: &mut &[u8]) -> Result<Cell, Error> {
@@ -3995,6 +4021,7 @@ fn write_wire_column(out: &mut Vec<u8>, col: &Column) {
             }
         }
     }
+
 }
 
 fn read_wire_column(cur: &mut &[u8], row_count: usize) -> Result<Column, Error> {
@@ -4506,6 +4533,7 @@ impl BinaryColumnBuilder {
             validity: self.validity,
         }
     }
+
 }
 
 /// Extension trait integrating [`BinaryColumn`] seamlessly with [`RecordBatch`] (`LIN-0691`)
@@ -5071,4 +5099,14 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn validity_from_raw_parts_rejects_trailing_bits_and_bad_popcount() {
+        assert!(Validity::from_raw_parts(vec![0b01], 2, 1).is_ok());
+        // Trailing bit past row count `len = 2` (bit 2 set) must be rejected.
+        assert!(Validity::from_raw_parts(vec![0b101], 2, 1).is_err());
+        // Wrong popcount (`nulls = 0` or `ones != len - nulls`) must be rejected.
+        assert!(Validity::from_raw_parts(vec![0b11], 2, 1).is_err());
+    }
+
 }

@@ -406,6 +406,11 @@ impl HotTierCache {
     }
 
     #[inline]
+    pub(super) fn config(&self) -> HotCacheConfig {
+        self.cfg
+    }
+
+    #[inline]
     fn hash_table_id(table: &str, id: &str) -> u64 {
         let mut h = FxHasher::default();
         table.as_bytes().hash(&mut h);
@@ -674,6 +679,9 @@ impl HotTierCache {
             return;
         }
         let sidx = (qhash as usize) & (HOT_ROW_SHARDS - 1);
+        if self.stats().used_bytes.saturating_add(size) > self.cfg.max_bytes {
+            return;
+        }
         let Ok(mut sq) = self.sec_shards[sidx].write() else {
             return;
         };
@@ -735,6 +743,8 @@ impl HotTierCache {
             vq.generation = generation;
             vq.entries.clear();
             vq.order.clear();
+            vq.sizes.clear();
+            vq.bytes = 0;
             vq.misses.fetch_add(1, Ordering::Relaxed);
             return None;
         }
@@ -758,6 +768,9 @@ impl HotTierCache {
             .sum::<usize>()
             .saturating_add(64);
         if size > budget || size > self.cfg.max_bytes {
+            return;
+        }
+        if self.stats().used_bytes.saturating_add(size) > self.cfg.max_bytes {
             return;
         }
         let Ok(mut vq) = self.vec_queries.write() else {

@@ -269,6 +269,9 @@ impl CacheNode {
         entries: Vec<RaftLogEntry>,
         leader_commit: u64,
     ) -> CacheResponse {
+        if let Err(msg) = self.validate_peer_addr(&leader_addr) {
+            return CacheResponse::Error(msg);
+        }
         let _order = self.mutation_order();
         let (reply_term, match_idx, to_apply) = {
             let mut raft = self.raft.lock().unwrap();
@@ -457,9 +460,13 @@ impl CacheNode {
             members,
         } = resp
         {
+            let filtered_members: Vec<NodeMember> = members
+                .into_iter()
+                .filter(|m| self.validate_peer_addr(&m.addr).is_ok())
+                .collect();
             let mut cl = self.cluster.write().unwrap();
             let now = unix_ms();
-            cl.merge_gossip_members(&self.cfg.node_id, members, now);
+            cl.merge_gossip_members(&self.cfg.node_id, filtered_members, now);
             self.sync_has_peers(&cl);
         }
         Ok(())

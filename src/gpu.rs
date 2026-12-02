@@ -587,11 +587,19 @@ impl WgpuCompute {
         let is_uma = matches!(self.adapter.device_type, wgpu::DeviceType::IntegratedGpu);
         let dim = query.len();
         let rows = vectors.len();
-        let total_f32 = dim * rows;
+        let total_f32 = dim
+            .checked_mul(rows)
+            .ok_or_else(|| Error::runtime("GPU cosine matrix dimension overflow"))?;
         let q_bytes = bytemuck::cast_slice::<f32, u8>(query);
         let q_size = q_bytes.len() as u64;
-        let v_size = (total_f32 * 4) as u64;
-        let n_size = (rows * 4) as u64;
+        let v_size = u64::try_from(total_f32)
+            .ok()
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| Error::runtime("GPU cosine matrix byte size overflow"))?;
+        let n_size = u64::try_from(rows)
+            .ok()
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| Error::runtime("GPU cosine lengths byte size overflow"))?;
         let s_size = n_size;
 
         lengths_u32.clear();

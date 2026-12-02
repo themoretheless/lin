@@ -1353,11 +1353,14 @@ fn handle_row_rejection(
             .and_then(|()| w.write_all(b"\n"))
             .map_err(|e| Error::io(format!("failed writing to reject sink: {e}")))?;
         receipt.rejected_rows += 1;
-        receipt.errors.push(ImportRowError {
-            row_number,
-            byte_offset,
-            message,
-        });
+        const MAX_IMPORT_RECEIPT_ERRORS: usize = 1_000;
+        if receipt.errors.len() < MAX_IMPORT_RECEIPT_ERRORS {
+            receipt.errors.push(ImportRowError {
+                row_number,
+                byte_offset,
+                message,
+            });
+        }
         Ok(())
     } else {
         let full_msg = format!("import error at row {row_number} (byte {byte_offset}): {message}");
@@ -2002,6 +2005,34 @@ fn sort_rows_deterministically(rows: &mut [Row]) {
     });
 }
 
+fn validate_export_query(db: &Db, query: &str) -> Result<Query, Error> {
+    let stmt = crate::parse(query)?;
+    if let Some(policy) = db.capability_policy() {
+        policy.check_stmts_allowed(std::slice::from_ref(&stmt))?;
+    }
+    let Stmt::Query(q) = stmt else {
+        return Err(Error::check("export only supports read queries"));
+    };
+    if let Some(policy) = db.capability_policy() {
+        let col = match &q.source {
+            Source::Collection(c) | Source::Page(c) => Some(c.as_str()),
+            Source::Catalog => None,
+        };
+        policy.check_stmt_allowed("export", col)?;
+    }
+    Ok(q)
+}
+
+fn export_unbounded_query(q: Query) -> Query {
+    if q.steps.iter().any(|s| matches!(s, crate::ast::Step::Take { .. })) {
+        q
+    } else {
+        let mut out = q;
+        out.steps.push(crate::ast::Step::Take { n: None });
+        out
+    }
+}
+
 /// Stream query results as deterministic JSON Lines (`JSONL`) into `writer`, returning exported row count
 /// (`LIN-1845`, `LIN-1868`).
 pub fn export_jsonl_writer<W: Write>(
@@ -2009,23 +2040,10 @@ pub fn export_jsonl_writer<W: Write>(
     query: &str,
     writer: &mut W,
 ) -> Result<usize, Error> {
-    let stmt = crate::parse(query)?;
-    if let Some(policy) = db.capability_policy() {
-        policy.check_stmts_allowed(std::slice::from_ref(&stmt))?;
-        let col = match &stmt {
-            Stmt::Query(q) => match &q.source {
-                Source::Collection(c) | Source::Page(c) => Some(c.as_str()),
-                Source::Catalog => None,
-            },
-            _ => None,
-        };
-        policy.check_stmt_allowed("export", col)?;
-    }
+    let q = export_unbounded_query(validate_export_query(db, query)?);
     let mut line = String::with_capacity(256);
-    if let Stmt::Query(q) = &stmt
-        && query_has_explicit_sort(q)
-    {
-        let cursor = db.cursor(q)?;
+    if query_has_explicit_sort(&q) {
+        let cursor = db.cursor(&q)?;
         let mut count = 0usize;
         for res in cursor {
             let row = res?;
@@ -2041,10 +2059,8 @@ pub fn export_jsonl_writer<W: Write>(
         return Ok(count);
     }
 
-    let mut rows = db.run(query)?.into_rows();
-    if let Stmt::Query(q) = &stmt
-        && !query_has_explicit_sort(q)
-    {
+    let mut rows = db.run_stmt(Stmt::Query(q.clone()))?.into_rows();
+    if !query_has_explicit_sort(&q) {
         sort_rows_deterministically(&mut rows);
     }
     let count = rows.len();
@@ -2165,25 +2181,13 @@ pub fn export_csv_writer<W: Write>(
     query: &str,
     writer: &mut W,
 ) -> Result<usize, Error> {
-    let stmt = crate::parse(query)?;
-    if let Some(policy) = db.capability_policy() {
-        policy.check_stmts_allowed(std::slice::from_ref(&stmt))?;
-        let col = match &stmt {
-            Stmt::Query(q) => match &q.source {
-                Source::Collection(c) | Source::Page(c) => Some(c.as_str()),
-                Source::Catalog => None,
-            },
-            _ => None,
-        };
-        policy.check_stmt_allowed("export", col)?;
-    }
-    let mut rows = db.run(query)?.into_rows();
-    if let Stmt::Query(q) = &stmt
-        && !query_has_explicit_sort(q)
-    {
+    let q = export_unbounded_query(validate_export_query(db, query)?);
+    let mut rows = db.run_stmt(Stmt::Query(q.clone()))?.into_rows();
+    if !query_has_explicit_sort(&q) {
         sort_rows_deterministically(&mut rows);
     }
 
+    let stmt = Stmt::Query(q);
     let columns = determine_csv_columns(db, &stmt, &rows);
     if !columns.is_empty() {
         for (i, col_name) in columns.iter().enumerate() {
@@ -2378,9 +2382,7 @@ pub fn export_jsonl_path(
     query: &str,
     path: impl AsRef<Path>,
 ) -> Result<usize, Error> {
-    if let Some(policy) = db.capability_policy() {
-        policy.check_stmt_allowed("export", None)?;
-    }
+    let _ = validate_export_query(db, query)?;
     let resolved = resolve_io_path(db, path.as_ref())?;
     let file = std::fs::File::create(&resolved)
         .map_err(|e| Error::io(format!("failed to create JSONL export file: {e}")))?;
@@ -2394,9 +2396,7 @@ pub fn export_csv_path(
     query: &str,
     path: impl AsRef<Path>,
 ) -> Result<usize, Error> {
-    if let Some(policy) = db.capability_policy() {
-        policy.check_stmt_allowed("export", None)?;
-    }
+    let _ = validate_export_query(db, query)?;
     let resolved = resolve_io_path(db, path.as_ref())?;
     let file = std::fs::File::create(&resolved)
         .map_err(|e| Error::io(format!("failed to create CSV export file: {e}")))?;

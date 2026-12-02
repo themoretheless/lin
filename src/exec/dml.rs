@@ -702,6 +702,12 @@ impl Db {
                 ))
             }
             Stmt::Snapshot { name } | Stmt::Pin { name } => {
+                const MAX_PINS: usize = 64;
+                if !self.pins.contains_key(name) && self.pins.len() >= MAX_PINS {
+                    return Err(Error::resource_limit(format!(
+                        "pin limit reached (max {MAX_PINS} active pins)"
+                    )));
+                }
                 self.pins.insert(name.clone(), self.store.mem_backup_pin());
                 Ok((
                     Vec::new(),
@@ -1995,12 +2001,38 @@ impl Db {
 
     fn exec_decl(&mut self, d: &Decl) -> Result<StmtExecOut, Error> {
         if let Decl::Constraint(c) = d {
-            self.add_constraint(c.clone())?;
+            if self.catalog.constraints.contains_key(&c.name) {
+                return Err(Error::check(format!(
+                    "constraint `{}` already exists",
+                    c.name
+                )));
+            }
+            let mut nc = c.clone();
+            crate::constraints::validate_constraint_schema(&nc, &self.catalog)?;
+            if nc.mode == crate::constraints::ConstraintValidationMode::Novalidate {
+                nc.validated = false;
+            } else {
+                crate::constraints::verify_full_constraint(self, &nc, now_ms())?;
+                nc.validated = true;
+            }
+            let durable = self.is_durable();
+            self.catalog.constraints.insert(nc.name.clone(), nc.clone());
+            self.store
+                .extra_constraints
+                .insert(nc.name.clone(), nc.clone());
+            self.catalog.refresh_hash();
+            self.clear_plan_cache();
+            self.reader_cache = None;
+            let pack = if durable {
+                Some(Pack::SchemaConstraint { constraint: nc })
+            } else {
+                None
+            };
             return Ok((
                 Vec::new(),
                 Some(format!("constraint {}", c.name)),
-                None,
-                false,
+                pack,
+                true,
                 0,
             ));
         }
@@ -2024,6 +2056,9 @@ impl Db {
                 };
                 self.store.apply_pack(&pack);
                 self.clear_plan_cache();
+                if let Ok(mut mv) = self.mat_views.write() {
+                    mv.clear();
+                }
                 Ok((
                     Vec::new(),
                     Some(format!("col {name}")),
@@ -2040,6 +2075,9 @@ impl Db {
                 };
                 self.store.apply_pack(&pack);
                 self.clear_plan_cache();
+                if let Ok(mut mv) = self.mat_views.write() {
+                    mv.clear();
+                }
                 Ok((
                     Vec::new(),
                     Some(format!("rel {name}")),
@@ -2056,6 +2094,9 @@ impl Db {
                 };
                 self.store.apply_pack(&pack);
                 self.clear_plan_cache();
+                if let Ok(mut mv) = self.mat_views.write() {
+                    mv.clear();
+                }
                 Ok((
                     Vec::new(),
                     Some(format!("rel {name} = reverse {of}")),
@@ -2081,6 +2122,9 @@ impl Db {
                 };
                 self.store.apply_pack(&pack);
                 self.clear_plan_cache();
+                if let Ok(mut mv) = self.mat_views.write() {
+                    mv.clear();
+                }
                 Ok((
                     Vec::new(),
                     Some(format!("index {}", pack_index_label(collection, fields))),
@@ -2114,6 +2158,9 @@ impl Db {
                 };
                 self.store.apply_pack(&pack);
                 self.clear_plan_cache();
+                if let Ok(mut mv) = self.mat_views.write() {
+                    mv.clear();
+                }
                 let msg = if src.is_empty() {
                     format!("unfilter {collection}")
                 } else {
@@ -2137,6 +2184,9 @@ impl Db {
                 };
                 self.store.apply_pack(&pack);
                 self.clear_plan_cache();
+                if let Ok(mut mv) = self.mat_views.write() {
+                    mv.clear();
+                }
                 Ok((
                     Vec::new(),
                     Some(format!("owned {name}")),

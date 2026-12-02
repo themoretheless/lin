@@ -213,14 +213,21 @@ def build_wheel(
     wheel_path = out_path / wheel_filename
 
     pkg_src = root / "lin_py"
+    excluded_builder_files = {"wheel_builder.py", "_pep517_backend.py"}
     entries: list[tuple[str, bytes]] = []
     for py_file in sorted(pkg_src.glob("*.py")):
+        if py_file.name in excluded_builder_files:
+            continue
         entries.append((f"lin_py/{py_file.name}", py_file.read_bytes()))
 
     if resolved_lib is not None:
         if not resolved_lib.is_file():
             raise FileNotFoundError(f"native shared library not found: {resolved_lib}")
         entries.append((f"lin_py/_lib/{resolved_lib.name}", resolved_lib.read_bytes()))
+
+    license_path = root.parent.parent / "LICENSE"
+    if license_path.is_file():
+        entries.append((f"{dist_info}/LICENSE", license_path.read_bytes()))
 
     readme_text = (root / "README.md").read_text(encoding="utf-8")
     metadata_content = (

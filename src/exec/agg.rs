@@ -4619,14 +4619,29 @@ fn decode_partial_groups(bytes: &[u8]) -> Result<DecodedPartialGroups, Error> {
         )));
     }
 
+    const MAX_LAGG_GROUPS: usize = 1_000_000;
+    const MAX_LAGG_DECODED_BYTES: usize = 64 * 1024 * 1024;
     let mut cur = &bytes[LAGG_MAGIC.len()..crc_off];
     let has_by = crate::batch::read_u8(&mut cur)? != 0;
     let group_count = crate::batch::read_u32_le(&mut cur)? as usize;
     let spec_count = crate::batch::read_u32_le(&mut cur)? as usize;
+    if group_count > MAX_LAGG_GROUPS {
+        return Err(Error::resource_limit(format!(
+            "invalid LAGG group_count {group_count} exceeds limit {MAX_LAGG_GROUPS}"
+        )));
+    }
     if spec_count > 4096 || (group_count > 0 && spec_count > cur.len()) {
         return Err(Error::runtime(format!(
             "invalid LAGG spec_count {spec_count} for {} payload bytes",
             cur.len()
+        )));
+    }
+    let mut decoded_bytes = group_count
+        .saturating_mul(std::mem::size_of::<(GroupTuple, AccVec)>())
+        .saturating_add(bytes.len());
+    if decoded_bytes > MAX_LAGG_DECODED_BYTES {
+        return Err(Error::resource_limit(format!(
+            "LAGG decoded memory budget {decoded_bytes} exceeds limit {MAX_LAGG_DECODED_BYTES}"
         )));
     }
     let mut decoded = Vec::with_capacity(group_count.min(cur.len().min(4096)));
@@ -4640,12 +4655,28 @@ fn decode_partial_groups(bytes: &[u8]) -> Result<DecodedPartialGroups, Error> {
         }
         let mut gkey = GroupTuple::with_capacity(klen.min(64));
         for _ in 0..klen {
-            gkey.push(crate::batch::read_wire_cell(&mut cur)?);
+            let cell = crate::batch::read_wire_cell(&mut cur)?;
+            let cell_heap = match &cell {
+                Cell::Text(s) => s.len(),
+                Cell::Vec(v) => v.len().saturating_mul(4),
+                _ => 0,
+            };
+            decoded_bytes = decoded_bytes
+                .saturating_add(std::mem::size_of::<Cell>())
+                .saturating_add(cell_heap);
+            gkey.push(cell);
         }
         if spec_count > cur.len() {
             return Err(Error::runtime(format!(
                 "invalid LAGG spec_count {spec_count} exceeds remaining {} bytes",
                 cur.len()
+            )));
+        }
+        decoded_bytes = decoded_bytes
+            .saturating_add(spec_count.saturating_mul(std::mem::size_of::<MetricAcc>()));
+        if decoded_bytes > MAX_LAGG_DECODED_BYTES {
+            return Err(Error::resource_limit(format!(
+                "LAGG decoded memory budget {decoded_bytes} exceeds limit {MAX_LAGG_DECODED_BYTES}"
             )));
         }
         let mut accs = AccVec::with_capacity(spec_count.min(cur.len() / 5).min(256));

@@ -618,3 +618,300 @@ fn a10_a11_a12_a31_join_rls_linrow_columns_tagged_text_and_hot_cache() {
     };
     let _ = Row::default();
 }
+
+#[test]
+fn r10_wave1_security_validity_and_strict_reembed_hardening() {
+    use lin::batch::RecordBatch;
+    use lin::embed::Embedder;
+
+    // 1) CapabilityPolicy intersection narrows per_collection & disjoint import roots
+    let a = CapabilityPolicy::strict_read_only()
+        .with_collection_capability("docs", CollectionCapability::read_only())
+        .with_collection_capability("secrets", CollectionCapability::all())
+        .with_allowed_import_root("/tmp/import_a");
+    let b = CapabilityPolicy::strict_read_only()
+        .with_collection_capability("docs", CollectionCapability::read_only())
+        .with_allowed_import_root("/tmp/import_b");
+
+    let inter = a.intersect(&b);
+    assert!(inter.per_collection.contains_key("secrets"));
+    assert!(!inter.per_collection["secrets"].read);
+    assert!(inter.allowed_import_root.is_some());
+    assert_ne!(
+        inter.allowed_import_root.as_deref(),
+        Some(std::path::Path::new("/tmp/import_a"))
+    );
+
+    // Untrusted extension boundary denied under strict_read_only
+    let ro = CapabilityPolicy::strict_read_only();
+    assert!(ro.check_extension_trust(ExtensionTrustBoundary::Untrusted).is_err());
+
+    // 2) Transaction::execute_returning enforces capability policy
+    let mut db = Db::empty();
+    db.execute("col notes { id: text, body: text }").unwrap();
+    db.execute(r#"insert notes { id: "n1", body: "hello" }"#).unwrap();
+    db.set_capability_policy(Some(CapabilityPolicy::strict_read_only()));
+    {
+        let mut tx = db.transaction().unwrap();
+        assert!(
+            tx.execute_returning(r#"insert notes { id: "n2", body: "denied" }"#)
+                .is_err()
+        );
+    }
+    db.set_capability_policy(None);
+
+    // 3) Wire RecordBatch round-trips validity cleanly and rejects truncated/bad payloads
+    let mut r1 = Row::default();
+    r1.insert("id", Cell::from_text("a"));
+    r1.insert("n", Cell::Int(1));
+    let mut r2 = Row::default();
+    r2.insert("id", Cell::from_text("b"));
+    r2.insert("n", Cell::Null);
+    let good = RecordBatch::from_rows(&[r1, r2]);
+    let wire = good.to_wire_bytes();
+    assert!(RecordBatch::from_wire_bytes(&wire).is_ok());
+    assert!(RecordBatch::from_wire_bytes(&wire[..wire.len() - 4]).is_err());
+
+    // 4) Strict reembed failure rolls back out-of-place without losing prior embeddings
+    #[derive(Debug)]
+    struct FlakyStrictEmbedder {
+        fail: std::sync::atomic::AtomicBool,
+    }
+    impl Embedder for FlakyStrictEmbedder {
+        fn id(&self) -> &str {
+            "flaky-strict-v1"
+        }
+        fn dim(&self) -> usize {
+            2
+        }
+        fn embed(&self, _text: &str) -> Arc<[f32]> {
+            Arc::from([1.0f32, 0.0])
+        }
+        fn try_embed_strict(&self, _text: &str) -> Result<Arc<[f32]>, Error> {
+            if self.fail.load(Ordering::Acquire) {
+                Err(Error::runtime("remote embedder outage"))
+            } else {
+                Ok(Arc::from([0.6f32, 0.8]))
+            }
+        }
+        fn is_strict_remote(&self) -> bool {
+            true
+        }
+    }
+    let emb = Arc::new(FlakyStrictEmbedder {
+        fail: std::sync::atomic::AtomicBool::new(false),
+    });
+    let mut edb = Db::empty().with_embedder(emb.clone());
+    edb.execute(r#"insert docs { id: "d1", title: "t", body: "alpha" }"#)
+        .unwrap();
+    let gen_before = edb.r#gen();
+    let vec_before = edb.store.collection("docs")[0].get("embedding").cloned();
+    emb.fail.store(true, Ordering::Release);
+    assert!(edb.reembed_collection("docs").is_err());
+    assert_eq!(edb.r#gen(), gen_before);
+    assert_eq!(
+        edb.store.collection("docs")[0].get("embedding").cloned(),
+        vec_before
+    );
+}
+
+#[test]
+fn r11_wave2_backup_tx_constraint_cache_and_wal_hardening() {
+    use lin::constraints::StagedConstraintMigration;
+    use lin::persist::inspect_snapshot_file;
+
+    let dir = temp_dir("r11-backup");
+    let _guard = TempCleanup(dir.clone());
+    let backup = dir.join("portable.lin");
+    {
+        let mut cdb = Db::open_with(
+            &dir,
+            OpenOpts {
+                sync: SyncMode::Full,
+                cold: true,
+            },
+        )
+        .unwrap();
+        cdb.execute("col items { id: text, n: i64 }").unwrap();
+        cdb.execute(r#"insert items { id: "i1", n: 42 }"#).unwrap();
+        cdb.checkpoint().unwrap();
+    }
+    {
+        let eng = DiskEngine::open(&dir, true).unwrap();
+        eng.export_portable_backup_file(&backup).unwrap();
+        let bytes = fs::read(&backup).unwrap();
+        assert_eq!(&bytes[bytes.len() - 8..bytes.len() - 4], b"LCRC");
+        let rep = inspect_snapshot_file(&backup).unwrap();
+        assert!(rep.exists && rep.crc_trailer_present && rep.crc_valid);
+    }
+
+    // Decl::Constraint inside interactive Transaction rolls back cleanly
+    let mut db = Db::empty();
+    db.execute("col items { id: text, qty: i64 }").unwrap();
+    db.execute(r#"insert items { id: "a", qty: 5 }"#).unwrap();
+    {
+        let mut tx = db.transaction().unwrap();
+        tx.execute("constraint chk_pos on items check (qty > 0)")
+            .unwrap();
+        tx.rollback().unwrap();
+    }
+    assert!(db.catalog.constraints.is_empty());
+    // Negative insert still works after rolled-back constraint
+    db.execute(r#"insert items { id: "b", qty: -3 }"#).unwrap();
+
+    // StagedConstraintMigration::validate_chunk resets cursor when generation changes
+    let mut db2 = Db::empty();
+    db2.execute("col vals { id: text, x: i64 }").unwrap();
+    db2.execute(r#"insert vals [ { id: "1", x: 1 }, { id: "2", x: 2 } ]"#)
+        .unwrap();
+    let mut staged = StagedConstraintMigration::add_not_valid(
+        &mut db2,
+        NamedConstraint::check("chk_x", "vals", "x > 0").unwrap(),
+    )
+    .unwrap();
+    let p1 = staged.validate_chunk(&db2, 1).unwrap();
+    assert_eq!(p1.scanned_rows, 1);
+    db2.execute(r#"insert vals { id: "4", x: 5 }"#).unwrap();
+    let p2 = staged.validate_chunk(&db2, 1).unwrap();
+    // Generation changed -> cursor reset to 0, so only 1 row scanned (not completed on 3 rows)
+    assert_eq!(p2.scanned_rows, 1);
+    assert!(!p2.completed);
+
+    // WAL framed record with len > MAX_RECORD reports exact damage & fails closed on open
+    let mut frame = Vec::new();
+    frame.extend_from_slice(b"LIN\x02");
+    frame.extend_from_slice(&(64u32 * 1024 * 1024).to_le_bytes());
+    frame.extend_from_slice(&[0xAAu8; 16]);
+    let report = inspect_wal_bytes(&frame);
+    assert_eq!(report.damaged_offset, Some(0));
+    assert!(
+        report
+            .damaged_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("MAX_RECORD"))
+    );
+
+    // HotTierCache stays within max_bytes across row + sec + vec sub-pools
+    let cache = HotTierCache::new(HotCacheConfig {
+        enabled: true,
+        max_bytes: 1024,
+        max_rows: 16,
+        max_vec_queries: 4,
+    });
+    for i in 0..20 {
+        let r = Arc::new(Row::from([
+            ("id", Cell::from_text(format!("row_{i}"))),
+            ("body", Cell::from_text("payload_text_0123456789abcdef")),
+        ]));
+        cache.put("t", &format!("row_{i}"), r);
+    }
+    assert!(cache.stats().used_bytes <= 1024);
+}
+
+#[test]
+fn r12_wave3_graph_prepared_export_ship_telemetry_and_ast_hardening() {
+    use lin::ast::TypeExpr;
+    use lin::io_formats::{export_csv_path, export_jsonl_path, export_jsonl_writer};
+    use lin::ship::token_eq;
+    use lin::telemetry::TelemetryRegistry;
+
+    // 1) Graph traversal (hop) respects target collection catalog filter
+    let mut db = Db::fixture();
+    db.execute("rel see stub").unwrap();
+    db.execute(r#"insert docs [ { id: "src2", title: "Src2", wing: "open" }, { id: "priv", title: "Secret", wing: "hidden" }, { id: "pub2", title: "Pub2", wing: "open" } ]"#)
+        .unwrap();
+    db.execute(r#"append edges [ see "src2" -> "priv", see "src2" -> "pub2" ]"#)
+        .unwrap();
+    db.run(r#"filter docs wing != "hidden""#).unwrap();
+    let reached = db
+        .run(r#"docs | id == "src2" | hop see | sort id asc | { id }"#)
+        .unwrap()
+        .into_rows();
+    let reached_ids: Vec<&str> = reached
+        .iter()
+        .filter_map(|r| r.get("id").and_then(Cell::text))
+        .collect();
+    assert_eq!(reached_ids, vec!["pub2"]);
+
+    // 2) Prepared::is_stale_for detects runtime hash changes AND run_prepared honors newly added filter
+    let prep = db
+        .prepare("docs | sort id asc | { id }")
+        .unwrap();
+    assert!(!prep.is_stale_for(&db));
+    db.run(r#"filter docs wing == "only_none""#).unwrap();
+    assert!(prep.is_stale_for(&db));
+    let rows_after_filter = db.run_prepared(&prep).unwrap().into_rows();
+    assert!(rows_after_filter.is_empty());
+
+    // 3) query_interval_overlap enforces capability_policy and collection filter
+    let mut idb = Db::empty();
+    idb.execute("col spans { id: text, start: i64, end: i64, vis: text }")
+        .unwrap();
+    idb.execute(
+        r#"insert spans [ { id: "s1", start: 0, end: 10, vis: "ok" }, { id: "s2", start: 5, end: 15, vis: "secret" } ]"#,
+    )
+    .unwrap();
+    idb.create_interval_index("spans", "start", "end").unwrap();
+    idb.run(r#"filter spans vis == "ok""#).unwrap();
+    let hits = idb
+        .query_interval_overlap("spans", "start", "end", 0, 20)
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].get("id").and_then(Cell::text), Some("s1"));
+    idb.set_capability_policy(Some(
+        CapabilityPolicy::new().with_collection_capability("spans", CollectionCapability::none()),
+    ));
+    assert!(
+        idb.query_interval_overlap("spans", "start", "end", 0, 20)
+            .is_err()
+    );
+    idb.set_capability_policy(None);
+
+    // 4) export_*_path checks query & capability BEFORE File::create; writer exports > 50 rows
+    let dir = temp_dir("r12-export");
+    let _guard = TempCleanup(dir.clone());
+    let mut edb = Db::empty();
+    edb.execute("col items { id: text, n: i64 }").unwrap();
+    let mut batch_ins = String::from("insert items [ ");
+    for i in 0..65 {
+        if i > 0 {
+            batch_ins.push_str(", ");
+        }
+        batch_ins.push_str(&format!(r#"{{ id: "i{i:03}", n: {i} }}"#));
+    }
+    batch_ins.push(']');
+    edb.execute(&batch_ins).unwrap();
+    let mut buf = Vec::new();
+    let exported = export_jsonl_writer(&mut edb, "items", &mut buf).unwrap();
+    assert_eq!(exported, 65);
+    assert!(export_jsonl_writer(&mut edb, r#"insert items { id: "x", n: 1 }"#, &mut buf).is_err());
+
+    let denied_path = dir.join("must_not_exist.jsonl");
+    edb.set_capability_policy(Some(
+        CapabilityPolicy::new().with_collection_capability("items", CollectionCapability::none()),
+    ));
+    assert!(export_jsonl_path(&mut edb, "items", &denied_path).is_err());
+    assert!(!denied_path.exists());
+    let denied_csv = dir.join("must_not_exist.csv");
+    edb.set_capability_policy(None);
+    assert!(export_csv_path(&mut edb, r#"insert items { id: "x", n: 1 }"#, &denied_csv).is_err());
+    assert!(!denied_csv.exists());
+
+    // 5) ship::token_eq, ActiveQueryGuard, and deep TypeExpr::from_schema_snap_str
+    assert!(token_eq("secret-token-123", "secret-token-123"));
+    assert!(!token_eq("secret-token-123", "secret-token-12"));
+    assert!(!token_eq("short", "much-longer-secret-token"));
+
+    let reg = TelemetryRegistry::new();
+    reg.set_enabled(true);
+    {
+        let _g = reg.enter_query();
+        assert_eq!(reg.active_queries.load(Ordering::Relaxed), 1);
+        reg.set_enabled(false);
+    }
+    assert_eq!(reg.active_queries.load(Ordering::Relaxed), 0);
+    assert!(reg.export_prometheus_text().contains("lin_active_queries 0"));
+
+    let deep = format!("text{}", "?".repeat(20_000));
+    let _parsed = TypeExpr::from_schema_snap_str(&deep);
+}

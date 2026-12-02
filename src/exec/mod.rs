@@ -1568,6 +1568,7 @@ impl Db {
     /// Update or clear the runtime [`CapabilityPolicy`](crate::security::CapabilityPolicy) (`A-04`).
     pub fn set_capability_policy(&mut self, policy: Option<crate::security::CapabilityPolicy>) {
         self.capability_policy = policy.map(Arc::new);
+        self.clear_plan_cache();
         self.reader_cache = None;
         self.reader_plan_cache = None;
     }
@@ -2127,7 +2128,7 @@ impl Db {
             src: String::new(),
             stmts: Arc::from(stmts),
             plan,
-            catalog_hash: self.catalog.hash_u64(),
+            catalog_hash: self.catalog.runtime_hash_u64(),
             writes,
             append_only,
             schema,
@@ -2323,6 +2324,11 @@ impl Db {
 
     #[inline]
     pub fn run_prepared(&mut self, prepared: &Prepared) -> Result<Handle, Error> {
+        self.check_capability_stmts(&prepared.stmts)?;
+        if prepared.is_stale_for(self) {
+            let fresh = self.prepare_stmts_checked(prepared.stmts.to_vec())?;
+            return self.run_prepared(&fresh);
+        }
         if let Some(h) = self.try_fast_docs_id_title_get(prepared) {
             return Ok(h);
         }
@@ -2339,6 +2345,10 @@ impl Db {
     /// unique-key changes themselves.
     pub(crate) fn disk_overlay_point_dml(&self, collection: &str) -> bool {
         self.catalog.constraints.is_empty()
+            && self
+                .catalog
+                .collection(collection)
+                .is_none_or(|c| !c.has_extended_validation(&self.catalog))
             && (self.persist.is_some()
                 || self.store.is_native_disk()
                 || self.cold_program_packs.is_some())
@@ -3975,7 +3985,7 @@ impl Db {
         {
             return false;
         }
-        let schema_ok = if self.catalog.hash_u64() == pu.prepared_cat_hash {
+        let schema_ok = if self.catalog.runtime_hash_u64() == pu.prepared_cat_hash {
             pu.schema_fast_eligible
         } else {
             (self.catalog.guards.is_empty()
@@ -4004,8 +4014,9 @@ impl Db {
         want_rows: bool,
         tx_mode: bool,
     ) -> Result<(Option<Cell>, Option<u8>, Vec<Row>), Error> {
-        let (has_unique_idx, wing_idx_kind) = if self.catalog.hash_u64() == pu.prepared_cat_hash
-            && self.store.indexes.len() == pu.prepared_indexes_len
+        let (has_unique_idx, wing_idx_kind) =
+            if self.catalog.runtime_hash_u64() == pu.prepared_cat_hash
+                && self.store.indexes.len() == pu.prepared_indexes_len
         {
             (pu.has_unique_idx, pu.wing_idx_kind)
         } else {
@@ -4217,6 +4228,24 @@ impl Db {
 
     #[inline]
     fn run_prepared_ext(&mut self, prepared: &Prepared, want_rows: bool) -> Result<Handle, Error> {
+        if prepared.is_stale_for(self) {
+            let fresh = self.prepare_stmts_checked(prepared.stmts.to_vec())?;
+            return self.run_exec_plan_core(
+                &fresh.stmts,
+                &fresh.plan,
+                fresh.writes,
+                fresh.append_only,
+                fresh.schema,
+                fresh.point_get.as_deref(),
+                fresh.point_graph.as_deref(),
+                fresh.scan_project.as_deref(),
+                fresh.agg_plan.as_deref(),
+                fresh.point_delete.as_deref(),
+                fresh.point_update.as_deref(),
+                fresh.append_facts.as_deref(),
+                want_rows,
+            );
+        }
         self.run_exec_plan_core(
             &prepared.stmts,
             &prepared.plan,
@@ -4417,7 +4446,7 @@ impl Db {
                 return self.exec_cold_point_delete(pd, plan, want_rows);
             }
             if self.store.is_disk_backed(&pd.collection) {
-                self.store.promote_disk_col(&pd.collection);
+                self.store.try_promote_disk_col(&pd.collection)?;
             }
             if !self.is_durable()
                 && pd.collection == "docs"
@@ -4530,7 +4559,7 @@ impl Db {
                 return self.exec_cold_point_update(pu, plan, want_rows);
             }
             if self.store.is_disk_backed(&pu.collection) {
-                self.store.promote_disk_col(&pu.collection);
+                self.store.try_promote_disk_col(&pu.collection)?;
             }
             let idx = if pu.collection == "docs"
                 && self.store.fts_deferred_doc_swaps.is_empty()
@@ -5069,8 +5098,13 @@ impl Db {
 
     /// Columnar read path: FK join+project, filter+project, window+project, or sort+project → [`RecordBatch`].
     pub fn run_prepared_batch(&mut self, prepared: &Prepared) -> Result<RecordBatch, Error> {
+        self.check_capability_stmts(&prepared.stmts)?;
         if prepared.writes {
             return Err(Error::runtime("run_batch is read-only"));
+        }
+        if prepared.is_stale_for(self) {
+            let fresh = self.prepare_stmts_checked(prepared.stmts.to_vec())?;
+            return self.run_prepared_batch(&fresh);
         }
         if self.quotas.max_query_alloc_bytes.is_none()
             && prepared.stmts.len() == 1
@@ -5103,6 +5137,10 @@ impl Db {
         self.check_capability_stmts(&prepared.stmts)?;
         if prepared.writes {
             return Err(Error::runtime("read-only snapshot: writes not allowed"));
+        }
+        if prepared.is_stale_for(self) {
+            crate::check::check_program(&prepared.stmts, &self.catalog)?;
+            return self.run_bound_stmts_readonly(&prepared.stmts, &prepared.plan);
         }
         if self.quotas.max_query_alloc_bytes.is_none()
             && let Some(h) = self.try_fast_docs_id_title_get(prepared)
@@ -5846,6 +5884,9 @@ impl Db {
                 "follower: read-only — apply_wal for replication, open primary for writes",
             ));
         }
+        if let Some(policy) = &self.capability_policy {
+            policy.check_stmt_allowed("insert", Some(collection))?;
+        }
         if rows.is_empty() {
             return Ok(Done {
                 r#gen: self.store.r#gen,
@@ -5892,28 +5933,9 @@ impl Db {
                 "{collection} is append-only; use `append`"
             )));
         }
+        let eff_mode = cdef.effective_schema_mode(&self.catalog);
         for row in &rows {
-            for (k, c) in row {
-                let info = cdef
-                    .field(k)
-                    .ok_or_else(|| Error::check(format!("unknown field: {collection}.{k}")))?;
-                let ok = match (c, info.ty) {
-                    (Cell::Null, _) => true,
-                    (Cell::Vec(_), crate::catalog::Type::Vec) => true,
-                    (Cell::Text(_) | Cell::SmallText(_), crate::catalog::Type::Text | crate::catalog::Type::Var | crate::catalog::Type::Id | crate::catalog::Type::Uri | crate::catalog::Type::Rel) => true,
-                    (Cell::Int(_), crate::catalog::Type::I64 | crate::catalog::Type::F64 | crate::catalog::Type::Time | crate::catalog::Type::Dur) => true,
-                    (Cell::Float(f), crate::catalog::Type::F64) => f.is_finite(),
-                    (Cell::Bool(_), crate::catalog::Type::Bool) => true,
-                    (Cell::Time(_), crate::catalog::Type::Time | crate::catalog::Type::Dur) => true,
-                    _ => false,
-                };
-                if !ok {
-                    return Err(Error::check(format!(
-                        "type mismatch on `{collection}.{k}`: expected {}",
-                        info.ty.name()
-                    )));
-                }
-            }
+            cdef.validate_row(row, eff_mode, false)?;
         }
 
         let n = rows.len();
@@ -5932,7 +5954,7 @@ impl Db {
             Undo::Append(self.store.append_mark())
         };
         if self.store.is_disk_backed(collection) {
-            self.store.promote_disk_col(collection);
+            self.store.try_promote_disk_col(collection)?;
         }
 
         let commit_res: Result<(), Error> = (|| {
@@ -5946,6 +5968,14 @@ impl Db {
                     row.insert("hash", Cell::SmallText(content_hash_inline(body)));
                 }
             }
+            crate::constraints::check_write_constraints(
+                self,
+                collection,
+                &rows,
+                &[],
+                false,
+                now_ms(),
+            )?;
 
             let mut seen_ids: FxHashSet<String> = FxHashSet::default();
             let mut seen_uris: FxHashSet<String> = FxHashSet::default();
@@ -6586,6 +6616,9 @@ impl Db {
         query_start: i64,
         query_end: i64,
     ) -> Result<Vec<Row>, Error> {
+        if let Some(policy) = &self.capability_policy {
+            policy.check_stmt_allowed("query", Some(collection))?;
+        }
         let idx = {
             let list = self
                 .interval_indexes
@@ -6613,7 +6646,17 @@ impl Db {
         let Some(rows) = self.store.collections.get(collection) else {
             return Ok(Vec::new());
         };
-        Ok(pos.into_iter().filter_map(|i| rows.get(i).cloned()).collect())
+        let col_filter = self
+            .catalog
+            .collection(collection)
+            .and_then(|c| c.filter.as_ref());
+        let now = if col_filter.is_some() { now_ms() } else { 0 };
+        Ok(pos
+            .into_iter()
+            .filter_map(|i| rows.get(i))
+            .filter(|r| col_filter.is_none_or(|pred| crate::eval::eval_pred(pred, r, now)))
+            .cloned()
+            .collect())
     }
 
     pub(crate) fn has_matching_interval_index(&self, collection: &str, pred: &Pred, now: i64) -> bool {
@@ -6713,9 +6756,17 @@ impl Db {
     /// Insert pre-built [`Row`]s into `collection`, enforcing active [`crate::catalog::SchemaMode`],
     /// [`crate::catalog::FieldNullability`], [`crate::catalog::UnionType`], and named constraints (`LIN-0493`..`LIN-0495`).
     pub fn insert_rows_checked(&mut self, collection: &str, mut rows: Vec<Row>) -> Result<Done, Error> {
+        if let Some(policy) = &self.capability_policy {
+            policy.check_stmt_allowed("insert", Some(collection))?;
+        }
         if self.read_only {
             return Err(Error::permission_denied(
                 "read-only database: writes not allowed",
+            ));
+        }
+        if self.follower {
+            return Err(Error::runtime(
+                "follower: read-only — apply_wal for replication, open primary for writes",
             ));
         }
         let col = self
@@ -6757,7 +6808,7 @@ impl Db {
             Undo::Append(self.store.append_mark())
         };
         if self.store.is_disk_backed(collection) {
-            self.store.promote_disk_col(collection);
+            self.store.try_promote_disk_col(collection)?;
         }
         let n = rows.len();
         let needs_embed = self.embedder.is_some() && col.has_vec();
@@ -6818,6 +6869,15 @@ impl Db {
         };
         if let Some(p) = self.persist.as_mut() {
             self.store.durable_commit(p, pack)?;
+        }
+        if self.store.is_native_disk()
+            && let Some(d) = self.store.disk.as_mut()
+        {
+            let eng = d.engine_mut();
+            eng.manifest
+                .constraints
+                .insert(constraint.name.clone(), constraint.clone());
+            eng.save_tombstones_and_manifest()?;
         }
         self.store
             .extra_constraints
@@ -6900,6 +6960,22 @@ impl Db {
                 .insert(removed.name.clone(), removed);
             self.catalog.refresh_hash();
             return Err(e);
+        }
+        if self.store.is_native_disk()
+            && let Some(d) = self.store.disk.as_mut()
+        {
+            let eng = d.engine_mut();
+            let prev = eng.manifest.constraints.remove(name);
+            if let Err(e) = eng.save_tombstones_and_manifest() {
+                if let Some(p) = prev {
+                    eng.manifest.constraints.insert(p.name.clone(), p);
+                }
+                self.catalog
+                    .constraints
+                    .insert(removed.name.clone(), removed);
+                self.catalog.refresh_hash();
+                return Err(e);
+            }
         }
         self.store.extra_constraints.remove(name);
         self.catalog.refresh_hash();
@@ -7000,7 +7076,7 @@ impl Db {
             stmts: Arc::from(stmts),
             plan,
             catalog_snapshot: self.catalog.clone(),
-            catalog_hash: self.catalog.hash_u64(),
+            catalog_hash: self.catalog.runtime_hash_u64(),
             writes,
             append_only,
             schema,
@@ -7137,6 +7213,24 @@ impl Db {
     {
         let list: Vec<F> = txs.into_iter().collect();
         let n = list.len();
+        let savepoint = if n > 1
+            && self
+                .persist
+                .as_ref()
+                .is_some_and(|p| p.sync == SyncMode::Full)
+        {
+            let p = self.persist.as_ref().unwrap();
+            Some((
+                Box::new(self.store.mem_backup()),
+                Box::new(self.catalog.clone()),
+                self.store.r#gen,
+                p.log_bytes,
+                p.wal_index.len(),
+                p.writes_since_snapshot,
+            ))
+        } else {
+            None
+        };
         let mut out: Vec<Result<T, Error>> = Vec::with_capacity(n);
         let synced = self.with_group_sync(n, |db| {
             for f in list {
@@ -7144,9 +7238,33 @@ impl Db {
             }
         });
         if let Err(err) = synced {
+            let mut returned_err = err.clone();
+            if let Some((mem_bak, cat_bak, base_gen, saved_log_bytes, saved_idx_len, saved_writes)) =
+                savepoint
+            {
+                self.rollback(Undo::Full(mem_bak), Some(cat_bak), base_gen);
+                if let Some(p) = self.persist.as_mut() {
+                    if let Err(trunc_err) = crate::persist::truncate_log_with_sync(
+                        &mut p.log,
+                        saved_log_bytes,
+                        crate::persist::SyncMode::Full,
+                    ) {
+                        returned_err = Error::runtime(format!(
+                            "group commit sync failed ({err}); WAL rollback truncate also failed: {trunc_err}"
+                        ));
+                    } else {
+                        p.log_bytes = saved_log_bytes;
+                        p.wal_index.truncate(saved_idx_len);
+                        p.writes_since_snapshot = saved_writes;
+                        if saved_log_bytes == 0 {
+                            p.has_segment_packs = false;
+                        }
+                    }
+                }
+            }
             for r in &mut out {
                 if r.is_ok() {
-                    *r = Err(err.clone());
+                    *r = Err(returned_err.clone());
                 }
             }
         }

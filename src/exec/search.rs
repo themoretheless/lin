@@ -1025,27 +1025,86 @@ impl Db {
         let new_id = emb.id().to_string();
         let strict = self.strict_embed_dim;
         let expected_dim = emb.dim();
-        self.catalog.set_embed_id(new_id.clone());
-        let rows = self.store.collection_mut(collection);
-        for row in rows.iter_mut() {
-            row.remove("embedding");
-        }
-        embed_rows_slice_with(emb.as_ref(), rows);
-        if strict {
-            let mut emb_slot = FieldSlot::new("embedding");
-            for row in rows.iter() {
-                if let Some(v) = emb_slot.get(row).and_then(Cell::as_vec)
-                    && v.len() != expected_dim
-                {
+        if emb.is_strict_remote() {
+            let mut row_idxs = Vec::new();
+            let mut texts = Vec::new();
+            {
+                let mut title_slot = FieldSlot::new("title");
+                let mut body_slot = FieldSlot::new("body");
+                let mut snippet_slot = FieldSlot::new("snippet");
+                let ro_rows = self.store.collection(collection);
+                for (i, r) in ro_rows.iter().enumerate() {
+                    let has_text = title_slot
+                        .get(r)
+                        .or_else(|| body_slot.get(r))
+                        .or_else(|| snippet_slot.get(r))
+                        .and_then(Cell::text)
+                        .is_some_and(|s| !s.is_empty());
+                    if has_text {
+                        row_idxs.push(i);
+                        texts.push(embed::row_embed_text(r));
+                    }
+                }
+            }
+            let vectors = if row_idxs.is_empty() {
+                Vec::new()
+            } else {
+                let refs: Vec<&str> = texts.iter().map(|t| t.as_ref()).collect();
+                let vecs = emb.try_embed_batch_strict(&refs)?;
+                if vecs.len() != row_idxs.len() {
                     return Err(Error::runtime(format!(
-                        "embedder '{}' dimension mismatch: expected {}, got {}",
+                        "embedder '{}' returned {} vectors for {} texts",
                         emb.id(),
-                        expected_dim,
-                        v.len()
+                        vecs.len(),
+                        row_idxs.len()
                     )));
+                }
+                if strict {
+                    for v in &vecs {
+                        if v.len() != expected_dim {
+                            return Err(Error::runtime(format!(
+                                "embedder '{}' dimension mismatch: expected {}, got {}",
+                                emb.id(),
+                                expected_dim,
+                                v.len()
+                            )));
+                        }
+                    }
+                }
+                vecs
+            };
+            self.catalog.set_embed_id(new_id.clone());
+            let rows = self.store.collection_mut(collection);
+            for row in rows.iter_mut() {
+                row.remove("embedding");
+            }
+            for (i, vector) in row_idxs.into_iter().zip(vectors) {
+                rows[i].insert("embedding", Cell::Vec(vector));
+            }
+        } else {
+            self.catalog.set_embed_id(new_id.clone());
+            let rows = self.store.collection_mut(collection);
+            for row in rows.iter_mut() {
+                row.remove("embedding");
+            }
+            embed_rows_slice_with(emb.as_ref(), rows);
+            if strict {
+                let mut emb_slot = FieldSlot::new("embedding");
+                for row in rows.iter() {
+                    if let Some(v) = emb_slot.get(row).and_then(Cell::as_vec)
+                        && v.len() != expected_dim
+                    {
+                        return Err(Error::runtime(format!(
+                            "embedder '{}' dimension mismatch: expected {}, got {}",
+                            emb.id(),
+                            expected_dim,
+                            v.len()
+                        )));
+                    }
                 }
             }
         }
+        let rows = self.store.collection_mut(collection);
         let mut n = 0usize;
         let mut emb_slot = FieldSlot::new("embedding");
         for row in rows.iter_mut() {

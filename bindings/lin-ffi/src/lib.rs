@@ -293,11 +293,12 @@ pub extern "C" fn lin_db_open_path(
     })
 }
 
-/// Checkpoint (if durable), close, and deallocate a [`LinDbHandle`].
+/// Checkpoint (if durable), close, and unconditionally free a [`LinDbHandle`].
 ///
 /// # Safety
 /// Caller MUST hold exclusive ownership of `db` with zero concurrent in-flight calls on any thread.
-/// Once `lin_db_close(db)` returns, `db` is freed and must never be dereferenced again.
+/// `db` is always freed (even if checkpoint/close returns an error code), so after
+/// `lin_db_close(db)` returns, `db` must never be passed to any FFI function again.
 #[unsafe(no_mangle)]
 pub extern "C" fn lin_db_close(db: *mut LinDbHandle) -> i32 {
     ffi_guard("lin_db_close", || {

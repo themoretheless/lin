@@ -1081,8 +1081,19 @@ impl StagedConstraintMigration {
 
         let rows = db.store.collection(&self.collection);
         let total_rows = rows.len();
-        if self.cursor == 0 {
-            self.observed_gen = Some(db.r#gen());
+        let cur_gen = db.r#gen();
+        if let Some(prev_gen) = self.observed_gen {
+            if prev_gen != cur_gen {
+                self.cursor = 0;
+                self.scanned_rows = 0;
+                self.valid_rows = 0;
+                self.violation_count = 0;
+                self.first_violations.clear();
+                self.unique_seen.clear();
+                self.observed_gen = Some(cur_gen);
+            }
+        } else {
+            self.observed_gen = Some(cur_gen);
         }
         let end = (self.cursor + chunk_size).min(total_rows);
         let now = now_ms();
@@ -1218,6 +1229,14 @@ impl StagedConstraintMigration {
         db: &mut Db,
         target_mode: ConstraintValidationMode,
     ) -> Result<ValidationProgressReceipt, Error> {
+        if let Some(policy) = db.capability_policy() {
+            policy.check_stmt_allowed("ddl", Some(&self.collection))?;
+        }
+        if db.is_read_only() || db.is_follower() {
+            return Err(Error::permission_denied(
+                "cannot mark constraint validated on a read-only or follower database",
+            ));
+        }
         if target_mode == ConstraintValidationMode::Novalidate {
             return Err(Error::check(
                 "mark_validated requires Immediate or Deferred target mode",

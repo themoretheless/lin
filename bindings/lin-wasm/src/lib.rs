@@ -203,7 +203,6 @@ fn cmp_vals(a: &WasmVal, b: &WasmVal) -> Option<Ordering> {
         (WasmVal::Float(x), WasmVal::Int(y)) => cmp_i64_f64(*y, *x).map(Ordering::reverse),
         (WasmVal::Text(x), WasmVal::Text(y)) => Some(x.cmp(y)),
         (WasmVal::Bool(x), WasmVal::Bool(y)) => Some(x.cmp(y)),
-        (WasmVal::Null, WasmVal::Null) => Some(Ordering::Equal),
         _ => None,
     }
 }
@@ -1215,11 +1214,12 @@ fn check_pred(pred: &Pred, fields: &BTreeMap<String, ColType>) -> Result<(), Was
                     }
                 }
                 CmpOp::Gt | CmpOp::Ge | CmpOp::Lt | CmpOp::Le => {
-                    if !(col_ty.is_numeric()
-                        && matches!(val, WasmVal::Int(_) | WasmVal::Float(_)))
-                    {
+                    let valid_numeric = col_ty.is_numeric()
+                        && matches!(val, WasmVal::Int(_) | WasmVal::Float(_));
+                    let valid_text = col_ty.is_textish() && matches!(val, WasmVal::Text(_));
+                    if !(valid_numeric || valid_text) {
                         return Err(WasmError::Check(format!(
-                            "ordered comparison `{}` on `{field}` requires numeric field and literal",
+                            "ordered comparison `{}` on `{field}` requires compatible numeric or text field and literal",
                             op.as_str()
                         )));
                     }
@@ -1318,7 +1318,7 @@ fn wasm_body_hash(body: &str) -> String {
         h ^= u64::from(*b);
         h = h.wrapping_mul(0x0100_0000_01b3);
     }
-    format!("fnv1a:{h:016x}")
+    format!("h:{h:016x}")
 }
 
 impl WasmDb {
@@ -1523,10 +1523,11 @@ impl WasmDb {
                             n += 1;
                         }
                     }
-                    total_affected += n;
-                    if n > 0 {
-                        mutated = true;
+                    if n == 0 {
+                        return Err(WasmError::Runtime("update: no matching row".to_string()));
                     }
+                    total_affected += n;
+                    mutated = true;
                     last_rows.clear();
                     last_explain = None;
                 }
@@ -1587,13 +1588,14 @@ impl WasmDb {
                     let before = rows.len();
                     rows.retain(|r| !eval_pred(pred, r));
                     let removed = before - rows.len();
+                    if removed == 0 {
+                        return Err(WasmError::Runtime("delete: no matching row".to_string()));
+                    }
                     for id in to_remove_ids {
                         staged.row_versions.remove(&(collection.clone(), id));
                     }
                     total_affected += removed;
-                    if removed > 0 {
-                        mutated = true;
-                    }
+                    mutated = true;
                     last_rows.clear();
                     last_explain = None;
                 }
@@ -2419,5 +2421,37 @@ insert nums [
         assert_ne!(h1, h2);
         assert_eq!(lin_wasm_db_drop(h1), LIN_WASM_OK);
         assert_eq!(lin_wasm_db_drop(h2), LIN_WASM_OK);
+    }
+
+    #[test]
+    fn wasm_wave4_null_text_ordering_cas_prefix_and_empty_dml_parity() {
+        let mut db = WasmDb::new();
+        db.eval("col items { label: text, note: text }").unwrap();
+        db.eval(r#"insert items [ { id: "a", label: "alpha" }, { id: "b", label: "beta", note: "ok" } ]"#)
+            .unwrap();
+
+        // Null == Null is false; Null != Null and is null match SQL-like core semantics
+        let eq_null = db.eval("items | note == null | { id }").unwrap();
+        assert!(eq_null.rows.is_empty());
+        let ne_null = db.eval("items | note != null | { id }").unwrap();
+        assert_eq!(ne_null.rows.len(), 2);
+        let is_null = db.eval("items | note is null | { id }").unwrap();
+        assert_eq!(is_null.rows.len(), 1);
+        assert_eq!(is_null.rows[0]["id"], "a");
+
+        // Ordered text comparison (`<` / `>=`) allowed in check_pred & eval_pred
+        let lt = db.eval(r#"items | label < "beta" | { id }"#).unwrap();
+        assert_eq!(lt.rows.len(), 1);
+        assert_eq!(lt.rows[0]["id"], "a");
+
+        // `h:` CAS prefix on body-hashed `docs`
+        let doc_ins = db.eval(r#"insert docs { id: "d1", title: "T", body: "hello body" }"#).unwrap();
+        assert_eq!(doc_ins.affected, 1);
+        let doc_row = db.eval(r#"docs | id == "d1" | { id, hash }"#).unwrap();
+        assert!(doc_row.rows[0]["hash"].as_str().unwrap().starts_with("h:"));
+
+        // Empty update/delete returns an error matching core engine
+        assert!(db.eval(r#"update items[label == "missing"] cas each { note: "x" }"#).is_err());
+        assert!(db.eval(r#"delete items[label == "missing"] cas each"#).is_err());
     }
 }

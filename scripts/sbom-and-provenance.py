@@ -171,6 +171,12 @@ def build_sbom_and_provenance(repo_root: Path, artifacts: list[Path]) -> tuple[d
 
     cargo_toml_sha = sha256_file(repo_root / "Cargo.toml")
     cargo_lock_sha = sha256_file(repo_root / "Cargo.lock") if (repo_root / "Cargo.lock").exists() else None
+    ffi_lock = repo_root / "bindings" / "lin-ffi" / "Cargo.lock"
+    wasm_lock = repo_root / "bindings" / "lin-wasm" / "Cargo.lock"
+    py_pyproject = repo_root / "bindings" / "lin-py" / "pyproject.toml"
+    ffi_lock_sha = sha256_file(ffi_lock) if ffi_lock.exists() else None
+    wasm_lock_sha = sha256_file(wasm_lock) if wasm_lock.exists() else None
+    py_pyproject_sha = sha256_file(py_pyproject) if py_pyproject.exists() else None
 
     artifact_digests = []
     for art in artifacts:
@@ -198,6 +204,9 @@ def build_sbom_and_provenance(repo_root: Path, artifacts: list[Path]) -> tuple[d
         "manifests": {
             "cargo_toml_sha256": cargo_toml_sha,
             "cargo_lock_sha256": cargo_lock_sha,
+            "ffi_cargo_lock_sha256": ffi_lock_sha,
+            "wasm_cargo_lock_sha256": wasm_lock_sha,
+            "py_pyproject_sha256": py_pyproject_sha,
         },
         "features_declared": sorted(lin_pkg.get("features", {}).keys()),
         "dependency_count": len(components),
@@ -230,6 +239,18 @@ def main() -> int:
         checksums = [f"{ provenance['manifests']['cargo_toml_sha256'] }  Cargo.toml"]
         if provenance["manifests"]["cargo_lock_sha256"]:
             checksums.append(f"{ provenance['manifests']['cargo_lock_sha256'] }  Cargo.lock")
+        if provenance["manifests"]["ffi_cargo_lock_sha256"]:
+            checksums.append(
+                f"{ provenance['manifests']['ffi_cargo_lock_sha256'] }  bindings/lin-ffi/Cargo.lock"
+            )
+        if provenance["manifests"]["wasm_cargo_lock_sha256"]:
+            checksums.append(
+                f"{ provenance['manifests']['wasm_cargo_lock_sha256'] }  bindings/lin-wasm/Cargo.lock"
+            )
+        if provenance["manifests"]["py_pyproject_sha256"]:
+            checksums.append(
+                f"{ provenance['manifests']['py_pyproject_sha256'] }  bindings/lin-py/pyproject.toml"
+            )
         for item in provenance["artifacts"]:
             checksums.append(f"{item['sha256']}  {item['path']}")
         (out / "SHA256SUMS").write_text("\n".join(checksums) + "\n", encoding="utf-8")

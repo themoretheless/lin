@@ -510,6 +510,13 @@ impl AnnGenerationManager {
     /// Returns `(new_generation, replayed_delta_ops)`.
     pub fn publish_rebuilt(&self, mut artifact: RebuiltAnnArtifact) -> Result<(u64, usize), Error> {
         let mut d = self.delta.lock().unwrap_or_else(|e| e.into_inner());
+        if !d.active_rebuilds.contains_key(&artifact.snapshot_seq) {
+            return Err(Error::runtime(format!(
+                "cannot publish ANN rebuild for inactive or aborted snapshot_seq {}",
+                artifact.snapshot_seq
+            ))
+            .with_code(ErrorCode::CasMismatch));
+        }
         if let Some(prev_pub) = d.last_published_seq
             && artifact.snapshot_seq < prev_pub
         {

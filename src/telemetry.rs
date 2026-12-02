@@ -953,11 +953,15 @@ impl TelemetryRegistry {
 
     /// RAII active-query guard safe across normal returns and stack unwinds (`LIN-1633`).
     pub fn enter_query(&self) -> ActiveQueryGuard<'_> {
-        if self.enabled.load(Ordering::Relaxed) {
+        let incremented = self.enabled.load(Ordering::Relaxed);
+        if incremented {
             let cur = self.active_queries.fetch_add(1, Ordering::Relaxed) + 1;
             self.with_isolated_sink(|s| s.on_gauge("active_queries", cur));
         }
-        ActiveQueryGuard { registry: self }
+        ActiveQueryGuard {
+            registry: self,
+            incremented,
+        }
     }
 
     // Operational counter helpers (`LIN-1625`..`LIN-1628`)
@@ -1017,10 +1021,16 @@ impl TelemetryRegistry {
     /// Registers a validated metric label pair while enforcing per-metric series cardinality cap (`LIN-1618`).
     pub fn register_metric_label(&self, metric: &str, key: &str, val: &str) -> Result<(), Error> {
         validate_metric_label(key, val)?;
+        const MAX_TELEMETRY_METRICS: usize = 1_024;
         let mut guard = self
             .label_series
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !guard.contains_key(metric) && guard.len() >= MAX_TELEMETRY_METRICS {
+            return Err(Error::resource_limit(format!(
+                "telemetry exceeded max distinct metrics ({MAX_TELEMETRY_METRICS})"
+            )));
+        }
         let set = guard.entry(metric.to_string()).or_default();
         let pair = (key.to_string(), val.to_string());
         if !set.contains(&pair) && set.len() >= self.max_series_per_metric {
@@ -1035,10 +1045,14 @@ impl TelemetryRegistry {
 
     /// Updates exported per-collection operational stats (`LIN-1631`).
     pub fn update_collection_stats(&self, stats: CollectionStatsExport) {
+        const MAX_COLLECTION_STATS: usize = 4_096;
         let mut guard = self
             .collection_stats
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !guard.contains_key(&stats.collection) && guard.len() >= MAX_COLLECTION_STATS {
+            return;
+        }
         guard.insert(stats.collection.clone(), stats);
     }
 
@@ -1268,14 +1282,17 @@ impl TelemetryRegistry {
 
 pub struct ActiveQueryGuard<'a> {
     registry: &'a TelemetryRegistry,
+    incremented: bool,
 }
 
 impl Drop for ActiveQueryGuard<'_> {
     fn drop(&mut self) {
-        if self.registry.enabled.load(Ordering::Relaxed) {
+        if self.incremented {
             let cur = self.registry.active_queries.fetch_sub(1, Ordering::Relaxed) - 1;
-            self.registry
-                .with_isolated_sink(|s| s.on_gauge("active_queries", cur));
+            if self.registry.enabled.load(Ordering::Relaxed) {
+                self.registry
+                    .with_isolated_sink(|s| s.on_gauge("active_queries", cur));
+            }
         }
     }
 }

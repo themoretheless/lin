@@ -82,21 +82,27 @@ pub(crate) fn populate_store_from_native_engine(
             })
             .collect();
 
-        let needs_extra_col = match cat.collections.get(tname) {
-            None => true,
-            Some(cdef) => fields
-                .iter()
-                .any(|(fname, _)| !cdef.fields.contains_key(fname)),
-        };
-        if needs_extra_col {
-            store.extra_collections.insert(
-                tname.clone(),
-                ColSnap {
-                    name: tname.clone(),
-                    append_only: false,
-                    fields,
-                },
-            );
+        if let Some(saved_col) = eng.manifest.catalog_collections.get(tname) {
+            store
+                .extra_collections
+                .insert(tname.clone(), saved_col.clone());
+        } else {
+            let needs_extra_col = match cat.collections.get(tname) {
+                None => true,
+                Some(cdef) => fields
+                    .iter()
+                    .any(|(fname, _)| !cdef.fields.contains_key(fname)),
+            };
+            if needs_extra_col {
+                store.extra_collections.insert(
+                    tname.clone(),
+                    ColSnap {
+                        name: tname.clone(),
+                        append_only: false,
+                        fields,
+                    },
+                );
+            }
         }
 
         for idx_field in &schema.indexed_fields {
@@ -135,6 +141,14 @@ pub(crate) fn populate_store_from_native_engine(
             },
         );
     }
+
+    for (name, c) in &eng.manifest.catalog_collections {
+        store
+            .extra_collections
+            .entry(name.clone())
+            .or_insert_with(|| c.clone());
+    }
+    store.extra_constraints = eng.manifest.constraints.clone();
 
     store.next_id = max_numeric_id
         .saturating_add(1)
@@ -1065,15 +1079,25 @@ impl Store {
             if let Some(existing) = cat.collections.get_mut(&c.name) {
                 if is_exact {
                     existing.append_only = c.append_only;
+                    if c.fields.iter().any(|(n, _)| n == "__lin_strict__") {
+                        existing.schema_mode = Some(crate::catalog::SchemaMode::Strict);
+                    }
                     let mut next_fields = BTreeMap::new();
                     for (fname, tname) in &c.fields {
                         if fname == "__lin_exact__" || fname == "__lin_strict__" {
                             continue;
                         }
                         let expr = TypeExpr::from_schema_snap_str(tname);
-                        if let Ok(finfo) =
+                        if let Ok(mut finfo) =
                             crate::catalog::field_info_from_type_expr(fname, &expr)
                         {
+                            if let Some(prev) = existing.fields.get(fname)
+                                && prev.ty == finfo.ty
+                                && prev.union == finfo.union
+                            {
+                                finfo.fts = prev.fts;
+                                finfo.unique = prev.unique;
+                            }
                             next_fields.insert(fname.clone(), finfo);
                         }
                     }
@@ -2050,6 +2074,8 @@ impl Store {
             let nrows = eng.count_table(&cname);
             updated_counts.push((cname, nrows));
         }
+        eng.manifest.catalog_collections = self.extra_collections.clone();
+        eng.manifest.constraints = cat.constraints.clone();
         eng.manifest.generation = self.r#gen;
         eng.save_tombstones_and_manifest()?;
         for (cname, nrows) in updated_counts {

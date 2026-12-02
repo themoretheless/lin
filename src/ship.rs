@@ -942,14 +942,11 @@ fn read_hello_any<R: Read>(r: &mut R) -> Result<ShipHello, Error> {
 }
 
 pub fn token_eq(a: &str, b: &str) -> bool {
-    let a_bytes = a.as_bytes();
-    let b_bytes = b.as_bytes();
-    let len = a_bytes.len().max(b_bytes.len());
-    let mut diff = a_bytes.len() ^ b_bytes.len();
-    for i in 0..len {
-        let x = a_bytes.get(i).copied().unwrap_or(0);
-        let y = b_bytes.get(i).copied().unwrap_or(0);
-        diff |= (x ^ y) as usize;
+    let ha = crate::ship_ext::sha256_digest(a.as_bytes());
+    let hb = crate::ship_ext::sha256_digest(b.as_bytes());
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= ha[i] ^ hb[i];
     }
     diff == 0
 }

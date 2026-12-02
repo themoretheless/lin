@@ -287,9 +287,14 @@ impl CacheNode {
             return Err(format!("ERR invalid peer address scope: {sa}"));
         }
         if let std::net::IpAddr::V4(v4) = ip
-            && v4.is_broadcast()
+            && (v4.is_broadcast() || v4.is_link_local())
         {
-            return Err(format!("ERR broadcast peer address rejected: {sa}"));
+            return Err(format!("ERR disallowed IPv4 peer address scope: {sa}"));
+        }
+        if let std::net::IpAddr::V6(v6) = ip
+            && (v6.segments()[0] & 0xffc0) == 0xfe80
+        {
+            return Err(format!("ERR link-local IPv6 peer address rejected: {sa}"));
         }
         let local_loopback = self
             .bound_addr
@@ -303,9 +308,9 @@ impl CacheNode {
                     .parse::<SocketAddr>()
                     .is_ok_and(|a| a.ip().is_loopback())
             });
-        if local_loopback && !ip.is_loopback() {
+        if local_loopback != ip.is_loopback() {
             return Err(format!(
-                "ERR loopback CacheNode rejects non-loopback peer address: {sa}"
+                "ERR loopback/non-loopback peer address mismatch rejected: {sa}"
             ));
         }
         Ok(sa)

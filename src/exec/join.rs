@@ -366,8 +366,8 @@ pub(crate) fn pred_total_gt(pred: &Pred) -> Option<f64> {
             op: CmpOp::Gt,
             value,
         } if field.leaf() == Some("total") => match value {
-            Value::Float(n) => Some(*n),
-            Value::Int(n) => Some(*n as f64),
+            Value::Float(n) if n.is_finite() => Some(*n),
+            Value::Int(n) if n.unsigned_abs() <= EXACT_I64_LIMIT_U64 => Some(*n as f64),
             _ => None,
         },
         _ => None,

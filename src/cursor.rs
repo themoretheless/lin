@@ -81,7 +81,8 @@ use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 use smallvec::{SmallVec, smallvec};
 
 thread_local! {
-    static CURSOR_VALIDATED_QUERIES: RefCell<FxHashSet<u64>> = RefCell::new(FxHashSet::default());
+    static CURSOR_VALIDATED_QUERIES: RefCell<FxHashMap<u64, Query>> =
+        RefCell::new(FxHashMap::default());
 }
 
 fn empty_fields_arc() -> Arc<[String]> {
@@ -357,19 +358,25 @@ impl<'a> CursorDb<'a> {
 
     fn prepare_query(&self, q: &Query) -> Result<(), Error> {
         let inner = self.inner();
+        inner.check_capability_stmts(std::slice::from_ref(&crate::ast::Stmt::Query(q.clone())))?;
         let max_ast_bytes = inner.quotas.max_ast_bytes;
         let mut hasher = FxHasher::default();
-        inner.catalog.hash_u64().hash(&mut hasher);
+        inner.catalog.runtime_hash_u64().hash(&mut hasher);
         max_ast_bytes.hash(&mut hasher);
         q.hash(&mut hasher);
         let key = hasher.finish();
 
-        let hit = CURSOR_VALIDATED_QUERIES.with(|cache| cache.borrow().contains(&key));
+        let hit = CURSOR_VALIDATED_QUERIES.with(|cache| {
+            cache
+                .borrow()
+                .get(&key)
+                .is_some_and(|cached| cached == q)
+        });
         if hit {
             return Ok(());
         }
 
-        let ast_bytes = q.estimate_bytes() + 2 * std::mem::size_of::<Stmt>();
+        let ast_bytes = q.estimate_bytes() + 2 * std::mem::size_of::<crate::ast::Stmt>();
         if ast_bytes > max_ast_bytes {
             return Err(Error::new(format!(
                 "prepared AST size {} exceeds max_ast_bytes quota {}",
@@ -379,11 +386,11 @@ impl<'a> CursorDb<'a> {
         crate::check::check_query_only(q, &inner.catalog)?;
 
         CURSOR_VALIDATED_QUERIES.with(|cache| {
-            let mut set = cache.borrow_mut();
-            if set.len() >= 2048 {
-                set.clear();
+            let mut map = cache.borrow_mut();
+            if map.len() >= 2048 {
+                map.clear();
             }
-            set.insert(key);
+            map.insert(key, q.clone());
         });
         Ok(())
     }
@@ -1156,6 +1163,8 @@ struct LazyJoinSoa<'a> {
     source: RowSource,
     pos: usize,
     left_join: bool,
+    emitted: usize,
+    max_expansion: usize,
     /// When set, filter `orders.total > min` without row maps.
     total_gt: Option<f64>,
     orders_id: &'a [Arc<str>],
@@ -2854,6 +2863,13 @@ impl<'a> LazyJoinSoa<'a> {
 #[inline]
 fn next_lazy_join_soa(join: &mut LazyJoinSoa<'_>) -> Option<Result<Row, Error>> {
     let (idx, ui) = join.pop_pair()?;
+    join.emitted += 1;
+    if join.emitted > join.max_expansion {
+        return Some(Err(Error::runtime(format!(
+            "Cartesian join expansion {} exceeds max_join_expansion quota {}",
+            join.emitted, join.max_expansion
+        ))));
+    }
     let total = join.total_cell_at(idx);
     // SAFETY: `idx < orders_id.len()` and `ui < users_email.len()` (when `!= UNMATCHED_USER_IDX`)
     // were validated when filling `buf_idx` / `buf_ui`.
@@ -2875,6 +2891,13 @@ fn next_lazy_join_soa(join: &mut LazyJoinSoa<'_>) -> Option<Result<Row, Error>> 
 #[inline]
 fn next_lazy_join_soa_projected(join: &mut LazyJoinSoa<'_>) -> Option<Result<ProjectedRow, Error>> {
     let (idx, ui) = join.pop_pair()?;
+    join.emitted += 1;
+    if join.emitted > join.max_expansion {
+        return Some(Err(Error::runtime(format!(
+            "Cartesian join expansion {} exceeds max_join_expansion quota {}",
+            join.emitted, join.max_expansion
+        ))));
+    }
     let total = join.total_cell_at(idx);
     // SAFETY: `idx < orders_id.len()` and `ui < users_email.len()` (when `!= UNMATCHED_USER_IDX`)
     // were validated when filling `buf_idx` / `buf_ui`.
@@ -3029,6 +3052,8 @@ fn try_lazy_join_soa<'a>(db: &CursorDb<'a>, q: &Query) -> Result<Option<LazyJoin
         source,
         pos: 0,
         left_join,
+        emitted: 0,
+        max_expansion: db.inner().quotas.max_join_expansion,
         total_gt,
         orders_id,
         orders_uid,
@@ -3258,6 +3283,15 @@ fn try_gpu_stream(db: &CursorDb<'_>, query: &Query) -> Option<GpuStreamCursor> {
                 collection: right,
                 on,
             } => {
+                if !query.ignore_filter
+                    && db
+                        .inner()
+                        .catalog
+                        .collection(right)
+                        .is_some_and(|c| c.filter.is_some())
+                {
+                    return None;
+                }
                 project = None;
                 let to_field = db
                     .inner()

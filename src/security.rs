@@ -241,28 +241,59 @@ impl CapabilityPolicy {
     /// and `per_collection` entries are merged — a collection present in both policies keeps
     /// only the capabilities granted by both (bitwise AND via [`CollectionCapability::intersection`]).
     pub fn intersect(&self, other: &Self) -> Self {
-        let mut per_collection: FxHashMap<String, CollectionCapability> =
-            FxHashMap::with_capacity_and_hasher(
-                self.per_collection.len().max(other.per_collection.len()),
-                Default::default(),
-            );
-        for (col, cap) in &self.per_collection {
-            per_collection.insert(col.clone(), *cap);
-        }
-        for (col, cap) in &other.per_collection {
-            per_collection
-                .entry(col.clone())
-                .and_modify(|existing| *existing = existing.intersection(*cap))
-                .or_insert(*cap);
-        }
+        let per_collection: FxHashMap<String, CollectionCapability> =
+            if self.per_collection.is_empty() {
+                other.per_collection.clone()
+            } else if other.per_collection.is_empty() {
+                self.per_collection.clone()
+            } else {
+                let mut merged = FxHashMap::with_capacity_and_hasher(
+                    self.per_collection.len().max(other.per_collection.len()),
+                    Default::default(),
+                );
+                for k in self
+                    .per_collection
+                    .keys()
+                    .chain(other.per_collection.keys())
+                {
+                    if merged.contains_key(k) {
+                        continue;
+                    }
+                    let cap_a = self
+                        .per_collection
+                        .get(k)
+                        .copied()
+                        .unwrap_or_else(CollectionCapability::none);
+                    let cap_b = other
+                        .per_collection
+                        .get(k)
+                        .copied()
+                        .unwrap_or_else(CollectionCapability::none);
+                    merged.insert(k.clone(), cap_a.intersection(cap_b));
+                }
+                merged
+            };
+        let allowed_import_root = match (&self.allowed_import_root, &other.allowed_import_root) {
+            (None, r) | (r, None) => r.clone(),
+            (Some(a), Some(b)) => {
+                let norm_a = a.canonicalize().unwrap_or_else(|_| a.clone());
+                let norm_b = b.canonicalize().unwrap_or_else(|_| b.clone());
+                if norm_a.starts_with(&norm_b) {
+                    Some(a.clone())
+                } else if norm_b.starts_with(&norm_a) {
+                    Some(b.clone())
+                } else {
+                    // Disjoint sandbox roots intersect to an unreachable sentinel so
+                    // `validate_sandboxed_path` rejects every import/export path.
+                    Some(PathBuf::from("\0__disjoint_import_root__"))
+                }
+            }
+        };
         Self {
             read_only: self.read_only || other.read_only,
             deny_unsafe_ops: self.deny_unsafe_ops || other.deny_unsafe_ops,
             allow_network_models: self.allow_network_models && other.allow_network_models,
-            allowed_import_root: self
-                .allowed_import_root
-                .clone()
-                .or_else(|| other.allowed_import_root.clone()),
+            allowed_import_root,
             per_collection,
         }
     }
@@ -389,9 +420,9 @@ impl CapabilityPolicy {
             )
             .with_operation("load_extension")),
             ExtensionTrustBoundary::Untrusted => {
-                if self.deny_unsafe_ops {
+                if self.deny_unsafe_ops || self.read_only {
                     Err(Error::permission_denied(
-                        "permission denied: untrusted extension blocked by `deny_unsafe_ops` boundary",
+                        "permission denied: untrusted extension blocked by capability policy",
                     )
                     .with_operation("load_extension"))
                 } else {
@@ -453,26 +484,30 @@ impl CapabilityPolicy {
             | Stmt::Restore { .. }
             | Stmt::Pin { .. }
             | Stmt::Unpin { .. }
-            | Stmt::IdbPull { .. }
-            | Stmt::IdbPush => self.check_stmt_allowed("query", None),
+            | Stmt::IdbPush => self.check_stmt_allowed("ddl", None),
+            Stmt::IdbPull { .. } => self.check_stmt_allowed("export_wal", None),
         }
     }
 
     fn check_query_allowed(&self, q: &crate::ast::Query) -> Result<(), Error> {
         use crate::ast::{Source, Step};
         let src_col = match &q.source {
-            Source::Collection(c) | Source::Page(c) => Some(c.as_str()),
+            Source::Collection(c) => Some(c.as_str()),
+            Source::Page(_) => Some("docs"),
             Source::Catalog => None,
         };
+        // Even `explain` runs `exec_query` and returns rows, so it must pass `query` + `per_collection`.
+        self.check_stmt_allowed("query", src_col)?;
         if q.explain.is_some() {
             self.check_stmt_allowed("explain", src_col)?;
-        } else {
-            self.check_stmt_allowed("query", src_col)?;
         }
         for step in &q.steps {
             match step {
                 Step::Join { collection, .. } => {
                     self.check_stmt_allowed("query", Some(collection.as_str()))?;
+                }
+                Step::Hop { .. } | Step::Match { .. } => {
+                    self.check_stmt_allowed("query", Some("docs"))?;
                 }
                 Step::Union(rhs) => {
                     self.check_query_allowed(rhs)?;

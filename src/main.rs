@@ -1882,7 +1882,12 @@ fn cmd_serve(args: &[String], data: Option<PathBuf>, follower: bool) -> ExitCode
                     return ExitCode::from(2);
                 }
                 match role_name.parse::<lin::ServerRole>() {
-                    Ok(role) => token_roles.push((role_token.to_string(), role)),
+                    Ok(role) => {
+                        eprintln!(
+                            "warning: passing role token via `--role-token` exposes it in process argv; prefer LIN_ROLE_TOKENS or a token file"
+                        );
+                        token_roles.push((role_token.to_string(), role));
+                    }
                     Err(e) => {
                         eprintln!("invalid --role-token `{v}`: {e}");
                         return ExitCode::from(2);

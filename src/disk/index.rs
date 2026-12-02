@@ -667,8 +667,15 @@ impl MmapBm25Index {
 
     #[inline]
     pub fn doc_len(&self, doc_idx: u32) -> u32 {
+        if doc_idx >= self.doc_count {
+            return 0;
+        }
         let off = self.doc_lens_off + (doc_idx as usize) * 4;
-        u32::from_le_bytes(self.mmap[off..off + 4].try_into().unwrap_or([0; 4]))
+        self.mmap
+            .get(off..off + 4)
+            .and_then(|s| s.try_into().ok())
+            .map(u32::from_le_bytes)
+            .unwrap_or(0)
     }
 
     /// Zero-copy `&str` slice into the `mmap` `doc_id` table for `doc_idx`!

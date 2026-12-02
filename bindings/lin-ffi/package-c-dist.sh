@@ -63,6 +63,7 @@ rm -rf "${STAGE_DIR}"
 mkdir -p "${STAGE_DIR}/include" "${STAGE_DIR}/lib/pkgconfig"
 
 cp "${SCRIPT_DIR}/include/lin.h" "${STAGE_DIR}/include/lin.h"
+cp "${SCRIPT_DIR}/../../LICENSE" "${STAGE_DIR}/LICENSE"
 
 COPIED_LIBS=0
 for cand in \
@@ -95,9 +96,9 @@ cp "${STAGE_DIR}/lib/pkgconfig/lin.pc" "${STAGE_DIR}/lin.pc"
 (
   cd "${STAGE_DIR}"
   if command -v shasum >/dev/null 2>&1; then
-    find include lib lin.pc -type f | LC_ALL=C sort | xargs shasum -a 256 > SHA256SUMS
+    find include lib lin.pc LICENSE -type f | LC_ALL=C sort | xargs shasum -a 256 > SHA256SUMS
   else
-    find include lib lin.pc -type f | LC_ALL=C sort | xargs sha256sum > SHA256SUMS
+    find include lib lin.pc LICENSE -type f | LC_ALL=C sort | xargs sha256sum > SHA256SUMS
   fi
 )
 

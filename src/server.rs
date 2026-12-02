@@ -1524,10 +1524,9 @@ fn handle_client_connection(stream: &mut NetStream, state: &Arc<ServerState>) {
             Ok(ReadFrameStatus::Frame(op)) => op,
             Err(_) => break,
         };
-        first_frame_deadline = None;
 
         begin_frame_buf(&mut write_buf, op);
-        if let Err((code, msg)) = dispatch_rpc(
+        let rpc_res = dispatch_rpc(
             op,
             &read_buf,
             state,
@@ -1535,11 +1534,17 @@ fn handle_client_connection(stream: &mut NetStream, state: &Arc<ServerState>) {
             &mut conn_wg,
             &mut ack_chan,
             &mut write_buf,
-        ) && write_err_into_frame(&mut write_buf, op, code, &msg).is_err()
+        );
+        let unauthed_close = matches!(rpc_res, Err((ERR_UNAUTHORIZED, _))) && !session.authed;
+        if let Err((code, msg)) = rpc_res
+            && write_err_into_frame(&mut write_buf, op, code, &msg).is_err()
         {
             break;
         }
-        if finish_and_write_frame(stream, &mut write_buf).is_err() {
+        if session.authed {
+            first_frame_deadline = None;
+        }
+        if finish_and_write_frame(stream, &mut write_buf).is_err() || unauthed_close {
             break;
         }
     }
@@ -1605,7 +1610,7 @@ fn dispatch_rpc(
                     format!("insert_batch requires an admin token (role {:?})", session.role),
                 ));
             }
-            handle_insert_batch(cur, state, ack_chan, out)
+            handle_insert_batch(cur, state, session, ack_chan, out)
         }
         OP_PARTIAL_SUMMARIZE => {
             handle_partial_summarize(cur, state, conn_wg.as_deref(), session, out)
@@ -1738,6 +1743,12 @@ fn handle_execute(
         .check_stmts_allowed(&stmts)
         .map_err(|e| (ERR_UNAUTHORIZED, e.to_string()))?;
     let is_read_only = !stmts.is_empty() && stmts.iter().all(|s| matches!(s, Stmt::Query(_)));
+    if !is_read_only && matches!(session.role, ServerRole::ReadOnly | ServerRole::Replica) {
+        return Err((
+            ERR_UNAUTHORIZED,
+            format!("non-query statement denied for role {:?}", session.role),
+        ));
+    }
 
     if is_read_only {
         state.ensure_consistency(consistency, t0 + wait_budget)?;
@@ -1801,6 +1812,7 @@ fn encode_execute_ok(
 fn handle_insert_batch(
     mut cur: &[u8],
     state: &Arc<ServerState>,
+    session: &SessionSecurity,
     ack_chan: &mut Option<WriteAckChan>,
     out: &mut Vec<u8>,
 ) -> Result<(), (u8, String)> {
@@ -1811,6 +1823,10 @@ fn handle_insert_batch(
         ));
     }
     let collection = read_str(&mut cur).map_err(|e| (ERR_RUNTIME, e.to_string()))?;
+    session
+        .policy
+        .check_stmt_allowed("insert", Some(&collection))
+        .map_err(|e| (ERR_UNAUTHORIZED, e.to_string()))?;
     let wire_bytes = read_len_bytes(&mut cur).map_err(|e| (ERR_RUNTIME, e.to_string()))?;
     let batch =
         RecordBatch::from_wire_bytes(wire_bytes).map_err(|e| (ERR_RUNTIME, e.to_string()))?;

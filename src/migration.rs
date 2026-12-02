@@ -1179,11 +1179,17 @@ fn sync_store_extras_from_catalog(db: &mut Db) {
             None => true,
             Some(base_col) => {
                 base_col.append_only != col.append_only
+                    || base_col.schema_mode != col.schema_mode
                     || base_col.fields.len() != col.fields.len()
-                    || col
-                        .fields
-                        .iter()
-                        .any(|(f, info)| base_col.fields.get(f).map(|b| b.ty) != Some(info.ty))
+                    || col.fields.iter().any(|(f, info)| {
+                        base_col.fields.get(f).is_none_or(|b| {
+                            b.ty != info.ty
+                                || b.nullability != info.nullability
+                                || b.union != info.union
+                                || b.fts != info.fts
+                                || b.unique != info.unique
+                        })
+                    })
             }
         };
         if needs_extra {
@@ -1191,12 +1197,10 @@ fn sync_store_extras_from_catalog(db: &mut Db) {
                 .fields
                 .iter()
                 .map(|(fname, finfo)| {
-                    let tstr = if finfo.ty == Type::Vec {
-                        format!("vec@{}", db.catalog.embed_id)
-                    } else {
-                        finfo.ty.name().to_string()
-                    };
-                    (fname.clone(), tstr)
+                    (
+                        fname.clone(),
+                        crate::catalog::field_info_to_snap_str(finfo, &db.catalog.embed_id),
+                    )
                 })
                 .collect();
             if is_builtin {
@@ -1246,6 +1250,25 @@ pub fn apply_migration(
     plan: &[MigrationPlan],
     on_progress: &mut dyn FnMut(usize, usize),
 ) -> Result<MigrationReceipt, Error> {
+    if let Some(policy) = db.capability_policy() {
+        if plan.is_empty() {
+            policy.check_stmt_allowed("ddl", None)?;
+        }
+        for step in plan {
+            match step {
+                MigrationPlan::AddFieldWithDefault { collection, .. }
+                | MigrationPlan::DropFieldChecked { collection, .. }
+                | MigrationPlan::RenameField { collection, .. }
+                | MigrationPlan::ConvertFieldType { collection, .. } => {
+                    policy.check_stmt_allowed("ddl", Some(collection.as_str()))?;
+                }
+                MigrationPlan::RenameCollection { from, to } => {
+                    policy.check_stmt_allowed("ddl", Some(from.as_str()))?;
+                    policy.check_stmt_allowed("ddl", Some(to.as_str()))?;
+                }
+            }
+        }
+    }
     if db.is_follower() || db.is_read_only() {
         return Err(Error::permission_denied(
             "migrations cannot run on a read-only or follower database",

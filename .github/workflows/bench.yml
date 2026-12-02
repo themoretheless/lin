@@ -24,9 +24,6 @@ jobs:
         with:
           toolchain: "1.96.0"
 
-      - name: Pull latest airbug release
-        run: cargo update "https://github.com/themoretheless/airbug"
-
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
 
@@ -34,7 +31,7 @@ jobs:
         run: |
           set -euo pipefail
           rm -rf .airbug-bench/ci
-          cargo bench --bench compare -- \
+          cargo bench --locked --bench compare -- \
             --profile quick \
             --exclude 'compare/durable*' \
             --exclude 'compare/cold*' \
@@ -59,7 +56,7 @@ jobs:
           # exit 2 = required peer loss/missing or compatible-platform >3x legacy limit
       - name: Run fresh-fixture mutation benches
         run: |
-          cargo bench --bench compare -- \
+          cargo bench --locked --bench compare -- \
             --filter 1row \
             --samples 8 --warmup-ms 0 --max-iterations 1 \
             --output .airbug-bench/ci-mutations \

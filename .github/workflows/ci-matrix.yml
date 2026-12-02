@@ -98,10 +98,7 @@ jobs:
         # command's status, which let failing suites pass this step.
         shell: bash
         run: |
-          cargo test --locked --lib
-          cargo test --locked --test lang --test exec --test query --test persist
-          cargo test --locked --test differential_shrinking_qualification --test packaging_ci_qualification
-          cargo test --locked --test cli_path_qualification --test cold_reader_qualification --test remote_network_failure_qualification
+          cargo test --locked --lib --bins --tests
       - name: Verify skipped tests and fixture/process hygiene
         shell: bash
         run: |

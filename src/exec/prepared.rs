@@ -317,10 +317,11 @@ impl Prepared {
         self.run_read(db)?.scalar()
     }
 
-    /// True when the database catalog hash has evolved since this statement was prepared (`LIN-1459`).
+    /// True when the database runtime catalog hash (including session FKs/guards) has evolved
+    /// since this statement was prepared (`LIN-1459`, `A-10`).
     #[inline]
     pub fn is_stale_for(&self, db: &Db) -> bool {
-        self.catalog_hash != db.catalog.hash_u64()
+        self.catalog_hash != db.catalog.runtime_hash_u64()
     }
 
     /// Inspect statement read/write classification, target collection, output columns, and catalog hash (`LIN-1444`, `LIN-1459`).
@@ -434,9 +435,11 @@ impl PreparedNamed {
         &self.param_names
     }
 
+    /// True when the runtime catalog hash (including session FKs/guards) has evolved since this
+    /// named template was prepared (`LIN-1459`, `A-10`).
     #[inline]
     pub fn is_stale_for(&self, db: &Db) -> bool {
-        self.catalog_hash != db.catalog.hash_u64()
+        self.catalog_hash != db.catalog.runtime_hash_u64()
     }
 
     /// Validate all bound `params` (checking missing, unused, and type/nullability mismatches)
@@ -530,7 +533,7 @@ impl BoundNamed {
     }
 
     pub fn run(&self, db: &mut Db) -> Result<super::Handle, Error> {
-        if self.catalog_hash != db.catalog.hash_u64() {
+        if self.catalog_hash != db.catalog.runtime_hash_u64() {
             crate::check::check_program(&self.stmts, &db.catalog)?;
         }
         db.run_bound_stmts(
@@ -550,14 +553,14 @@ impl BoundNamed {
                     .with_code(crate::error::ErrorCode::PermissionDenied),
             );
         }
-        if self.catalog_hash != db.as_db().catalog.hash_u64() {
+        if self.catalog_hash != db.as_db().catalog.runtime_hash_u64() {
             crate::check::check_program(&self.stmts, &db.as_db().catalog)?;
         }
         db.as_db().run_bound_stmts_readonly(&self.stmts, &self.plan)
     }
 
     pub fn execute(&self, db: &mut Db) -> Result<Done, Error> {
-        if self.catalog_hash != db.catalog.hash_u64() {
+        if self.catalog_hash != db.catalog.runtime_hash_u64() {
             crate::check::check_program(&self.stmts, &db.catalog)?;
         }
         Ok(db
@@ -1496,7 +1499,7 @@ impl Db {
             schema_fast_eligible,
             has_unique_idx,
             wing_idx_kind,
-            prepared_cat_hash: catalog.hash_u64(),
+            prepared_cat_hash: catalog.runtime_hash_u64(),
             prepared_indexes_len: store.indexes.len(),
             prepared_docs_epoch: store.docs_epoch,
             prepared_rewrite_epoch: store.collections.rewrite_epoch(),

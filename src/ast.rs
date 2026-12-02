@@ -949,29 +949,36 @@ impl TypeExpr {
         }
     }
 
-    /// Reconstruct a [`TypeExpr`] from a `Pack::SchemaCol` / `ColSnap` type string.
+    /// Reconstruct a [`TypeExpr`] from a `Pack::SchemaCol` / `ColSnap` type string iteratively.
     pub fn from_schema_snap_str(raw: &str) -> Self {
-        let s = raw.trim();
-        if let Some(base) = s.strip_suffix('!') {
-            return TypeExpr::Annotated {
-                inner: Box::new(Self::from_schema_snap_str(base)),
-                nullable: false,
-            };
+        let mut s = raw.trim();
+        let mut suffixes: smallvec::SmallVec<[bool; 8]> = smallvec::SmallVec::new();
+        loop {
+            if let Some(base) = s.strip_suffix('!') {
+                suffixes.push(false);
+                s = base.trim();
+            } else if let Some(base) = s.strip_suffix('?') {
+                suffixes.push(true);
+                s = base.trim();
+            } else {
+                break;
+            }
         }
-        if let Some(base) = s.strip_suffix('?') {
-            return TypeExpr::Annotated {
-                inner: Box::new(Self::from_schema_snap_str(base)),
-                nullable: true,
-            };
-        }
-        if s.starts_with("vec@") {
-            return TypeExpr::Named("vec".to_string());
-        }
-        if s.contains('|') {
+        let mut expr = if s.starts_with("vec@") {
+            TypeExpr::Named("vec".to_string())
+        } else if s.contains('|') {
             let parts: Vec<String> = s.split('|').map(|p| p.trim().to_string()).collect();
-            return TypeExpr::Union(parts);
+            TypeExpr::Union(parts)
+        } else {
+            TypeExpr::Named(s.to_string())
+        };
+        for &nullable in suffixes.iter().rev() {
+            expr = TypeExpr::Annotated {
+                inner: Box::new(expr),
+                nullable,
+            };
         }
-        TypeExpr::Named(s.to_string())
+        expr
     }
 }
 
@@ -1123,6 +1130,25 @@ impl Step {
                     bytes += g.alias.len() + g.source_field().estimate_bytes();
                 }
             }
+            Step::Window {
+                field,
+                by,
+                order,
+                as_field,
+                ..
+            } => {
+                if let Some(f) = field {
+                    bytes += f.estimate_bytes();
+                }
+                for b in by {
+                    bytes += b.estimate_bytes();
+                }
+                for w in order {
+                    bytes += w.field.estimate_bytes();
+                }
+                bytes += as_field.len();
+            }
+            Step::Union(q) => bytes += q.estimate_bytes(),
             Step::Search { query, .. } => bytes += query.len(),
             _ => {}
         }

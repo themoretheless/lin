@@ -1722,6 +1722,13 @@ impl ShardRouter {
             self.shards.len(),
             self.config.strategy,
         );
+        if target_shards.len() > 1
+            && q.steps
+                .iter()
+                .any(|s| matches!(s, Step::Search { .. }))
+        {
+            return Ok(None);
+        }
 
         let has_explicit_take = post.iter().any(|s| matches!(s, Step::Take { .. }));
         let mut total_skip: i64 = 0;

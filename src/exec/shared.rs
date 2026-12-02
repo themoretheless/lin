@@ -117,6 +117,15 @@ impl WalSyncGroup {
     }
 
     /// Mark all writes up to `written_seq` as already durable (e.g. after a full checkpoint).
+    pub(crate) fn mark_sync_failed(&self, reason: impl Into<String>) {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let lo = g.synced_seq;
+        let hi = g.written_seq.max(lo.saturating_add(1));
+        g.needs_recovery = true;
+        g.last_error = Some((lo, hi, Error::runtime(reason.into())));
+        self.cv.notify_all();
+    }
+
     pub(crate) fn note_checkpointed(&self) {
         let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
         g.synced_seq = g.written_seq;
@@ -426,6 +435,11 @@ pub(crate) fn defer_db_write_op<T>(
     let will_auto_ckpt = persist_will_auto_ckpt(db);
     if will_auto_ckpt {
         sync_group.wait_idle();
+        if sync_group.needs_recovery()
+            && let Err(e) = recover_wal_after_sync_failure(db, sync_group)
+        {
+            return (Err(e), None);
+        }
     }
     let defer_sync = !will_auto_ckpt
         && db.persist.as_mut().is_some_and(|p| {
@@ -440,6 +454,7 @@ pub(crate) fn defer_db_write_op<T>(
     if defer_sync && let Some(p) = db.persist.as_mut() {
         p.sync = SyncMode::Full;
     }
+    let mut fallback_sync_err: Option<Error> = None;
     let pending = match (&out, defer_sync, db.persist.as_ref()) {
         (Ok(_), true, Some(p)) if db.store.r#gen > prev_gen || p.log_bytes != prev_log_bytes => {
             if p.log_bytes == 0 {
@@ -453,12 +468,12 @@ pub(crate) fn defer_db_write_op<T>(
                     }
                     Err(_) => {
                         if let Err(e) = crate::persist::durable_sync(&p.log) {
-                            return (
-                                Err(Error::runtime(format!("group commit sync failed: {e}"))),
-                                None,
-                            );
+                            sync_group.mark_sync_failed(format!("group commit sync failed: {e}"));
+                            fallback_sync_err =
+                                Some(Error::runtime(format!("group commit sync failed: {e}")));
+                        } else {
+                            sync_group.note_checkpointed();
                         }
-                        sync_group.note_checkpointed();
                         None
                     }
                 }
@@ -470,6 +485,10 @@ pub(crate) fn defer_db_write_op<T>(
         }
         _ => None,
     };
+    if let Some(err) = fallback_sync_err {
+        let _ = recover_wal_after_sync_failure(db, sync_group);
+        return (Err(err), None);
+    }
     (out, pending)
 }
 
@@ -484,6 +503,9 @@ pub(crate) fn recover_wal_after_sync_failure(
     let Some(dir) = db.persist.as_ref().map(|p| p.dir.clone()) else {
         return Ok(());
     };
+    let saved_schema_mode = db.catalog.schema_mode;
+    let saved_fks = db.catalog.fks.clone();
+    let saved_guards = db.catalog.guards.clone();
     let need_rollback = db
         .persist
         .as_ref()
@@ -541,7 +563,26 @@ pub(crate) fn recover_wal_after_sync_failure(
         p.wal_index = wal_index;
     }
     let mut live_cat = base_cat;
+    live_cat.schema_mode = saved_schema_mode;
+    for fk in saved_fks {
+        if !live_cat.fks.iter().any(|existing| {
+            existing.from_col == fk.from_col
+                && existing.from_field == fk.from_field
+                && existing.to_col == fk.to_col
+                && existing.to_field == fk.to_field
+        }) {
+            live_cat.fks.push(fk);
+        }
+    }
+    for g in saved_guards {
+        if !live_cat.guards.iter().any(|existing| {
+            existing.collection == g.collection && existing.field == g.field && existing.pred == g.pred
+        }) {
+            live_cat.guards.push(g);
+        }
+    }
     restored.merge_extras_into(&mut live_cat);
+    live_cat.refresh_hash();
     restored.ensure_fts(&live_cat);
     db.store = restored;
     db.catalog = live_cat;
@@ -658,6 +699,13 @@ impl SharedDb {
     pub fn close(&self) -> Result<(), Error> {
         let mut db = self.lock_db()?;
         self.inner.sync_group.wait_idle();
+        if self.inner.sync_group.needs_recovery() {
+            recover_wal_after_sync_failure(&mut db, &self.inner.sync_group)?;
+            self.inner.db_gen.store(db.store.r#gen, Ordering::Release);
+            if let Ok(mut wg) = self.inner.cached_reader.write() {
+                *wg = None;
+            }
+        }
         db.close()?;
         self.inner.db_gen.store(db.store.r#gen, Ordering::Release);
         self.inner.sync_group.note_checkpointed();
@@ -778,11 +826,37 @@ impl SharedTransaction<'_> {
         let Some(mut guard) = self.guard.take() else {
             return Ok(());
         };
+        if self.shared.inner.sync_group.needs_recovery() {
+            recover_wal_after_sync_failure(&mut guard, &self.shared.inner.sync_group)?;
+            self.shared
+                .inner
+                .db_gen
+                .store(guard.store.r#gen, Ordering::Release);
+            if let Ok(mut wg) = self.shared.inner.cached_reader.write() {
+                *wg = None;
+            }
+            return Err(Error::runtime(
+                "previous WAL sync failed; transaction rolled back and recovered",
+            ));
+        }
         let had_packs = !self.packs.is_empty();
         let prev_log_bytes = guard.persist.as_ref().map(|p| p.log_bytes).unwrap_or(0);
         let will_auto_ckpt = had_packs && persist_will_auto_ckpt(&guard);
         if will_auto_ckpt {
             self.shared.inner.sync_group.wait_idle();
+            if self.shared.inner.sync_group.needs_recovery() {
+                recover_wal_after_sync_failure(&mut guard, &self.shared.inner.sync_group)?;
+                self.shared
+                    .inner
+                    .db_gen
+                    .store(guard.store.r#gen, Ordering::Release);
+                if let Ok(mut wg) = self.shared.inner.cached_reader.write() {
+                    *wg = None;
+                }
+                return Err(Error::runtime(
+                    "previous WAL sync failed; transaction rolled back and recovered",
+                ));
+            }
         }
         let defer_sync = had_packs
             && !will_auto_ckpt
@@ -794,6 +868,16 @@ impl SharedTransaction<'_> {
                     false
                 }
             });
+        let pre_cloned_log = if defer_sync {
+            guard
+                .persist
+                .as_ref()
+                .map(|p| p.log.try_clone())
+                .transpose()
+                .map_err(crate::persist::io_err)?
+        } else {
+            None
+        };
 
         let tmp = self.take_into_tx(&mut guard);
         let commit_res = tmp.commit();
@@ -812,7 +896,8 @@ impl SharedTransaction<'_> {
                     self.shared.inner.sync_group.note_checkpointed();
                     None
                 } else {
-                    let f = p.log.try_clone().map_err(crate::persist::io_err)?;
+                    let f = pre_cloned_log
+                        .expect("pre_cloned_log must be present when defer_sync is true");
                     let seq = self.shared.inner.sync_group.note_unsynced_write(p.log_bytes);
                     Some((seq, f))
                 }

@@ -193,7 +193,7 @@ impl StoreDiskTier {
     #[inline]
     pub(crate) fn engine_mut(&mut self) -> &mut crate::disk::DiskEngine {
         if Arc::strong_count(&self.engine) != 1 {
-            self.engine = Arc::new(self.engine.snapshot_view());
+            self.engine = Arc::new(self.engine.fork_for_writer());
         }
         Arc::get_mut(&mut self.engine).expect("unique DiskEngine Arc")
     }

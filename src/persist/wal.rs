@@ -176,13 +176,23 @@ pub fn acquire_fence_exclusive(dir: &Path) -> Result<File, Error> {
         .write(true)
         .open(&fp)
         .map_err(io_err)?;
-    // Blocking exclusive — checkpoint waits for open_read holders.
+    // Non-blocking retry fence — wait briefly for open_read holders, then fail instead of hanging.
     #[cfg(unix)]
     {
-        use std::os::unix::io::AsRawFd;
-        let rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) };
-        if rc != 0 {
-            return Err(io_err(std::io::Error::last_os_error()));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match flock_nb(&f, true) {
+                Ok(()) => break,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(Error::runtime(
+                            "persist: timed out waiting for reader lock before checkpoint",
+                        ));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(e) => return Err(io_err(e)),
+            }
         }
     }
     Ok(f)
@@ -1115,14 +1125,7 @@ pub(super) fn read_one_reader<R: Read>(
         }
         let len = u32::from_le_bytes(len_buf);
         if len > MAX_RECORD {
-            // Torn tail after a crash can decode to an absurd length; if the
-            // record cannot possibly fit in the remaining file, it is a
-            // truncated tail, not mid-log corruption.
-            return if u64::from(len) > file_len.saturating_sub(pos + 8) {
-                ReadOne::Truncated
-            } else {
-                ReadOne::Corrupt
-            };
+            return ReadOne::Corrupt;
         }
         if len == 0 {
             return match remaining_bytes_all_zero(log) {

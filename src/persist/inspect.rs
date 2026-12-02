@@ -395,18 +395,23 @@ fn inspect_wal_slice(full_bytes: &[u8], start_offset: u64) -> (WalInspectionRepo
             }
             let len = u32::from_le_bytes(full_bytes[pos + 4..pos + 8].try_into().unwrap());
             let remaining_after_hdr = (total_len - (pos + 8)) as u64;
-            if len == 0 || len > MAX_RECORD {
-                let is_trunc = len == 0 || u64::from(len) > remaining_after_hdr;
+            if len > MAX_RECORD {
                 damaged_offset = Some(off_u64);
-                damaged_reason = Some(if len == 0 {
-                    format!("truncated/zero frame length (0) at byte offset {off_u64}")
-                } else {
-                    format!(
-                        "frame length {len} exceeds MAX_RECORD ({MAX_RECORD}) at byte offset {off_u64}"
-                    )
-                });
+                damaged_reason = Some(format!(
+                    "frame length {len} exceeds MAX_RECORD ({MAX_RECORD}) at byte offset {off_u64}"
+                ));
                 failed_frame_hexdump = Some(format_hexdump_window(full_bytes, off_u64));
-                damage_class = Some(if is_trunc {
+                damage_class = Some(DamageClass::Corrupt);
+                break;
+            }
+            if len == 0 {
+                let tail_zero = full_bytes[pos + 8..].iter().all(|&b| b == 0);
+                damaged_offset = Some(off_u64);
+                damaged_reason = Some(format!(
+                    "truncated/zero frame length (0) at byte offset {off_u64}"
+                ));
+                failed_frame_hexdump = Some(format_hexdump_window(full_bytes, off_u64));
+                damage_class = Some(if tail_zero {
                     DamageClass::Truncated
                 } else {
                     DamageClass::Corrupt

@@ -260,9 +260,24 @@ impl FsObjectStore {
 impl ColdObjectStore for FsObjectStore {
     fn put(&self, key: &str, bytes: &[u8]) -> Result<(), Error> {
         let dst = self.key_to_path(key)?;
+        self.check_leaf_no_symlink(&dst)?;
         let parent = dst
             .parent()
             .ok_or_else(|| Error::runtime("missing object parent path"))?;
+        let mut check_cur = Some(parent);
+        while let Some(cur) = check_cur {
+            if let Ok(meta) = fs::symlink_metadata(cur) {
+                if meta.file_type().is_symlink() {
+                    return Err(Error::runtime("symlink not allowed in object store path"));
+                }
+                self.ensure_within_root(cur)?;
+                break;
+            }
+            if cur == self.root {
+                break;
+            }
+            check_cur = cur.parent();
+        }
         fs::create_dir_all(parent).map_err(io_err)?;
         self.ensure_within_root(parent)?;
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -966,10 +981,17 @@ impl ColdObjectStore for S3HttpObjectStore {
                 }
             }
             if page.is_truncated {
-                token = page.next_token;
-                if token.is_none() {
-                    break;
+                let Some(next) = page.next_token.filter(|t| !t.is_empty()) else {
+                    return Err(Error::runtime(
+                        "S3 LIST returned IsTruncated=true without NextContinuationToken",
+                    ));
+                };
+                if token.as_ref() == Some(&next) {
+                    return Err(Error::runtime(
+                        "S3 LIST pagination stalled on repeated NextContinuationToken",
+                    ));
                 }
+                token = Some(next);
             } else {
                 break;
             }
@@ -2071,8 +2093,13 @@ impl DiskEngine {
     pub(crate) fn export_cold_bootstrap_parts(
         &self,
     ) -> Result<(Vec<u8>, Vec<u8>, Vec<(u64, Vec<u8>)>), Error> {
-        let manifest_json = serde_json::to_vec_pretty(&self.manifest).map_err(io_err)?;
         let tombstones_raw = rmp_serde::to_vec(&self.tombstones).map_err(io_err)?;
+        let mut stamped = self.manifest.clone();
+        stamped.tombstones_crc = Some((
+            tombstones_raw.len() as u64,
+            crate::crc::hardware_crc32c(&tombstones_raw),
+        ));
+        let manifest_json = serde_json::to_vec_pretty(&stamped).map_err(io_err)?;
         let mut segs = Vec::with_capacity(self.manifest.segments.len());
         for meta in &self.manifest.segments {
             let seg_dir = self

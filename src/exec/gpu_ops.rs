@@ -113,7 +113,7 @@ impl Db {
                 let right = value_cell(value, now);
                 if let Some(needle) = right.text() {
                     if !matches!(op, CmpOp::Eq | CmpOp::Ne) {
-                        return Ok(Some(vec![false; rows.len()]));
+                        return Ok(None);
                     }
                     let texts = collect_field_texts(rows, field);
                     return Ok(Some(gpu.text_mask(
@@ -153,9 +153,16 @@ impl Db {
 #[cfg(feature = "gpu")]
 fn gpu_supported_pred(pred: &Pred) -> bool {
     match pred {
-        Pred::And(a, b) | Pred::Or(a, b) => gpu_supported_pred(a) || gpu_supported_pred(b),
+        Pred::And(a, b) | Pred::Or(a, b) => gpu_supported_pred(a) && gpu_supported_pred(b),
         Pred::Not(_) | Pred::IsNull { .. } | Pred::In { .. } => false,
-        Pred::Cmp { .. } | Pred::Has { .. } | Pred::Contains { .. } => true,
+        Pred::Cmp { op, value, .. } => {
+            if matches!(value, crate::ast::Value::String(_)) {
+                matches!(op, CmpOp::Eq | CmpOp::Ne)
+            } else {
+                true
+            }
+        }
+        Pred::Has { .. } | Pred::Contains { .. } => true,
         Pred::Regex { .. } => true,
     }
 }

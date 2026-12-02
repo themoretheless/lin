@@ -372,7 +372,11 @@ impl Queryable {
     pub fn filter(mut self, pred: impl FilterArg) -> Self {
         match pred.into_pred() {
             Ok(pred) => self.query.steps.push(Step::Filter(pred)),
-            Err(e) => self.filter_err = Some(e),
+            Err(e) => {
+                if self.filter_err.is_none() {
+                    self.filter_err = Some(e);
+                }
+            }
         }
         self
     }

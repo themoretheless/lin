@@ -413,11 +413,20 @@ impl Db {
         )
     }
 
+    #[inline]
+    fn row_passes_col_filter(&self, collection: &str, row: &Row, now: i64) -> bool {
+        self.catalog
+            .collection(collection)
+            .and_then(|c| c.filter.as_ref())
+            .is_none_or(|pred| crate::eval::eval_pred(pred, row, now))
+    }
+
     fn materialize_hop_keys<'a>(
         &self,
         primary: &str,
         reached: impl Iterator<Item = &'a str>,
     ) -> Result<Vec<Row>, Error> {
+        let now = crate::store::now_ms();
         let mut out = Vec::new();
         let docs_cold = self.store.is_disk_backed("docs");
         let primary_cold = self.store.is_disk_backed(primary);
@@ -430,14 +439,15 @@ impl Db {
                 } else {
                     self.store.find_doc_key(key).cloned()
                 };
-                let row = match row {
+                let row = match row.filter(|r| self.row_passes_col_filter("docs", r, now)) {
                     Some(row) => Some(row),
                     None if primary != "docs" => {
-                        if primary_cold {
+                        let cand = if primary_cold {
                             self.store.disk_point_row(primary, "id", key)
                         } else {
                             self.store.get_by_id(primary, key).cloned()
-                        }
+                        };
+                        cand.filter(|r| self.row_passes_col_filter(primary, r, now))
                     }
                     None => None,
                 };
@@ -458,14 +468,23 @@ impl Db {
         };
         let mut prim_id_slot = FieldSlot::new("id");
         for key in reached {
-            if let Some(row) = self.store.find_doc_key(key) {
+            if let Some(row) = self
+                .store
+                .find_doc_key(key)
+                .filter(|r| self.row_passes_col_filter("docs", r, now))
+            {
                 out.push(row.clone());
             } else if primary != "docs" {
-                if let Some(row) = self.store.get_by_id(primary, key) {
+                if let Some(row) = self
+                    .store
+                    .get_by_id(primary, key)
+                    .filter(|r| self.row_passes_col_filter(primary, r, now))
+                {
                     out.push(row.clone());
                 } else if let Some(row) = primary_rows
                     .iter()
                     .find(|r| prim_id_slot.get(r).and_then(Cell::text) == Some(key))
+                    .filter(|r| self.row_passes_col_filter(primary, r, now))
                 {
                     out.push(row.clone());
                 }
@@ -890,46 +909,71 @@ impl Db {
 
     #[cfg(feature = "gpu")]
     pub(super) fn resolve_node_ref(&self, primary: &str, key: &str) -> Option<&Row> {
-        if let Some(row) = self.store.find_doc_key(key) {
+        let now = crate::store::now_ms();
+        if let Some(row) = self
+            .store
+            .find_doc_key(key)
+            .filter(|r| self.row_passes_col_filter("docs", r, now))
+        {
             return Some(row);
         }
         if primary != "docs" {
-            if let Some(row) = self.store.get_by_id(primary, key) {
+            if let Some(row) = self
+                .store
+                .get_by_id(primary, key)
+                .filter(|r| self.row_passes_col_filter(primary, r, now))
+            {
                 return Some(row);
             }
             return self
                 .store
                 .collection(primary)
                 .iter()
-                .find(|r| row_text(r, "id") == Some(key));
+                .find(|r| row_text(r, "id") == Some(key))
+                .filter(|r| self.row_passes_col_filter(primary, r, now));
         }
         None
     }
 
     fn resolve_node_cow(&self, primary: &str, key: &str) -> Option<Cow<'_, Row>> {
+        let now = crate::store::now_ms();
         if self.store.is_disk_backed("docs") {
             if let Some(r) = self
                 .store
                 .disk_point_row("docs", "id", key)
                 .or_else(|| self.store.disk_point_row("docs", "uri", key))
+                .filter(|r| self.row_passes_col_filter("docs", r, now))
             {
                 return Some(Cow::Owned(r));
             }
-        } else if let Some(row) = self.store.find_doc_key(key) {
+        } else if let Some(row) = self
+            .store
+            .find_doc_key(key)
+            .filter(|r| self.row_passes_col_filter("docs", r, now))
+        {
             return Some(Cow::Borrowed(row));
         }
         if primary != "docs" {
             if self.store.is_disk_backed(primary) {
-                if let Some(r) = self.store.disk_point_row(primary, "id", key) {
+                if let Some(r) = self
+                    .store
+                    .disk_point_row(primary, "id", key)
+                    .filter(|r| self.row_passes_col_filter(primary, r, now))
+                {
                     return Some(Cow::Owned(r));
                 }
-            } else if let Some(row) = self.store.get_by_id(primary, key) {
+            } else if let Some(row) = self
+                .store
+                .get_by_id(primary, key)
+                .filter(|r| self.row_passes_col_filter(primary, r, now))
+            {
                 return Some(Cow::Borrowed(row));
             } else if let Some(row) = self
                 .store
                 .collection(primary)
                 .iter()
                 .find(|r| row_text(r, "id") == Some(key))
+                .filter(|r| self.row_passes_col_filter(primary, r, now))
             {
                 return Some(Cow::Borrowed(row));
             }
