@@ -454,6 +454,39 @@ impl Store {
         None
     }
 
+    /// Return all edges across both cold `mmap` (`cold_graph`) and hot (`self.edges`) tiers.
+    /// Zero-allocation borrow when `cold_graph` is absent.
+    pub fn all_edges_cow(&self) -> std::borrow::Cow<'_, [Edge]> {
+        let Some(cg) = self.cold_graph.as_deref() else {
+            return std::borrow::Cow::Borrowed(&self.edges);
+        };
+        let mut merged = cg.materialize_edges();
+        if !self.edges.is_empty() {
+            let mut seen: rustc_hash::FxHashSet<(String, String, String)> = merged
+                .iter()
+                .map(|e| (e.rel.clone(), e.from.clone(), e.to.clone()))
+                .collect();
+            for e in self.edges.iter() {
+                if seen.insert((e.rel.clone(), e.from.clone(), e.to.clone())) {
+                    merged.push(e.clone());
+                }
+            }
+        }
+        std::borrow::Cow::Owned(merged)
+    }
+
+    /// Restore exact hot `edges` + `cold_graph` state during overlay transaction savepoint rollback.
+    pub(crate) fn restore_edges_snapshot(
+        &mut self,
+        saved_edges: Vec<Edge>,
+        saved_cold: Option<Arc<DiskGraphSegment>>,
+    ) {
+        self.edges = EdgeList::from(saved_edges);
+        self.cold_graph = saved_cold;
+        self.edges.invalidate_csr();
+        self.rebuild_edge_keys();
+    }
+
     /// Spill all current hot + cold edges into a CRC32C-verified `mmap` [`DiskGraphSegment`] (`LGRF\x01`),
     /// clearing hot `Vec<Edge>` and `GraphAdjIndex` allocations in RAM.
     pub fn spill_graph_to_cold(&mut self, path: impl AsRef<Path>) -> Result<usize, Error> {

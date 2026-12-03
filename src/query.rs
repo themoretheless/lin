@@ -497,6 +497,14 @@ impl Queryable {
         self
     }
 
+    pub fn search_bm25(mut self, q: impl Into<String>) -> Self {
+        self.query.steps.push(Step::Search {
+            mode: SearchMode::Bm25,
+            query: q.into(),
+        });
+        self
+    }
+
     pub fn search_vec(mut self, q: impl Into<String>) -> Self {
         self.query.steps.push(Step::Search {
             mode: SearchMode::Vec,

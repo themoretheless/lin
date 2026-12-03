@@ -1873,9 +1873,16 @@ impl<'a> Transaction<'a> {
                         }
                     }
                 } else if self.db.store.is_native_disk() {
+                    let committed_edges = (
+                        self.db.store.edges.to_vec(),
+                        self.db.store.cold_graph.clone(),
+                    );
                     if self.disk_savepoint {
                         self.db.store.rollback_disk_overlay_savepoint();
                         self.disk_savepoint = false;
+                        self.db
+                            .store
+                            .restore_edges_snapshot(committed_edges.0, committed_edges.1);
                     }
                     if let Err(e) = self.db.store.commit_pack_to_native_disk(&combined) {
                         self.abort_into_rollback();

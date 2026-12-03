@@ -2351,7 +2351,7 @@ fn estimate_node_memory<'a>(
             let kept = cs.out_rows.min(eff_k);
             let query_vec_bytes = match mode {
                 crate::ast::SearchMode::Vec | crate::ast::SearchMode::Hybrid => 1_536,
-                crate::ast::SearchMode::Lex => 256,
+                crate::ast::SearchMode::Lex | crate::ast::SearchMode::Bm25 => 256,
             };
             let heap_bytes = kept
                 .saturating_mul(cs.avg_row_bytes.max(32).saturating_add(24))

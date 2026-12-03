@@ -35,6 +35,7 @@ pub use inspect::*;
 pub use spill::Spillable;
 mod types;
 mod wal;
+pub mod wal_archive;
 pub mod wal_redundant;
 
 #[cfg(test)]
@@ -76,6 +77,12 @@ pub use types::{
     BACKUP_MAGIC, ColData, ColSnap, FENCE_NAME, HEAD_NAME, Head, IndexSnap, LOCK_NAME,
     LOG_MAGIC_CHAINED, LOG_NAME, LogRecord, OpenConfig, OpenMemOpts, Pack, Persist, RelSnap,
     SNAPSHOT_EVERY, SNAPSHOT_MAGIC, SNAPSHOT_NAME, Snapshot, SnapshotRef, SyncMode,
+};
+pub use wal_archive::{
+    ArchivedFrameEntry, WAL_ARCHIVE_BASE_SNAP, WAL_ARCHIVE_DIR, WAL_ARCHIVE_INDEX_NAME,
+    WalArchiveConfig, WalArchiveIndex, archive_active_log_before_compact, archive_dir,
+    base_snap_path, ensure_archive_initialized, export_archived_wal_since, read_archive_index,
+    recover_store_at_gen, seg_index_path, segment_path, write_archive_index,
 };
 pub use wal_redundant::{
     FecFrameMeta, FecStripeRecord, HEAD_BAK_NAME, V7FrameEnvelope, WAL_CHAIN_GENESIS,

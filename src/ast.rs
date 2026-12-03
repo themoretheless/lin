@@ -381,6 +381,7 @@ pub struct WindowSort {
 pub enum SearchMode {
     Hybrid,
     Lex,
+    Bm25,
     Vec,
 }
 

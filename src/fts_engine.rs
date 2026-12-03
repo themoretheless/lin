@@ -2074,3 +2074,270 @@ pub fn scrub_and_heal_fts_segment(
         ..Default::default()
     })
 }
+
+// ============================================================================
+// FTS Query DSL 2.0 (`+must`, `-must_not`, `"phrase"`, `"phrase"~slop`, `field:term`)
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FtsDslOccur {
+    Should,
+    Must,
+    MustNot,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FtsDslAtom {
+    Term(String),
+    Phrase { text: String, slop: u32 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FtsDslClause {
+    pub occur: FtsDslOccur,
+    pub field: Option<String>,
+    pub atom: FtsDslAtom,
+}
+
+/// Returns `true` when `query` uses structured FTS v3 DSL operators (`"..."`, `~N`, `+`, `-`, `field:`).
+pub fn has_fts_v3_dsl(query: &str) -> bool {
+    if query.contains('"') {
+        return true;
+    }
+    for raw in query.split_whitespace() {
+        if (raw.starts_with('+') || raw.starts_with('-')) && raw.len() > 1 {
+            return true;
+        }
+        if let Some((lhs, rhs)) = raw.split_once(':')
+            && !lhs.is_empty()
+            && !rhs.is_empty()
+            && lhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Parse a structured FTS v3 DSL query string into [`FtsDslClause`] items.
+pub fn parse_fts_dsl(query: &str) -> Vec<FtsDslClause> {
+    let bytes = query.as_bytes();
+    let mut i = 0usize;
+    let mut out = Vec::new();
+
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+
+        let mut occur = FtsDslOccur::Should;
+        if bytes[i] == b'+' && i + 1 < bytes.len() && !bytes[i + 1].is_ascii_whitespace() {
+            occur = FtsDslOccur::Must;
+            i += 1;
+        } else if bytes[i] == b'-' && i + 1 < bytes.len() && !bytes[i + 1].is_ascii_whitespace() {
+            occur = FtsDslOccur::MustNot;
+            i += 1;
+        }
+
+        // Check optional `field:` prefix before `"..."` or bareword
+        let mut field: Option<String> = None;
+        let scan_start = i;
+        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+            i += 1;
+        }
+        if i > scan_start && i < bytes.len() && bytes[i] == b':' {
+            field = Some(query[scan_start..i].to_ascii_lowercase());
+            i += 1;
+        } else {
+            i = scan_start;
+        }
+
+        if i < bytes.len() && bytes[i] == b'"' {
+            i += 1;
+            let phrase_start = i;
+            while i < bytes.len() && bytes[i] != b'"' {
+                i += 1;
+            }
+            let phrase_str = query[phrase_start..i].trim().to_string();
+            if i < bytes.len() && bytes[i] == b'"' {
+                i += 1;
+            }
+            let mut slop = 0u32;
+            if i < bytes.len() && bytes[i] == b'~' {
+                i += 1;
+                let num_start = i;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if i > num_start {
+                    slop = query[num_start..i].parse::<u32>().unwrap_or(0);
+                }
+            }
+            if !phrase_str.is_empty() {
+                out.push(FtsDslClause {
+                    occur,
+                    field,
+                    atom: FtsDslAtom::Phrase {
+                        text: phrase_str,
+                        slop,
+                    },
+                });
+            }
+        } else {
+            let tok_start = i;
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            let tok = query[tok_start..i].trim();
+            if !tok.is_empty() {
+                out.push(FtsDslClause {
+                    occur,
+                    field,
+                    atom: FtsDslAtom::Term(tok.to_string()),
+                });
+            }
+        }
+    }
+    out
+}
+
+impl FtsEngineV3 {
+    /// Execute a full FTS Query DSL 2.0 query (`+must`, `-must_not`, `"phrase"`, `"phrase"~slop`,
+    /// `field:term`, `prefix*`, and `BM25F` Block-Max WAND scoring).
+    pub fn search_dsl(&self, query: &str, cfg: &Bm25fConfig, k: usize) -> Vec<FtsScoredHit> {
+        if k == 0 {
+            return Vec::new();
+        }
+        if !has_fts_v3_dsl(query) {
+            return self.search_bm25f_wand(query, cfg, k);
+        }
+        let clauses = parse_fts_dsl(query);
+        if clauses.is_empty() {
+            return Vec::new();
+        }
+
+        let cap = (self.num_docs as usize).max(1);
+        let eval_clause = |clause: &FtsDslClause| -> FxHashMap<u32, f32> {
+            let mut map = FxHashMap::default();
+            match &clause.atom {
+                FtsDslAtom::Phrase { text, slop } => {
+                    let hits = self.search_proximity(
+                        text,
+                        *slop,
+                        *slop == 0,
+                        clause.field.as_deref(),
+                        cfg,
+                        cap,
+                    );
+                    for h in hits {
+                        map.insert(h.doc_id, h.score);
+                    }
+                }
+                FtsDslAtom::Term(raw_tok) => {
+                    if let Some(fname) = clause.field.as_deref() {
+                        // Field-scoped term or prefix
+                        let Some(f_ord) = self.fields.iter().position(|f| f == fname) else {
+                            return map;
+                        };
+                        let f_ord_u8 = f_ord as u8;
+                        let mut scratch = String::new();
+                        let low = lowercased(raw_tok, &mut scratch);
+                        let tids: Vec<u32> = if let Some(pref) = low.strip_suffix('*') {
+                            self.expand_prefix_term_ids(pref, 64)
+                        } else {
+                            self.term_lookup.get(low).copied().into_iter().collect()
+                        };
+                        let boosts: SmallVec<[f32; 4]> =
+                            self.fields.iter().map(|f| cfg.boost_for(f)).collect();
+                        for tid in tids {
+                            let tp = &self.term_postings[tid as usize];
+                            let idf = self.idf(tp.doc_freq);
+                            for blk in &tp.blocks {
+                                for e in &blk.entries {
+                                    if e.field_tfs.iter().any(|&(fo, _)| fo == f_ord_u8) {
+                                        let sc = idf * self.score_posting_custom(e, cfg, &boosts);
+                                        *map.entry(e.doc_id).or_insert(0.0) += sc;
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        for h in self.search_bm25f_wand(raw_tok, cfg, cap) {
+                            map.insert(h.doc_id, h.score);
+                        }
+                    }
+                }
+            }
+            map
+        };
+
+        let mut must_docs: Option<FxHashMap<u32, f32>> = None;
+        let mut should_scores: FxHashMap<u32, f32> = FxHashMap::default();
+        let mut banned_docs: FxHashSet<u32> = FxHashSet::default();
+        let mut saw_positive = false;
+
+        for clause in &clauses {
+            match clause.occur {
+                FtsDslOccur::Must => {
+                    saw_positive = true;
+                    let m = eval_clause(clause);
+                    must_docs = Some(match must_docs.take() {
+                        None => m,
+                        Some(mut prev) => {
+                            prev.retain(|doc, sc| {
+                                if let Some(&add) = m.get(doc) {
+                                    *sc += add;
+                                    true
+                                } else {
+                                    false
+                                }
+                            });
+                            prev
+                        }
+                    });
+                }
+                FtsDslOccur::Should => {
+                    saw_positive = true;
+                    let m = eval_clause(clause);
+                    for (doc, sc) in m {
+                        *should_scores.entry(doc).or_insert(0.0) += sc;
+                    }
+                }
+                FtsDslOccur::MustNot => {
+                    let m = eval_clause(clause);
+                    banned_docs.extend(m.keys().copied());
+                }
+            }
+        }
+
+        if !saw_positive {
+            return Vec::new();
+        }
+
+        let mut heap = BinaryHeap::with_capacity(k + 1);
+        match must_docs {
+            Some(must) => {
+                for (doc, base_sc) in must {
+                    if banned_docs.contains(&doc) {
+                        continue;
+                    }
+                    let extra = should_scores.get(&doc).copied().unwrap_or(0.0);
+                    push_top_k(&mut heap, k, doc, base_sc + extra);
+                }
+            }
+            None => {
+                for (doc, sc) in should_scores {
+                    if banned_docs.contains(&doc) {
+                        continue;
+                    }
+                    push_top_k(&mut heap, k, doc, sc);
+                }
+            }
+        }
+
+        drain_sorted_hits(heap)
+    }
+}

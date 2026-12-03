@@ -74,6 +74,7 @@ pub mod gpu;
 #[cfg(feature = "gpu")]
 pub mod gpu_residency;
 pub mod graph;
+pub mod graph_analytics;
 pub mod index;
 pub mod index_ext;
 mod parse;
@@ -120,6 +121,7 @@ pub use disk::{
     S3Config, S3HttpObjectStore, SharedDiskEngine, is_disk_dir, pack_segment_dir,
     unpack_segment_dir,
 };
+pub use cache::{BloomFilter, HyperLogLog, S3FifoCache, S3FifoStats, SortedSet};
 pub use cluster::{
     ClusterStats, ShardConfig, ShardRouter, ShardStrategy, ShardedCluster, jump_consistent_hash,
     pick_shard, shard_hash_cell, shard_hash_value,
@@ -155,16 +157,22 @@ pub use exec::{
 };
 pub use fts::FuzzySearchConfig;
 pub use fts_engine::{
-    Bm25fConfig, FtsEngineV3, FtsScoredHit, FtsSegmentHealthReport, MmapFtsSegment, TrigramIndex,
-    fts_seg_bak_path, fts_seg_path, highlight_snippet, scrub_and_heal_fts_segment,
+    Bm25fConfig, FtsDslAtom, FtsDslClause, FtsDslOccur, FtsEngineV3, FtsScoredHit,
+    FtsSegmentHealthReport, MmapFtsSegment, TrigramIndex, fts_seg_bak_path, fts_seg_path,
+    has_fts_v3_dsl, highlight_snippet, parse_fts_dsl, scrub_and_heal_fts_segment,
     write_fts_v3_redundant,
 };
 pub use persist::{
-    WalChainAuditReport, WalHealReport, WalRedundancyConfig, heal_wal_dir, read_head_redundant,
-    verify_wal_chain, write_head_redundant,
+    ArchivedFrameEntry, WalArchiveConfig, WalArchiveIndex, WalChainAuditReport, WalHealReport,
+    WalRedundancyConfig, export_archived_wal_since, heal_wal_dir, read_archive_index,
+    read_head_redundant, verify_wal_chain, write_head_redundant,
 };
 pub use security::{try_alloc_bytes, try_alloc_rows};
 pub use graph::GraphFmt;
+pub use graph_analytics::{
+    ConnectedComponentsReport, EDGE_PROPS_COLLECTION, GraphRagConfig, GraphRagHit, PageRankConfig,
+    PropertyGraphPath, RankedVertex,
+};
 pub use plan::Plan;
 pub use stats::{PlanMemoryEstimate, estimate_plan_retained_bytes};
 pub use query::{BoundFilter, BoundQueryable, Col, FilterArg, IntoFieldList, MatchPath, Queryable};

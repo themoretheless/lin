@@ -728,7 +728,7 @@ fn check_query(q: &Query, cat: &Catalog, env: &Bindings) -> Result<Scope, Error>
                     .collection(&scope.primary)
                     .ok_or_else(|| Error::new(format!("unknown collection: {}", scope.primary)))?;
                 match mode {
-                    SearchMode::Lex => {
+                    SearchMode::Lex | SearchMode::Bm25 => {
                         if !col.has_fts() {
                             return Err(Error::new(format!(
                                 "search lex requires fts: {}",

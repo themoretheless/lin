@@ -232,6 +232,24 @@ impl Store {
         let t2 = Instant::now();
         let mut store = populate_store_from_native_engine(eng, cat, Some(Arc::new(lock)));
         store.data_dir = Some(dir.to_path_buf());
+        let native_edges_path = dir.join("edges.seg");
+        if native_edges_path.exists()
+            && let Ok(seg) = super::DiskGraphSegment::open_mmap(&native_edges_path)
+        {
+            for e in seg.materialize_edges() {
+                if !cat.rels.contains_key(&e.rel) {
+                    store
+                        .extra_rels
+                        .entry(e.rel.clone())
+                        .or_insert_with(|| persist::RelSnap {
+                            name: e.rel.clone(),
+                            stub: false,
+                            reverse_of: None,
+                        });
+                }
+                store.append_edge_parts(&e.rel, &e.from, &e.to);
+            }
+        }
         phases.indexes_ms = t2.elapsed().as_secs_f64() * 1000.0;
         Ok((store, phases))
     }
@@ -253,6 +271,24 @@ impl Store {
         let t2 = Instant::now();
         let mut store = populate_store_from_native_engine(eng, cat, None);
         store.data_dir = Some(dir.to_path_buf());
+        let native_edges_path = dir.join("edges.seg");
+        if native_edges_path.exists()
+            && let Ok(seg) = super::DiskGraphSegment::open_mmap(&native_edges_path)
+        {
+            for e in seg.materialize_edges() {
+                if !cat.rels.contains_key(&e.rel) {
+                    store
+                        .extra_rels
+                        .entry(e.rel.clone())
+                        .or_insert_with(|| persist::RelSnap {
+                            name: e.rel.clone(),
+                            stub: false,
+                            reverse_of: None,
+                        });
+                }
+                store.append_edge_parts(&e.rel, &e.from, &e.to);
+            }
+        }
         phases.indexes_ms = t2.elapsed().as_secs_f64() * 1000.0;
         Ok((store, lock, phases))
     }
@@ -585,6 +621,9 @@ impl Store {
             )?),
             None => None,
         };
+        if cfg.wal_archive.is_some() {
+            let _ = persist::ensure_archive_initialized(dir, &mut store, &live_hash)?;
+        }
 
         let persist = Persist {
             dir: dir.to_path_buf(),
@@ -604,6 +643,7 @@ impl Store {
             fault_fs: active_fault,
             fault_fd_leases,
             redundancy,
+            wal_archive: cfg.wal_archive,
         };
         Ok((store, persist))
     }
@@ -817,6 +857,9 @@ impl Store {
             Some(rcfg) => Some(persist::WalRedundancyState::attach(dir, rcfg, opts.sync)?),
             None => None,
         };
+        if cfg.wal_archive.is_some() {
+            let _ = persist::ensure_archive_initialized(dir, &mut store, &live_hash)?;
+        }
 
         let persist = Persist {
             dir: dir.to_path_buf(),
@@ -836,6 +879,7 @@ impl Store {
             fault_fs: active_fault,
             fault_fd_leases,
             redundancy,
+            wal_archive: cfg.wal_archive,
         };
         Ok((store, persist, phases))
     }
@@ -1021,6 +1065,19 @@ impl Store {
         if !s.cold_collections.is_empty() {
             let eng = DiskEngine::open_read_only(dir)?;
             attach_cold_disk_engine(&mut store, eng, dir, &s.cold_collections)?;
+        }
+        // Re-attach cold `mmap` graph segment (`cold/graph.seg`) if persisted on checkpoint:
+        let cold_graph_path = dir.join("cold").join("graph.seg");
+        if !store.edges.is_empty()
+            && cold_graph_path.exists()
+            && let Ok(seg) = super::DiskGraphSegment::open_mmap(&cold_graph_path)
+            && seg.total_edges() == store.edges.len()
+        {
+            store.edges.clear();
+            store.edges.shrink_to_fit();
+            store.graph_adj = super::edges::GraphAdjIndex::empty_at(store.edges.epoch());
+            store.cold_graph = Some(Arc::new(seg));
+            store.edges.invalidate_csr();
         }
         Ok(store)
     }
@@ -1742,6 +1799,25 @@ impl Store {
         self.write_fts_files(&persist.dir)
             .map_err(stage_err("fts_write"))?;
 
+        // Materialize complete edge slice across hot + cold_graph so the `LIN\x04` snapshot is
+        // always 100% self-contained, and persist `cold/graph.seg` whenever `cold_graph` is active.
+        let all_edges = self.all_edges_cow();
+        let cold_graph_path = persist.dir.join("cold").join("graph.seg");
+        if self.cold_graph.is_some() || (persist.cold && !all_edges.is_empty()) {
+            if all_edges.is_empty() {
+                let _ = std::fs::remove_file(&cold_graph_path);
+            } else {
+                std::fs::create_dir_all(persist.dir.join("cold"))
+                    .map_err(persist::io_err)
+                    .map_err(stage_err("cold_spill"))?;
+                let csr = self.csr_graph();
+                super::DiskGraphSegment::write_from_csr(&cold_graph_path, &csr)
+                    .map_err(stage_err("cold_spill"))?;
+            }
+        } else if cold_graph_path.exists() {
+            let _ = std::fs::remove_file(&cold_graph_path);
+        }
+
         let head = Head {
             r#gen: self.r#gen,
             catalog_hash: persist.catalog_hash.clone(),
@@ -1756,7 +1832,7 @@ impl Store {
                 catalog_hash: &persist.catalog_hash,
                 log_offset: 0,
                 collections: &self.collections,
-                edges: &self.edges,
+                edges: all_edges.as_ref(),
                 extra_collections: &self.extra_collections,
                 extra_rels: &self.extra_rels,
                 extra_indexes: &self.extra_indexes,
@@ -1771,6 +1847,7 @@ impl Store {
             write_snapshot_stubbing_cold(
                 &snap_path,
                 self,
+                all_edges.as_ref(),
                 &persist.catalog_hash,
                 &cold_names,
             )
@@ -1782,6 +1859,11 @@ impl Store {
             .map_err(stage_err("dir_sync"))?;
         if defer_cleanup_disk && is_disk_dir(&persist.dir) {
             cleanup_disk_files(&persist.dir);
+        }
+        // Seal active WAL frames into `wal_archive/seg-NNNNNN.wal` + `seg.idx` before truncating `log`:
+        if let Some(ref archive_cfg) = persist.wal_archive {
+            persist::archive_active_log_before_compact(&persist.dir, archive_cfg, persist.sync)
+                .map_err(stage_err("wal_archive"))?;
         }
         persist::compact_log(&mut persist.log)
             .map_err(stage_err("log_compact"))?;
@@ -1803,6 +1885,10 @@ impl Store {
         Ok((cold_names.len(), in_memory_rows))
     }
 
+    pub(crate) fn apply_pack_mem_and_advance(&mut self, rec: &LogRecord) -> Result<(), Error> {
+        self.try_apply_record(rec)
+    }
+
     pub(super) fn try_apply_record(&mut self, rec: &LogRecord) -> Result<(), Error> {
         self.try_apply_pack_mem_only(&rec.pack)?;
         self.next_id = rec.next_id;
@@ -1813,45 +1899,62 @@ impl Store {
     pub(crate) fn commit_pack_to_native_disk(&mut self, pack: &Pack) -> Result<(), Error> {
         let mut ops = Vec::new();
         pack_to_disk_wal_ops(pack, &mut ops);
-        if ops.is_empty() {
+        let touches_edges = pack_mutates_edges(pack);
+        if ops.is_empty() && !touches_edges {
             return Ok(());
         }
-        let Some(d) = self.disk.as_mut() else {
-            return Ok(());
-        };
-        if !d.native_disk || d.writer_lock.is_none() {
+        let is_valid_native = self
+            .disk
+            .as_ref()
+            .is_some_and(|d| d.native_disk && d.writer_lock.is_some());
+        if !is_valid_native {
             return Ok(());
         }
-        // Invalidate any stale OnceLock materializations on still-lazy tables.
-        for op in &ops {
-            let tbl = match op {
-                crate::disk::DiskWalOp::EnsureTable { schema } => &schema.name,
-                crate::disk::DiskWalOp::UpsertBatch { table, .. }
-                | crate::disk::DiskWalOp::DeleteIds { table, .. }
-                | crate::disk::DiskWalOp::EnsureIndex { table, .. } => table,
-            };
-            if let Some(lazy) = d.tables.get_mut(tbl) {
-                lazy.materialized = OnceLock::new();
+        if !ops.is_empty()
+            && let Some(d) = self.disk.as_mut()
+        {
+            // Invalidate any stale OnceLock materializations on still-lazy tables.
+            for op in &ops {
+                let tbl = match op {
+                    crate::disk::DiskWalOp::EnsureTable { schema } => &schema.name,
+                    crate::disk::DiskWalOp::UpsertBatch { table, .. }
+                    | crate::disk::DiskWalOp::DeleteIds { table, .. }
+                    | crate::disk::DiskWalOp::EnsureIndex { table, .. } => table,
+                };
+                if let Some(lazy) = d.tables.get_mut(tbl) {
+                    lazy.materialized = OnceLock::new();
+                }
+                if let Some(cold) = self.cold_fts_disk.remove(tbl) {
+                    self.dirty_fts_disk
+                        .entry(tbl.clone())
+                        .or_insert(cold.fields);
+                }
+                if let Some(fts_idx) = self.fts.remove(tbl) {
+                    self.dirty_fts_disk
+                        .insert(tbl.clone(), fts_idx.fields.clone());
+                }
             }
-            if let Some(cold) = self.cold_fts_disk.remove(tbl) {
-                self.dirty_fts_disk
-                    .entry(tbl.clone())
-                    .or_insert(cold.fields);
-            }
-            if let Some(fts_idx) = self.fts.remove(tbl) {
-                self.dirty_fts_disk
-                    .insert(tbl.clone(), fts_idx.fields.clone());
+            d.engine_mut().commit_ops(ops)?;
+            let table_names: Vec<String> = d.tables.keys().cloned().collect();
+            let eng_ref = &*d.engine;
+            for tname in table_names {
+                let nrows = eng_ref.count_table(&tname);
+                if let Some(lazy) = d.tables.get_mut(&tname) {
+                    lazy.row_count = nrows;
+                }
+                self.col_counts.insert(tname, nrows);
             }
         }
-        d.engine_mut().commit_ops(ops)?;
-        let table_names: Vec<String> = d.tables.keys().cloned().collect();
-        let eng_ref = &*d.engine;
-        for tname in table_names {
-            let nrows = eng_ref.count_table(&tname);
-            if let Some(lazy) = d.tables.get_mut(&tname) {
-                lazy.row_count = nrows;
+        if touches_edges
+            && let Some(ref dir) = self.data_dir
+        {
+            let edges_path = dir.join("edges.seg");
+            if !self.has_any_edges() {
+                let _ = std::fs::remove_file(&edges_path);
+            } else {
+                let csr = self.csr_graph();
+                super::DiskGraphSegment::write_from_csr(&edges_path, &csr)?;
             }
-            self.col_counts.insert(tname, nrows);
         }
         Ok(())
     }
@@ -2104,6 +2207,7 @@ impl Store {
 fn write_snapshot_stubbing_cold(
     path: &Path,
     store: &Store,
+    all_edges: &[super::Edge],
     catalog_hash: &str,
     cold_names: &[String],
 ) -> Result<(), Error> {
@@ -2183,7 +2287,7 @@ fn write_snapshot_stubbing_cold(
                 next_id: store.next_id,
                 catalog_hash,
                 log_offset: 0,
-                edges: &store.edges,
+                edges: all_edges,
                 extra_collections: &store.extra_collections,
                 extra_rels: &store.extra_rels,
                 extra_indexes: &store.extra_indexes,
@@ -2508,6 +2612,17 @@ pub(crate) fn pack_to_disk_wal_ops(pack: &Pack, out: &mut Vec<crate::disk::DiskW
         | Pack::SchemaOwned { .. }
         | Pack::SchemaConstraint { .. }
         | Pack::DropConstraint { .. } => {}
+    }
+}
+
+fn pack_mutates_edges(pack: &Pack) -> bool {
+    match pack {
+        Pack::Insert { edges, .. }
+        | Pack::InsertBulk { edges, .. }
+        | Pack::InsertCols { edges, .. } => !edges.is_empty(),
+        Pack::AppendEdge { .. } | Pack::AppendEdgesBulk { .. } | Pack::DeleteEdge { .. } => true,
+        Pack::Batch { packs } => packs.iter().any(pack_mutates_edges),
+        _ => false,
     }
 }
 

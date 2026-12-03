@@ -1063,6 +1063,54 @@ impl Db {
         Ok(db)
     }
 
+    /// Open a durable database with segmented WAL archiving & unlimited Point-in-Time Recovery (`PITR`).
+    pub fn open_with_pitr(path: impl AsRef<Path>) -> Result<Self, Error> {
+        Self::open_with(path, OpenOpts::default().with_pitr())
+    }
+
+    /// Reconstruct an in-memory **Point-in-Time Recovery (Time-Travel)** database image
+    /// at historical generation `target_gen` from `wal_archive/base.snap` + `seg-*.wal` + live `log`.
+    pub fn open_at_gen(path: impl AsRef<Path>, target_gen: u64) -> Result<Self, Error> {
+        let dir = path.as_ref();
+        crate::persist::validate_data_dir(dir)?;
+        let base_cat = crate::catalog::fixture();
+        let store = crate::persist::recover_store_at_gen(dir, &base_cat, target_gen)?;
+        let mut catalog = base_cat;
+        store.merge_extras_into(&mut catalog);
+        let mut db = Self::bare(catalog, store);
+        db.read_only = true;
+        Ok(db)
+    }
+
+    /// Branch/restore a writable durable database into `dst_dir` from `src_dir` at historical `target_gen`.
+    pub fn clone_at_gen(
+        src_dir: impl AsRef<Path>,
+        dst_dir: impl AsRef<Path>,
+        target_gen: u64,
+    ) -> Result<Self, Error> {
+        let src = src_dir.as_ref();
+        let dst = dst_dir.as_ref();
+        crate::persist::validate_data_dir(src)?;
+        crate::persist::validate_data_dir(dst)?;
+        let base_cat = crate::catalog::fixture();
+        let mut store = crate::persist::recover_store_at_gen(src, &base_cat, target_gen)?;
+        let mut catalog = base_cat;
+        store.merge_extras_into(&mut catalog);
+        let hash = catalog.hash_str().to_string();
+        let snap = store.capture_snapshot(&hash);
+        crate::persist::ensure_dir(dst)?;
+        crate::persist::write_snapshot(dst, &snap)?;
+        crate::persist::write_head(
+            dst,
+            &crate::persist::Head {
+                r#gen: snap.r#gen,
+                catalog_hash: hash,
+                embed_id: snap.embed_id.clone(),
+            },
+        )?;
+        Self::open_with_pitr(dst)
+    }
+
     /// Open a durable database with redundant self-healing WAL (`LIN\x07` hash chain,
     /// `RS(K, 2)` dual-parity FEC, `head.bak`, and optional Dual-WAL mirror directory).
     pub fn open_with_redundancy(
@@ -1682,6 +1730,11 @@ impl Db {
         let Some(p) = self.persist.as_ref() else {
             return Ok(Vec::new());
         };
+        if p.wal_archive.is_some()
+            && p.wal_index.first().is_none_or(|&(first_g, _)| first_g > since.saturating_add(1))
+        {
+            return crate::persist::export_archived_wal_since(&p.dir, since);
+        }
         if p.has_segment_packs {
             return crate::persist::export_wal_since(&p.dir, since);
         }
@@ -7540,11 +7593,16 @@ impl Db {
         };
 
         let mut rows = match &q.source {
-            Source::Page(uri) => self
-                .store
-                .project_by_key("docs", "uri", uri, None)
-                .into_iter()
-                .collect(),
+            Source::Page(uri) => {
+                if let Some(policy) = &self.capability_policy {
+                    policy.check_stmt_allowed("get", Some("docs"))?;
+                }
+                self.store
+                    .project_by_key("docs", "uri", uri, None)
+                    .into_iter()
+                    .filter(|r| self.row_passes_col_filter("docs", r, now))
+                    .collect()
+            }
             Source::Catalog => self.scan_catalog(),
             Source::Collection(name) => {
                 if let Some(bound) = bindings.get(name) {
@@ -7587,7 +7645,13 @@ impl Db {
                             Vec::new()
                         }
                     } else if let Some(idx) = self.store.point_index(name, field, key) {
+                        let has_col_rls = self
+                            .catalog
+                            .collection(name)
+                            .and_then(|c| c.filter.as_ref())
+                            .is_some();
                         if simple_eq
+                            && !has_col_rls
                             && project_fields_step.is_none()
                             && matches!(q.steps.get(1), Some(Step::Graph { .. } | Step::Hop { .. }))
                         {

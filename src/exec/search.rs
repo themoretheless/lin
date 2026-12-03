@@ -393,11 +393,47 @@ impl Db {
         rank_limit: Option<usize>,
     ) -> Result<Vec<usize>, Error> {
         match mode {
-            SearchMode::Lex => Ok(self
-                .search_fts_lex_indices(collection, query, rank_limit)?
-                .into_iter()
-                .map(|(_, i)| i)
-                .collect()),
+            SearchMode::Bm25 => {
+                if rank_limit == Some(0) {
+                    return Ok(Vec::new());
+                }
+                let fts = self
+                    .store
+                    .fts_get(collection)
+                    .expect("checked FTS collection");
+                let rows = self.store.collection(collection);
+                let eng = fts.engine_v3(rows);
+                let k = rank_limit.unwrap_or_else(|| rows.len().max(1));
+                Ok(eng
+                    .search_dsl(query, &crate::fts_engine::Bm25fConfig::default(), k)
+                    .into_iter()
+                    .map(|h| h.doc_id as usize)
+                    .collect())
+            }
+            SearchMode::Lex => {
+                if crate::fts_engine::has_fts_v3_dsl(query) {
+                    if rank_limit == Some(0) {
+                        return Ok(Vec::new());
+                    }
+                    let fts = self
+                        .store
+                        .fts_get(collection)
+                        .expect("checked FTS collection");
+                    let rows = self.store.collection(collection);
+                    let eng = fts.engine_v3(rows);
+                    let k = rank_limit.unwrap_or_else(|| rows.len().max(1));
+                    return Ok(eng
+                        .search_dsl(query, &crate::fts_engine::Bm25fConfig::default(), k)
+                        .into_iter()
+                        .map(|h| h.doc_id as usize)
+                        .collect());
+                }
+                Ok(self
+                    .search_fts_lex_indices(collection, query, rank_limit)?
+                    .into_iter()
+                    .map(|(_, i)| i)
+                    .collect())
+            }
             SearchMode::Vec => {
                 let all = self.store.collection(collection);
                 Ok(self
@@ -912,11 +948,42 @@ impl Db {
             )));
         }
         match mode {
-            SearchMode::Lex => Ok(self
-                .lex_search_indices(rows, query)?
-                .into_iter()
-                .map(|i| rows[i].clone())
-                .collect()),
+            SearchMode::Bm25 => {
+                if rows.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let fields = vec!["title".to_string(), "body".to_string(), "snippet".to_string()];
+                let eng = crate::fts_engine::FtsEngineV3::build(rows, &fields);
+                Ok(eng
+                    .search_dsl(query, &crate::fts_engine::Bm25fConfig::default(), rows.len())
+                    .into_iter()
+                    .filter_map(|h| rows.get(h.doc_id as usize).cloned())
+                    .collect())
+            }
+            SearchMode::Lex => {
+                if crate::fts_engine::has_fts_v3_dsl(query) {
+                    if rows.is_empty() {
+                        return Ok(Vec::new());
+                    }
+                    let fields =
+                        vec!["title".to_string(), "body".to_string(), "snippet".to_string()];
+                    let eng = crate::fts_engine::FtsEngineV3::build(rows, &fields);
+                    return Ok(eng
+                        .search_dsl(
+                            query,
+                            &crate::fts_engine::Bm25fConfig::default(),
+                            rows.len(),
+                        )
+                        .into_iter()
+                        .filter_map(|h| rows.get(h.doc_id as usize).cloned())
+                        .collect());
+                }
+                Ok(self
+                    .lex_search_indices(rows, query)?
+                    .into_iter()
+                    .map(|i| rows[i].clone())
+                    .collect())
+            }
 
             SearchMode::Vec => Ok(self
                 .vector_search_indices(rows, query, None)?

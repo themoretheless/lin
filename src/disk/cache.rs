@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
 use rustc_hash::{FxHashMap, FxHasher};
@@ -89,6 +89,7 @@ struct HotRowSlot {
     id: Box<str>,
     row: Arc<Row>,
     approx_bytes: usize,
+    freq: AtomicU8,
     prev: u32,
     next: u32,
     alive: bool,
@@ -199,22 +200,6 @@ impl HotRowShard {
         self.free.push(idx);
     }
 
-    /// Zero-allocation O(1) L1 cache hit + intrusive array MRU promotion!
-    #[inline]
-    fn get_promote(&mut self, hash: u64, table: &str, id: &str) -> Option<Arc<Row>> {
-        let Some(idx) = self.find_slot(hash, table, id) else {
-            self.misses.fetch_add(1, Ordering::Relaxed);
-            return None;
-        };
-        let out = Arc::clone(&self.slots[idx as usize].row);
-        if self.tail != idx {
-            self.detach(idx);
-            self.push_back_mru(idx);
-        }
-        self.hits.fetch_add(1, Ordering::Relaxed);
-        Some(out)
-    }
-
     /// Returns `(evicted_or_added_delta_is_new_insert, net_removed_count)`.
     #[allow(clippy::too_many_arguments)]
     fn insert(
@@ -257,6 +242,10 @@ impl HotRowShard {
             let s = &mut self.slots[existing_idx as usize];
             s.row = row;
             s.approx_bytes = approx_bytes;
+            let cur_f = s.freq.load(Ordering::Relaxed);
+            if cur_f < 3 {
+                s.freq.store(cur_f + 1, Ordering::Relaxed);
+            }
             self.used_bytes += approx_bytes;
             if self.tail != existing_idx {
                 self.detach(existing_idx);
@@ -268,11 +257,9 @@ impl HotRowShard {
         while (self.live_rows >= max_rows || self.used_bytes + approx_bytes > max_bytes)
             && self.head != LRU_NONE
         {
-            let victim = self.head;
-            let vbytes = self.slots[victim as usize].approx_bytes;
-            self.remove_slot(victim);
-            self.evictions += 1;
-            self.evicted_capacity_bytes = self.evicted_capacity_bytes.saturating_add(vbytes);
+            if !self.evict_one_lru() {
+                break;
+            }
         }
 
         let slot = HotRowSlot {
@@ -281,6 +268,7 @@ impl HotRowShard {
             id: id.into(),
             row,
             approx_bytes,
+            freq: AtomicU8::new(0),
             prev: LRU_NONE,
             next: LRU_NONE,
             alive: true,
@@ -304,6 +292,30 @@ impl HotRowShard {
     fn evict_one_lru(&mut self) -> bool {
         if self.head == LRU_NONE {
             return false;
+        }
+        // S3-CLOCK scan-resistant eviction: give accessed (`freq > 0`) working-set rows a
+        // second chance (`freq - 1` + rotate to tail) so one-hit cold scans (`freq == 0`)
+        // are evicted first without polluting the hot working set!
+        let max_probes = self.live_rows.saturating_mul(3).max(1);
+        for _ in 0..max_probes {
+            let cand = self.head;
+            if cand == LRU_NONE {
+                return false;
+            }
+            let f = self.slots[cand as usize].freq.load(Ordering::Relaxed);
+            if f > 0 && self.live_rows > 1 {
+                self.slots[cand as usize]
+                    .freq
+                    .store(f - 1, Ordering::Relaxed);
+                self.detach(cand);
+                self.push_back_mru(cand);
+            } else {
+                let vbytes = self.slots[cand as usize].approx_bytes;
+                self.remove_slot(cand);
+                self.evictions += 1;
+                self.evicted_capacity_bytes = self.evicted_capacity_bytes.saturating_add(vbytes);
+                return true;
+            }
         }
         let victim = self.head;
         let vbytes = self.slots[victim as usize].approx_bytes;
@@ -426,24 +438,21 @@ impl HotTierCache {
         }
         let h = Self::hash_table_id(table, id);
         let idx = ((h >> 32) as usize ^ (h as usize)) & (HOT_ROW_SHARDS - 1);
-        {
-            let Ok(shard) = self.row_shards[idx].read() else {
-                return None;
-            };
-            let Some(slot_idx) = shard.find_slot(h, table, id) else {
-                shard.misses.fetch_add(1, Ordering::Relaxed);
-                return None;
-            };
-            if shard.tail == slot_idx {
-                let out = Arc::clone(&shard.slots[slot_idx as usize].row);
-                shard.hits.fetch_add(1, Ordering::Relaxed);
-                return Some(out);
-            }
-        }
-        let Ok(mut shard) = self.row_shards[idx].write() else {
+        let Ok(shard) = self.row_shards[idx].read() else {
             return None;
         };
-        shard.get_promote(h, table, id)
+        let Some(slot_idx) = shard.find_slot(h, table, id) else {
+            shard.misses.fetch_add(1, Ordering::Relaxed);
+            return None;
+        };
+        let slot = &shard.slots[slot_idx as usize];
+        let cur_f = slot.freq.load(Ordering::Relaxed);
+        if cur_f < 3 {
+            slot.freq.store(cur_f + 1, Ordering::Relaxed);
+        }
+        let out = Arc::clone(&slot.row);
+        shard.hits.fetch_add(1, Ordering::Relaxed);
+        Some(out)
     }
 
     #[inline]

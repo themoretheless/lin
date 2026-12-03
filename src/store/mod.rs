@@ -373,7 +373,7 @@ pub struct Store {
     /// Stashed FTS state while a `Transaction` savepoint is open over a cold overlay.
     /// Number of edges when the overlay savepoint began: overlay inserts only append
     /// edges, so a rollback truncates back to this length.
-    pub(crate) overlay_savepoint_edges: Option<usize>,
+    pub(crate) overlay_savepoint_edges: Option<(Vec<Edge>, Option<Arc<DiskGraphSegment>>)>,
     pub(crate) overlay_savepoint_fts: Option<(
         BTreeMap<String, crate::fts::FtsIndex>,
         BTreeMap<String, ColdFtsDisk>,
@@ -945,7 +945,8 @@ impl Store {
             ));
         }
         if self.overlay_savepoint_edges.is_none() {
-            self.overlay_savepoint_edges = Some(self.edges.len());
+            self.overlay_savepoint_edges =
+                Some((self.edges.to_vec(), self.cold_graph.clone()));
         }
         if let Some(d) = self.disk.as_mut() {
             d.engine_mut().begin_mem_savepoint();
@@ -970,10 +971,8 @@ impl Store {
             }
             self.dirty_fts_disk = saved_dirty;
         }
-        if let Some(len) = self.overlay_savepoint_edges.take()
-            && self.edges.len() > len
-        {
-            self.rollback_edges_to(len);
+        if let Some((saved_edges, saved_cold)) = self.overlay_savepoint_edges.take() {
+            self.restore_edges_snapshot(saved_edges, saved_cold);
         }
         let Some(d) = self.disk.as_mut() else {
             return;

@@ -1112,6 +1112,8 @@ impl<'a> Parser<'a> {
                 "search" => {
                     let mode = if self.eat_kw("lex") {
                         SearchMode::Lex
+                    } else if self.eat_kw("bm25") {
+                        SearchMode::Bm25
                     } else if self.eat_kw("vec") {
                         SearchMode::Vec
                     } else {
@@ -3563,6 +3565,7 @@ fn fmt_step_canon(out: &mut String, step: &Step) {
             match mode {
                 SearchMode::Hybrid => {}
                 SearchMode::Lex => out.push_str("lex "),
+                SearchMode::Bm25 => out.push_str("bm25 "),
                 SearchMode::Vec => out.push_str("vec "),
             }
             fmt_string_canon(out, query);

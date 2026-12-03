@@ -336,6 +336,7 @@ fn write_head(
             let m = match mode {
                 SearchMode::Hybrid => "hybrid",
                 SearchMode::Lex => "lex",
+                SearchMode::Bm25 => "bm25",
                 SearchMode::Vec => "vec",
             };
             let _ = write!(
@@ -788,7 +789,7 @@ fn inspect_plan_properties(
             }
             NodeKind::Window { .. }
             | NodeKind::Search {
-                mode: SearchMode::Lex | SearchMode::Hybrid,
+                mode: SearchMode::Lex | SearchMode::Bm25 | SearchMode::Hybrid,
                 ..
             } => {
                 *has_gpu_incompat = true;
@@ -1238,6 +1239,7 @@ fn describe_node_detail(kind: &NodeKind) -> String {
             let m = match mode {
                 SearchMode::Hybrid => "hybrid",
                 SearchMode::Lex => "lex",
+                SearchMode::Bm25 => "bm25",
                 SearchMode::Vec => "vec",
             };
             format!("{m} {query:?} k={k}")

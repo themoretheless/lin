@@ -77,6 +77,7 @@ pub mod protocol;
 mod raft;
 mod server;
 mod store;
+pub mod structures;
 #[cfg(test)]
 mod tests;
 
@@ -84,3 +85,4 @@ pub use client::{CacheClient, parse_cli_command, send_rpc, tokenize_cli};
 pub use cluster::*;
 pub use protocol::*;
 pub use server::CacheNode;
+pub use structures::{BloomFilter, HyperLogLog, S3FifoCache, S3FifoStats, SortedSet};

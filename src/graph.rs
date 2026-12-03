@@ -121,6 +121,7 @@ fn short_label(node: &Node) -> String {
             let m = match mode {
                 SearchMode::Hybrid => "hybrid",
                 SearchMode::Lex => "lex",
+                SearchMode::Bm25 => "bm25",
                 SearchMode::Vec => "vec",
             };
             let mut s = String::with_capacity(8 + m.len() + 20);

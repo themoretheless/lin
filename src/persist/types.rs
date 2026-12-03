@@ -394,6 +394,7 @@ impl OpenMemOpts {
             wal_dictionary: Some(enabled),
             fault_fs: None,
             wal_redundancy: None,
+            wal_archive: None,
         }
     }
 
@@ -404,6 +405,7 @@ impl OpenMemOpts {
             wal_dictionary: None,
             fault_fs: Some(fault_fs),
             wal_redundancy: None,
+            wal_archive: None,
         }
     }
 
@@ -417,7 +419,27 @@ impl OpenMemOpts {
             wal_dictionary: None,
             fault_fs: None,
             wal_redundancy: Some(redundancy),
+            wal_archive: None,
         }
+    }
+
+    /// Enable segmented WAL archiving & Point-in-Time Recovery (`PITR`).
+    pub const fn with_wal_archive(
+        self,
+        archive: super::wal_archive::WalArchiveConfig,
+    ) -> OpenConfig {
+        OpenConfig {
+            opts: self,
+            wal_dictionary: None,
+            fault_fs: None,
+            wal_redundancy: None,
+            wal_archive: Some(archive),
+        }
+    }
+
+    /// Enable unlimited PITR WAL segment archiving (`Db::open_at_gen` / `Db::clone_at_gen`).
+    pub const fn with_pitr(self) -> OpenConfig {
+        self.with_wal_archive(super::wal_archive::WalArchiveConfig::unlimited())
     }
 
     /// Enable maximum local + Dual-WAL synchronous mirroring to `mirror_dir`.
@@ -438,6 +460,8 @@ pub struct OpenConfig {
     pub fault_fs: Option<std::sync::Arc<super::fault_fs::FaultFs>>,
     /// Optional redundant self-healing WAL configuration (`LIN\x07` chain + FEC + mirror).
     pub wal_redundancy: Option<super::wal_redundant::WalRedundancyConfig>,
+    /// Optional segmented WAL archive configuration for Point-in-Time Recovery (`PITR`).
+    pub wal_archive: Option<super::wal_archive::WalArchiveConfig>,
 }
 
 impl PartialEq for OpenConfig {
@@ -445,6 +469,7 @@ impl PartialEq for OpenConfig {
         self.opts == other.opts
             && self.wal_dictionary == other.wal_dictionary
             && self.wal_redundancy == other.wal_redundancy
+            && self.wal_archive == other.wal_archive
             && match (&self.fault_fs, &other.fault_fs) {
                 (None, None) => true,
                 (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
@@ -462,6 +487,7 @@ impl OpenConfig {
             wal_dictionary: None,
             fault_fs: None,
             wal_redundancy: None,
+            wal_archive: None,
         }
     }
 
@@ -483,6 +509,18 @@ impl OpenConfig {
         self
     }
 
+    pub const fn with_wal_archive(
+        mut self,
+        archive: super::wal_archive::WalArchiveConfig,
+    ) -> Self {
+        self.wal_archive = Some(archive);
+        self
+    }
+
+    pub const fn with_pitr(self) -> Self {
+        self.with_wal_archive(super::wal_archive::WalArchiveConfig::unlimited())
+    }
+
     pub fn with_wal_mirror(self, mirror_dir: impl Into<PathBuf>) -> Self {
         self.with_wal_redundancy(super::wal_redundant::WalRedundancyConfig::mirrored(
             mirror_dir,
@@ -497,6 +535,7 @@ impl From<OpenMemOpts> for OpenConfig {
             wal_dictionary: None,
             fault_fs: None,
             wal_redundancy: None,
+            wal_archive: None,
         }
     }
 }
@@ -532,6 +571,8 @@ pub struct Persist {
     pub(crate) fault_fd_leases: Vec<super::fault_fs::FdLease>,
     /// Optional active redundant self-healing WAL state (`LIN\x07`, `RS(K,2)` FEC, Dual-WAL mirror).
     pub(crate) redundancy: Option<super::wal_redundant::WalRedundancyState>,
+    /// Optional segmented WAL archive & PITR configuration.
+    pub(crate) wal_archive: Option<super::wal_archive::WalArchiveConfig>,
 }
 
 impl Persist {

@@ -1732,6 +1732,11 @@ impl Db {
         let name = match &q.source {
             Source::Collection(n) => n.as_str(),
             Source::Page(uri) => {
+                if let Some(policy) = &self.capability_policy
+                    && policy.check_stmt_allowed("get", Some("docs")).is_err()
+                {
+                    return None;
+                }
                 if q.steps.iter().any(|step| {
                     !matches!(
                         step,
@@ -1744,6 +1749,7 @@ impl Db {
                     .store
                     .project_by_key("docs", "uri", uri, None)
                     .into_iter()
+                    .filter(|r| self.row_passes_col_filter("docs", r, now_ms()))
                     .collect();
                 let now = if !rows.is_empty()
                     && q.steps

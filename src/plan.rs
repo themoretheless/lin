@@ -1148,9 +1148,9 @@ fn wrap_search(input: Node, mode: SearchMode, query: &str, k: i64, cat: &Catalog
             vec![input],
         )
         .with_note("vec cosine (hash embedder)"),
-        SearchMode::Lex => node(
+        SearchMode::Lex | SearchMode::Bm25 => node(
             NodeKind::Search {
-                mode: SearchMode::Lex,
+                mode,
                 query: query.to_string(),
                 k,
             },
@@ -1158,12 +1158,16 @@ fn wrap_search(input: Node, mode: SearchMode, query: &str, k: i64, cat: &Catalog
             Effect::Read,
             vec![input],
         )
-        .with_note("lex via FtsSeek when available"),
+        .with_note(if mode == SearchMode::Bm25 {
+            "bm25f via Block-Max WAND"
+        } else {
+            "lex via FtsSeek when available"
+        }),
     }
 }
 
 fn maybe_fts_seek(input: Node, mode: SearchMode, query: &str, cat: &Catalog) -> Node {
-    if !matches!(mode, SearchMode::Lex | SearchMode::Hybrid) {
+    if !matches!(mode, SearchMode::Lex | SearchMode::Bm25 | SearchMode::Hybrid) {
         return input;
     }
     let NodeKind::Scan { collection, .. } = &input.kind else {
@@ -2589,6 +2593,7 @@ fn hash_plan_node(h: &mut Fnv64, n: &Node) {
                 SearchMode::Hybrid => 1,
                 SearchMode::Lex => 2,
                 SearchMode::Vec => 3,
+                SearchMode::Bm25 => 4,
             });
             h.str(query);
             h.i64(*k);

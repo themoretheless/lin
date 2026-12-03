@@ -608,6 +608,9 @@ fn write_step(out: &mut String, step: &Step) {
             SearchMode::Lex => {
                 let _ = write!(out, "search lex {query:?}");
             }
+            SearchMode::Bm25 => {
+                let _ = write!(out, "search bm25 {query:?}");
+            }
             SearchMode::Vec => {
                 let _ = write!(out, "search vec {query:?}");
             }

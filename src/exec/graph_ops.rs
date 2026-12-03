@@ -197,18 +197,48 @@ impl Db {
 
     /// Spill all graph edges into a CRC32C-verified memory-mapped cold CSR segment (`LGRF\x01`).
     pub fn spill_graph_to_cold(&mut self, path: impl AsRef<Path>) -> Result<usize, Error> {
+        if self.read_only || self.follower {
+            return Err(Error::permission_denied(
+                "cannot spill graph on a read-only or follower database",
+            ));
+        }
+        if let Some(policy) = &self.capability_policy {
+            policy.check_stmt_allowed("ddl", None)?;
+            if policy.allowed_import_root.is_some() {
+                policy.validate_sandboxed_path(path.as_ref())?;
+            }
+        }
         self.reader_cache = None;
         self.store.spill_graph_to_cold(path)
     }
 
     /// Attach an existing `LGRF\x01` cold CSR segment via zero-copy `mmap`.
     pub fn attach_cold_graph(&mut self, path: impl AsRef<Path>) -> Result<usize, Error> {
+        if self.read_only || self.follower {
+            return Err(Error::permission_denied(
+                "cannot attach cold graph on a read-only or follower database",
+            ));
+        }
+        if let Some(policy) = &self.capability_policy {
+            policy.check_stmt_allowed("ddl", None)?;
+            if policy.allowed_import_root.is_some() {
+                policy.validate_sandboxed_path(path.as_ref())?;
+            }
+        }
         self.reader_cache = None;
         self.store.attach_cold_graph(path)
     }
 
     /// Promote an attached cold CSR graph segment back into hot `Store::edges`.
     pub fn promote_cold_graph(&mut self) -> usize {
+        if self.read_only || self.follower {
+            return 0;
+        }
+        if let Some(policy) = &self.capability_policy
+            && policy.check_stmt_allowed("ddl", None).is_err()
+        {
+            return 0;
+        }
         self.reader_cache = None;
         self.store.promote_cold_graph()
     }
@@ -238,6 +268,10 @@ impl Db {
         rel: &str,
         depth: i64,
     ) -> Result<Vec<Row>, Error> {
+        if let Some(policy) = &self.capability_policy {
+            let col_opt = (!primary.is_empty()).then_some(primary);
+            policy.check_stmt_allowed("hop", col_opt)?;
+        }
         let (edge_rel, reverse) = match self.catalog.rel(rel).and_then(|r| r.reverse_of.as_deref())
         {
             Some(of) => (of, true),
@@ -300,6 +334,8 @@ impl Db {
             if frontier.is_empty() {
                 return Ok(Vec::new());
             }
+            let rls_active = self.has_active_graph_rls(primary);
+            let rls_now = if rls_active { crate::store::now_ms() } else { 0 };
             let depth = depth.clamp(1, 3);
             for _ in 0..depth {
                 next.clear();
@@ -308,6 +344,9 @@ impl Db {
                         for dst_arc in list {
                             let dst = dst_arc.as_ref();
                             if seen.insert(dst) {
+                                if rls_active && !self.vertex_passes_rls(primary, dst, rls_now) {
+                                    continue;
+                                }
                                 next.push(dst);
                                 reached.push(dst);
                             }
@@ -378,12 +417,19 @@ impl Db {
         }
 
         let mut reached_vids: SmallVec<[Vid; 32]> = SmallVec::new();
+        let rls_active = self.has_active_graph_rls(primary);
+        let rls_now = if rls_active { crate::store::now_ms() } else { 0 };
         let depth = depth.clamp(1, 3);
         for _ in 0..depth {
             next.clear();
             for &u in &frontier {
                 for &v in gv.neighbors(rid, u, reverse) {
                     if seen.insert(v) {
+                        if rls_active
+                            && !self.vertex_passes_rls(primary, gv.vertex_str(v), rls_now)
+                        {
+                            continue;
+                        }
                         next.push(v);
                         reached_vids.push(v);
                     }
@@ -414,11 +460,60 @@ impl Db {
     }
 
     #[inline]
-    fn row_passes_col_filter(&self, collection: &str, row: &Row, now: i64) -> bool {
+    pub(crate) fn row_passes_col_filter(&self, collection: &str, row: &Row, now: i64) -> bool {
         self.catalog
             .collection(collection)
             .and_then(|c| c.filter.as_ref())
             .is_none_or(|pred| crate::eval::eval_pred(pred, row, now))
+    }
+
+    #[inline]
+    fn has_active_graph_rls(&self, primary: &str) -> bool {
+        self.catalog
+            .collection("docs")
+            .and_then(|c| c.filter.as_ref())
+            .is_some()
+            || (!primary.is_empty()
+                && primary != "docs"
+                && self
+                    .catalog
+                    .collection(primary)
+                    .and_then(|c| c.filter.as_ref())
+                    .is_some())
+    }
+
+    fn vertex_passes_rls(&self, primary: &str, key: &str, now: i64) -> bool {
+        if self.store.is_disk_backed("docs") {
+            if let Some(r) = self
+                .store
+                .disk_point_row("docs", "id", key)
+                .or_else(|| self.store.disk_point_row("docs", "uri", key))
+            {
+                if self.row_passes_col_filter("docs", &r, now) {
+                    return true;
+                }
+                if primary == "docs" || primary.is_empty() {
+                    return false;
+                }
+            }
+        } else if let Some(r) = self.store.find_doc_key(key) {
+            if self.row_passes_col_filter("docs", r, now) {
+                return true;
+            }
+            if primary == "docs" || primary.is_empty() {
+                return false;
+            }
+        }
+        if !primary.is_empty() && primary != "docs" {
+            if self.store.is_disk_backed(primary) {
+                if let Some(r) = self.store.disk_point_row(primary, "id", key) {
+                    return self.row_passes_col_filter(primary, &r, now);
+                }
+            } else if let Some(r) = self.store.get_by_id(primary, key) {
+                return self.row_passes_col_filter(primary, r, now);
+            }
+        }
+        true
     }
 
     fn materialize_hop_keys<'a>(
@@ -427,12 +522,22 @@ impl Db {
         reached: impl Iterator<Item = &'a str>,
     ) -> Result<Vec<Row>, Error> {
         let now = crate::store::now_ms();
+        let docs_allowed = self.capability_policy.as_ref().is_none_or(|p| {
+            p.per_collection.is_empty() || p.check_stmt_allowed("hop", Some("docs")).is_ok()
+        });
+        let primary_allowed = self.capability_policy.as_ref().is_none_or(|p| {
+            primary.is_empty()
+                || p.per_collection.is_empty()
+                || p.check_stmt_allowed("hop", Some(primary)).is_ok()
+        });
         let mut out = Vec::new();
         let docs_cold = self.store.is_disk_backed("docs");
         let primary_cold = self.store.is_disk_backed(primary);
         if docs_cold || primary_cold {
             for key in reached {
-                let row = if docs_cold {
+                let row = if !docs_allowed {
+                    None
+                } else if docs_cold {
                     self.store
                         .disk_point_row("docs", "id", key)
                         .or_else(|| self.store.disk_point_row("docs", "uri", key))
@@ -441,7 +546,7 @@ impl Db {
                 };
                 let row = match row.filter(|r| self.row_passes_col_filter("docs", r, now)) {
                     Some(row) => Some(row),
-                    None if primary != "docs" => {
+                    None if primary != "docs" && primary_allowed => {
                         let cand = if primary_cold {
                             self.store.disk_point_row(primary, "id", key)
                         } else {
@@ -461,20 +566,21 @@ impl Db {
             return Ok(out);
         }
 
-        let primary_rows = if primary != "docs" {
+        let primary_rows = if primary != "docs" && primary_allowed {
             self.store.collection(primary)
         } else {
             &[]
         };
         let mut prim_id_slot = FieldSlot::new("id");
         for key in reached {
-            if let Some(row) = self
-                .store
-                .find_doc_key(key)
-                .filter(|r| self.row_passes_col_filter("docs", r, now))
+            if docs_allowed
+                && let Some(row) = self
+                    .store
+                    .find_doc_key(key)
+                    .filter(|r| self.row_passes_col_filter("docs", r, now))
             {
                 out.push(row.clone());
-            } else if primary != "docs" {
+            } else if primary != "docs" && primary_allowed {
                 if let Some(row) = self
                     .store
                     .get_by_id(primary, key)
@@ -729,6 +835,10 @@ impl Db {
         start: Option<&str>,
         hops: &[MatchHop],
     ) -> Result<Vec<Row>, Error> {
+        if let Some(policy) = &self.capability_policy {
+            let col_opt = (!primary.is_empty()).then_some(primary);
+            policy.check_stmt_allowed("match", col_opt)?;
+        }
         let mut cur = rows;
         if let Some(alias) = start {
             for row in &mut cur {
@@ -892,6 +1002,12 @@ impl Db {
                     }
                 }
                 if depth >= hop.max_depth {
+                    continue;
+                }
+                if depth > 0
+                    && self.has_active_graph_rls(primary)
+                    && !self.vertex_passes_rls(primary, gv.vertex_str(at), crate::store::now_ms())
+                {
                     continue;
                 }
                 visited.push(at);
