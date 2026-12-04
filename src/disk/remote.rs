@@ -738,8 +738,30 @@ impl S3HttpObjectStore {
         if cfg.bucket.trim().is_empty() {
             return Err(Error::runtime("S3Config bucket cannot be empty"));
         }
+        if cfg
+            .bucket
+            .chars()
+            .any(|c| matches!(c, ' ' | '/' | '\\' | '?' | '#' | '@'))
+        {
+            return Err(Error::runtime(
+                "S3Config bucket must not contain spaces, slashes, or URL delimiters",
+            ));
+        }
         if cfg.region.trim().is_empty() {
             cfg.region = "us-east-1".to_string();
+        }
+        if cfg
+            .region
+            .chars()
+            .any(|c| matches!(c, ' ' | '/' | '\\' | '?' | '#' | '@'))
+            || cfg
+                .access_key
+                .chars()
+                .any(|c| matches!(c, ' ' | '\r' | '\n'))
+        {
+            return Err(Error::runtime(
+                "S3Config region/access_key contains invalid header or credential delimiters",
+            ));
         }
         cfg.prefix = normalize_prefix(&cfg.prefix)?;
 
@@ -788,6 +810,15 @@ impl S3HttpObjectStore {
         if host.is_empty() {
             return Err(Error::runtime("empty host in S3 endpoint"));
         }
+        if host
+            .chars()
+            .any(|c| matches!(c, ' ' | '?' | '#' | '@' | '/' | '\\'))
+            || path_tail.chars().any(|c| matches!(c, ' ' | '?' | '#'))
+        {
+            return Err(Error::runtime(
+                "S3 endpoint host/path must not contain spaces, userinfo (@), query (?), or fragment (#)",
+            ));
+        }
         let base_path = path_tail.to_string();
         Ok(Self {
             cfg,
@@ -812,12 +843,12 @@ impl S3HttpObjectStore {
     }
 
     fn target_host_and_uri(&self, full_key: Option<&str>) -> (String, String) {
-        let host_port = if (self.is_https && self.port == 443) || (!self.is_https && self.port == 80)
-        {
-            self.host.clone()
-        } else {
-            format!("{}:{}", self.host, self.port)
-        };
+        let host_port =
+            if (self.is_https && self.port == 443) || (!self.is_https && self.port == 80) {
+                self.host.clone()
+            } else {
+                format!("{}:{}", self.host, self.port)
+            };
         if self.cfg.path_style {
             let uri = match full_key {
                 Some(k) => format!(
@@ -957,7 +988,15 @@ impl ColdObjectStore for S3HttpObjectStore {
         };
         let mut keys = Vec::new();
         let mut token: Option<String> = None;
+        let mut seen_tokens: FxHashSet<String> = FxHashSet::default();
+        let mut pages = 0usize;
         loop {
+            pages += 1;
+            if pages > 10_000 {
+                return Err(Error::runtime(
+                    "S3 LIST exceeded maximum pagination limit (10000 pages)",
+                ));
+            }
             let mut query: Vec<(&str, &str)> =
                 vec![("list-type", "2"), ("prefix", full_prefix.as_str())];
             if let Some(ref tok) = token {
@@ -986,9 +1025,9 @@ impl ColdObjectStore for S3HttpObjectStore {
                         "S3 LIST returned IsTruncated=true without NextContinuationToken",
                     ));
                 };
-                if token.as_ref() == Some(&next) {
+                if !seen_tokens.insert(next.clone()) {
                     return Err(Error::runtime(
-                        "S3 LIST pagination stalled on repeated NextContinuationToken",
+                        "S3 LIST pagination stalled on cyclic NextContinuationToken",
                     ));
                 }
                 token = Some(next);
@@ -1081,7 +1120,11 @@ fn read_http_response<R: Read>(
             return Err(body_too_large());
         }
         let allow = max_body_bytes - already + 1;
-        reader.by_ref().take(allow).read_to_end(leftover).map_err(io_err)?;
+        reader
+            .by_ref()
+            .take(allow)
+            .read_to_end(leftover)
+            .map_err(io_err)?;
         if leftover.len() as u64 > max_body_bytes {
             return Err(body_too_large());
         }
@@ -1461,8 +1504,7 @@ fn segment_may_match(meta: &SegmentMeta, pred: &crate::ast::Pred) -> bool {
 impl RemoteColdManifest {
     pub(crate) fn encode_wire(&self) -> Result<Vec<u8>, Error> {
         let manifest_json = serde_json::to_vec(&self.disk_manifest).map_err(io_err)?;
-        let mut out =
-            Vec::with_capacity(64 + manifest_json.len() + self.tombstones_raw.len());
+        let mut out = Vec::with_capacity(64 + manifest_json.len() + self.tombstones_raw.len());
         out.extend_from_slice(LRMF_MAGIC);
         out.extend_from_slice(&LRMF_VERSION.to_le_bytes());
         out.extend_from_slice(&(manifest_json.len() as u32).to_le_bytes());
@@ -1830,9 +1872,22 @@ impl DiskEngine {
         fs::create_dir_all(dir.join(SEGMENTS_DIR)).map_err(io_err)?;
         let tombstones: SegmentTombstones =
             rmp_serde::from_slice(&remote_manifest.tombstones_raw).map_err(io_err)?;
-        fs::write(dir.join(TOMBSTONES_FILE), &remote_manifest.tombstones_raw).map_err(io_err)?;
+        let write_atomic = |dst: PathBuf, data: &[u8]| -> Result<(), Error> {
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp = dst.with_extension(format!("remote.{}.{seq}.tmp", std::process::id()));
+            {
+                let mut f = File::create(&tmp).map_err(io_err)?;
+                f.write_all(data).map_err(io_err)?;
+                f.sync_all().map_err(io_err)?;
+            }
+            fs::rename(&tmp, &dst).map_err(|e| {
+                let _ = fs::remove_file(&tmp);
+                io_err(e)
+            })
+        };
+        write_atomic(dir.join(TOMBSTONES_FILE), &remote_manifest.tombstones_raw)?;
         let man_json = serde_json::to_vec_pretty(&remote_manifest.disk_manifest).map_err(io_err)?;
-        fs::write(dir.join(MANIFEST_FILE), man_json).map_err(io_err)?;
+        write_atomic(dir.join(MANIFEST_FILE), &man_json)?;
 
         let seg_entries: FxHashMap<u64, RemoteSegEntry> = remote_manifest
             .remote_segs
@@ -1896,11 +1951,7 @@ impl DiskEngine {
         if self.segments.contains_key(table) {
             return true;
         }
-        !self
-            .manifest
-            .segments
-            .iter()
-            .any(|m| m.table == table)
+        !self.manifest.segments.iter().any(|m| m.table == table)
     }
 
     pub fn has_unhydrated_tables(&self) -> bool {
@@ -1920,7 +1971,10 @@ impl DiskEngine {
             .segments
             .iter()
             .filter_map(|m| {
-                let d = self.dir.join(SEGMENTS_DIR).join(format!("seg_{:08}", m.seg_id));
+                let d = self
+                    .dir
+                    .join(SEGMENTS_DIR)
+                    .join(format!("seg_{:08}", m.seg_id));
                 dir_size_bytes(&d).ok()
             })
             .sum()
@@ -2010,12 +2064,22 @@ impl DiskEngine {
                     .dir
                     .join(SEGMENTS_DIR)
                     .join(format!("seg_{:08}", meta.seg_id));
-                if !seg_dir.exists() {
+                let seg = if seg_dir.exists() {
+                    match DiskSegment::open(&seg_dir, meta.clone()) {
+                        Ok(s) => s,
+                        Err(_) => {
+                            let _ = fs::remove_dir_all(&seg_dir);
+                            download_remote_segment(&rt, meta.seg_id, &seg_dir)?;
+                            downloaded_dirs.push(seg_dir.clone());
+                            DiskSegment::open(&seg_dir, meta)?
+                        }
+                    }
+                } else {
                     download_remote_segment(&rt, meta.seg_id, &seg_dir)?;
                     downloaded_dirs.push(seg_dir.clone());
-                }
+                    DiskSegment::open(&seg_dir, meta)?
+                };
                 total_bytes = total_bytes.saturating_add(dir_size_bytes(&seg_dir)?);
-                let seg = DiskSegment::open(&seg_dir, meta)?;
                 opened.push(Arc::new(seg));
                 segs_loaded += 1;
             }
@@ -2035,9 +2099,7 @@ impl DiskEngine {
         self.segments.insert(table.to_string(), opened);
         self.hot_cache.invalidate_table(table);
         rt.touch_table(table, total_bytes);
-        if rt.inner.cfg.max_local_bytes > 0
-            && rt.local_bytes() > rt.inner.cfg.max_local_bytes
-        {
+        if rt.inner.cfg.max_local_bytes > 0 && rt.local_bytes() > rt.inner.cfg.max_local_bytes {
             self.evict_local_cache_except(rt.inner.cfg.max_local_bytes, Some(table))?;
         }
         Ok(segs_loaded)
@@ -2071,10 +2133,7 @@ impl DiskEngine {
                 for seg in segs {
                     let seg_id = seg.meta.seg_id;
                     drop(seg);
-                    let seg_dir = self
-                        .dir
-                        .join(SEGMENTS_DIR)
-                        .join(format!("seg_{seg_id:08}"));
+                    let seg_dir = self.dir.join(SEGMENTS_DIR).join(format!("seg_{seg_id:08}"));
                     if let Ok(sz) = dir_size_bytes(&seg_dir) {
                         evicted_bytes = evicted_bytes.saturating_add(sz);
                     }
@@ -2143,7 +2202,9 @@ mod tests {
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
         assert_eq!(
-            hex_lower(&sha256(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")),
+            hex_lower(&sha256(
+                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+            )),
             "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
         );
 
@@ -2177,7 +2238,9 @@ mod tests {
             None,
         );
         assert!(
-            auth.contains("Signature=df548e2ce037944d03f3e68682813b093763996d597cf890ca3d9037fd231eb4"),
+            auth.contains(
+                "Signature=df548e2ce037944d03f3e68682813b093763996d597cf890ca3d9037fd231eb4"
+            ),
             "unexpected SigV4 signature: {auth}"
         );
     }
@@ -2241,9 +2304,14 @@ mod tests {
         assert!(fs_store.put("a\\b", b"bad").is_err());
         assert!(fs_store.put("a/../b", b"bad").is_err());
 
-        fs_store.put("cold/segments/seg_00000001.lseg", b"hello").unwrap();
+        fs_store
+            .put("cold/segments/seg_00000001.lseg", b"hello")
+            .unwrap();
         assert_eq!(
-            fs_store.get("cold/segments/seg_00000001.lseg").unwrap().as_deref(),
+            fs_store
+                .get("cold/segments/seg_00000001.lseg")
+                .unwrap()
+                .as_deref(),
             Some(b"hello".as_slice())
         );
         assert_eq!(

@@ -594,14 +594,19 @@ pub fn read_head_redundant(dir: &Path) -> Result<(Option<Head>, bool, bool), Err
 
     match (primary, bak) {
         (Ok(Some(p)), Some(b)) => {
+            let snap_gen = super::snapshot::read_snapshot(dir)
+                .ok()
+                .flatten()
+                .map(|s| s.r#gen)
+                .unwrap_or(0);
             if p.r#gen == b.r#gen && p.catalog_hash == b.catalog_hash && p.embed_id == b.embed_id {
                 Ok((Some(p), false, false))
-            } else if b.r#gen > p.r#gen {
+            } else if b.r#gen > p.r#gen && b.r#gen >= snap_gen {
                 // `head` reverted or suffered bit-rot lowering gen; heal `head` from sealed `head.bak`.
                 let _ = write_head(dir, &b);
                 Ok((Some(b), true, false))
             } else {
-                // `head` is newer than `head.bak`; refresh `head.bak`.
+                // `head` is newer than `head.bak` (or `snapshot` already advanced past `head.bak`); refresh `head.bak`.
                 if let Ok(enc) = encode_head_bak(&p) {
                     let _ = atomic_write(&head_bak_path(dir), &enc);
                 }
@@ -618,6 +623,25 @@ pub fn read_head_redundant(dir: &Path) -> Result<(Option<Head>, bool, bool), Err
             Ok((Some(p), false, refreshed))
         }
         (Err(_) | Ok(None), Some(b)) => {
+            let snap_gen = super::snapshot::read_snapshot(dir)
+                .ok()
+                .flatten()
+                .map(|s| s.r#gen)
+                .unwrap_or(0);
+            if snap_gen > b.r#gen {
+                if let Ok(Some(snap)) = super::snapshot::read_snapshot(dir) {
+                    let recovered_head = Head {
+                        r#gen: snap.r#gen,
+                        catalog_hash: snap.catalog_hash,
+                        embed_id: snap.embed_id,
+                    };
+                    write_head(dir, &recovered_head)?;
+                    if let Ok(enc) = encode_head_bak(&recovered_head) {
+                        let _ = atomic_write(&head_bak_path(dir), &enc);
+                    }
+                    return Ok((Some(recovered_head), true, true));
+                }
+            }
             // `head` corrupted or missing -> heal `head` from verified `head.bak`!
             write_head(dir, &b)?;
             Ok((Some(b), true, false))
@@ -788,6 +812,7 @@ impl FecStripeRecord {
         }
 
         let mut bad_slots: Vec<usize> = Vec::new();
+        let mut all_valid_frames_with_other_crc = true;
         for (slot, meta) in self.frames.iter().enumerate() {
             let start = meta.offset as usize;
             let end = start + meta.len as usize;
@@ -795,11 +820,23 @@ impl FecStripeRecord {
             let crc_ok = crate::crc::hardware_crc32c(slice) == meta.crc32c;
             let xxh_ok = xxh32_avalanche(WAL_XXH_SEED, slice) == meta.xxh_tag;
             if !crc_ok || !xxh_ok || check_raw_wal_frame(slice).is_err() {
+                if check_raw_wal_frame(slice).is_err() {
+                    all_valid_frames_with_other_crc = false;
+                }
                 bad_slots.push(slot);
+            } else {
+                all_valid_frames_with_other_crc = false;
             }
         }
 
         if bad_slots.is_empty() {
+            return Ok(0);
+        }
+        // Guard against stale `log.fec` from an earlier checkpoint epoch when `m <= 2` and
+        // `log_bytes` already holds valid post-checkpoint frames at the start of `log`!
+        if bad_slots.len() == m
+            && (all_valid_frames_with_other_crc || scan_valid_wal_frames(log_bytes).is_ok())
+        {
             return Ok(0);
         }
         if bad_slots.len() > 2 {
@@ -1289,11 +1326,12 @@ impl WalRedundancyState {
             write_fec_file(dir, self.cfg.fec_stripe_frames.min(64), &[])?;
         }
         if let Some(mirror_dir) = self.cfg.mirror_dir.clone() {
-            if let Some(mlog) = self.mirror_log.take() {
-                let _ = mlog.set_len(0);
-                let _ = sync_file_durable(&mlog);
-            }
-            sync_directory_to_mirror(dir, &mirror_dir, sync)?;
+            let _ = self.mirror_log.take();
+            // Sync fresh `snapshot` + `head` + `cold` segments to `mirror_dir` BEFORE
+            // truncating `mirror_dir/log` so a crash mid-sync never leaves `mirror_dir`
+            // with an old snapshot and an empty WAL!
+            sync_directory_to_mirror_excluding_log(dir, &mirror_dir, sync)?;
+            prune_stale_mirror_cold_segments(dir, &mirror_dir);
             let mlog = OpenOptions::new()
                 .create(true)
                 .read(true)
@@ -1301,7 +1339,90 @@ impl WalRedundancyState {
                 .truncate(false)
                 .open(log_path(&mirror_dir))
                 .map_err(io_err)?;
+            mlog.set_len(0).map_err(io_err)?;
+            if sync == SyncMode::Full {
+                let _ = sync_file_durable(&mlog);
+                let _ = sync_dir_checked(&mirror_dir);
+            }
             self.mirror_log = Some(mlog);
+        }
+        Ok(())
+    }
+
+    /// Resynchronize `next_lsn`, `prev_chain_crc`, `mirror_dir/log`, and `log.fec`
+    /// after a WAL rollback truncation to `truncated_log_bytes`.
+    pub fn on_wal_rolled_back(
+        &mut self,
+        dir: &Path,
+        truncated_log_bytes: u64,
+        sync: SyncMode,
+    ) -> Result<(), Error> {
+        self.next_lsn = 1;
+        self.prev_chain_crc = WAL_CHAIN_GENESIS;
+        self.completed_stripes.clear();
+        self.active_stripe.clear();
+        let k = self.cfg.fec_stripe_frames.min(64);
+
+        if truncated_log_bytes > 0
+            && let Ok(bytes) = fs::read(log_path(dir))
+        {
+            let slice = &bytes[..bytes.len().min(truncated_log_bytes as usize)];
+            if !slice.is_empty()
+                && let Ok(frames) = scan_valid_wal_frames(slice)
+            {
+                for &(off, raw) in &frames {
+                    if raw[..4] == LOG_MAGIC_CHAINED
+                        && let Ok(env) = verify_v7_frame_payload(&raw[8..])
+                    {
+                        self.next_lsn = env.lsn.saturating_add(1);
+                        self.prev_chain_crc = env.next_chain_crc;
+                    } else {
+                        self.next_lsn = self.next_lsn.saturating_add(1);
+                    }
+                    if k > 0 {
+                        self.active_stripe.push((off, raw.to_vec()));
+                        if self.active_stripe.len() == k {
+                            let refs: Vec<(u64, &[u8])> = self
+                                .active_stripe
+                                .iter()
+                                .map(|(o, b)| (*o, b.as_slice()))
+                                .collect();
+                            self.completed_stripes.push(FecStripeRecord::build(
+                                self.completed_stripes.len() as u64,
+                                k,
+                                &refs,
+                            ));
+                            self.active_stripe.clear();
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(ref mirror_dir) = self.cfg.mirror_dir {
+            ensure_dir(mirror_dir)?;
+            if self.mirror_log.is_none() {
+                let f = OpenOptions::new()
+                    .create(true)
+                    .read(true)
+                    .write(true)
+                    .truncate(false)
+                    .open(log_path(mirror_dir))
+                    .map_err(io_err)?;
+                self.mirror_log = Some(f);
+            }
+            if let Some(ref mut mlog) = self.mirror_log {
+                mlog.set_len(truncated_log_bytes).map_err(io_err)?;
+                mlog.seek(SeekFrom::Start(truncated_log_bytes))
+                    .map_err(io_err)?;
+                if sync == SyncMode::Full {
+                    let _ = sync_file_durable(mlog);
+                }
+            }
+        }
+
+        if k > 0 {
+            self.flush_fec_file(dir)?;
         }
         Ok(())
     }
@@ -1313,6 +1434,7 @@ impl WalRedundancyState {
 
 fn copy_dir_recursive_excluding_locks(src: &Path, dst: &Path, sync: SyncMode) -> Result<(), Error> {
     ensure_dir(dst)?;
+    let dst_canon = fs::canonicalize(dst).ok();
     let rd = match fs::read_dir(src) {
         Ok(r) => r,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -1325,12 +1447,17 @@ fn copy_dir_recursive_excluding_locks(src: &Path, dst: &Path, sync: SyncMode) ->
         if name_s == "LOCK" || name_s == "FENCE" || name_s.ends_with(".tmp") {
             continue;
         }
+        let ent_path = ent.path();
+        if ent_path == dst || (dst_canon.is_some() && fs::canonicalize(&ent_path).ok() == dst_canon)
+        {
+            continue;
+        }
         let ft = ent.file_type().map_err(io_err)?;
         let dst_path = dst.join(&name);
         if ft.is_dir() {
-            copy_dir_recursive_excluding_locks(&ent.path(), &dst_path, sync)?;
+            copy_dir_recursive_excluding_locks(&ent_path, &dst_path, sync)?;
         } else if ft.is_file() {
-            let data = fs::read(ent.path()).map_err(io_err)?;
+            let data = fs::read(&ent_path).map_err(io_err)?;
             atomic_write(&dst_path, &data)?;
         }
     }
@@ -1345,7 +1472,67 @@ pub fn sync_directory_to_mirror(
     mirror: &Path,
     sync: SyncMode,
 ) -> Result<(), Error> {
-    copy_dir_recursive_excluding_locks(primary, mirror, sync)
+    copy_dir_recursive_excluding_locks(primary, mirror, sync)?;
+    prune_stale_mirror_cold_segments(primary, mirror);
+    Ok(())
+}
+
+fn sync_directory_to_mirror_excluding_log(
+    src: &Path,
+    dst: &Path,
+    sync: SyncMode,
+) -> Result<(), Error> {
+    ensure_dir(dst)?;
+    let dst_canon = fs::canonicalize(dst).ok();
+    let rd = match fs::read_dir(src) {
+        Ok(r) => r,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(io_err(e)),
+    };
+    for ent in rd {
+        let ent = ent.map_err(io_err)?;
+        let name = ent.file_name();
+        let name_s = name.to_string_lossy();
+        if name_s == "LOCK"
+            || name_s == "FENCE"
+            || name_s == super::types::LOG_NAME
+            || name_s.ends_with(".tmp")
+        {
+            continue;
+        }
+        let ent_path = ent.path();
+        if ent_path == dst || (dst_canon.is_some() && fs::canonicalize(&ent_path).ok() == dst_canon)
+        {
+            continue;
+        }
+        let ft = ent.file_type().map_err(io_err)?;
+        let dst_path = dst.join(&name);
+        if ft.is_dir() {
+            copy_dir_recursive_excluding_locks(&ent_path, &dst_path, sync)?;
+        } else if ft.is_file() {
+            let data = fs::read(&ent_path).map_err(io_err)?;
+            atomic_write(&dst_path, &data)?;
+        }
+    }
+    if sync == SyncMode::Full {
+        sync_dir_checked(dst)?;
+    }
+    Ok(())
+}
+
+fn prune_stale_mirror_cold_segments(primary: &Path, mirror: &Path) {
+    let p_segs = primary.join("cold").join("segments");
+    let m_segs = mirror.join("cold").join("segments");
+    let Ok(rd) = fs::read_dir(&m_segs) else {
+        return;
+    };
+    for ent in rd.flatten() {
+        let name = ent.file_name();
+        if !p_segs.join(&name).exists() {
+            let _ = fs::remove_dir_all(ent.path());
+            let _ = fs::remove_file(ent.path());
+        }
+    }
 }
 
 /// Check whether a data directory's `head`, `snapshot` (if present), and `log` (if present)

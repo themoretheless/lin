@@ -749,16 +749,26 @@ mod preencoded_insert_tests {
             ]
             .into(),
             cols: vec![
-                Column::Cells((0..n).map(|i| Cell::from_text(format!("doc-{i:04}"))).collect()),
+                Column::Cells(
+                    (0..n)
+                        .map(|i| Cell::from_text(format!("doc-{i:04}")))
+                        .collect(),
+                ),
                 Column::Cells(
                     (0..n)
                         .map(|i| Cell::from_text(format!("lin://test/doc-{i:04}")))
                         .collect(),
                 ),
-                Column::Cells((0..n).map(|i| Cell::from_text(format!("Title number {i}"))).collect()),
                 Column::Cells(
                     (0..n)
-                        .map(|i| Cell::from_text(format!("Body payload for document {i} with tokens")))
+                        .map(|i| Cell::from_text(format!("Title number {i}")))
+                        .collect(),
+                ),
+                Column::Cells(
+                    (0..n)
+                        .map(|i| {
+                            Cell::from_text(format!("Body payload for document {i} with tokens"))
+                        })
                         .collect(),
                 ),
                 Column::Cells((0..n).map(|_| Cell::from_text("rag")).collect()),
@@ -850,8 +860,16 @@ mod preencoded_insert_tests {
         let batch = RecordBatch {
             names: vec!["id".into(), "grp".into(), "val".into()].into(),
             cols: vec![
-                Column::Cells((0..n).map(|i| Cell::from_text(format!("k-{i:06}"))).collect()),
-                Column::Cells((0..n).map(|i| Cell::from_text(format!("g-{}", i % 7))).collect()),
+                Column::Cells(
+                    (0..n)
+                        .map(|i| Cell::from_text(format!("k-{i:06}")))
+                        .collect(),
+                ),
+                Column::Cells(
+                    (0..n)
+                        .map(|i| Cell::from_text(format!("g-{}", i % 7)))
+                        .collect(),
+                ),
                 Column::from_ints((0..n as i64).collect()),
             ],
         };
@@ -959,11 +977,7 @@ mod preencoded_insert_tests {
         let cursor_rows: Vec<Row> = cur.map(Result::unwrap).collect();
         assert_eq!(cursor_rows.len(), 5);
         assert!(
-            db.store
-                .disk
-                .as_ref()
-                .unwrap()
-                .tables["users"]
+            db.store.disk.as_ref().unwrap().tables["users"]
                 .materialized
                 .get()
                 .is_none(),
@@ -1033,7 +1047,8 @@ mod preencoded_insert_tests {
             cold: true,
         };
         let mut db = Db::open_with(&dir.0, opts).unwrap();
-        db.run("col logs { id: text, svc: text, code: i64 }").unwrap();
+        db.run("col logs { id: text, svc: text, code: i64 }")
+            .unwrap();
         db.run("index logs [svc]").unwrap();
         let rows_src: Vec<String> = (0..120)
             .map(|i| {
@@ -1108,17 +1123,15 @@ mod preencoded_insert_tests {
         // 150_000 rows > COLD_WAL_CHUNK_ROWS (131_072), forcing multi-frame WAL commit
         // without promoting `big` into memory.
         let n = 150_000usize;
-        let ids: Vec<Cell> = (0..n).map(|i| Cell::from_text(&format!("b-{i:06}"))).collect();
+        let ids: Vec<Cell> = (0..n)
+            .map(|i| Cell::from_text(&format!("b-{i:06}")))
+            .collect();
         let grps: Vec<Cell> = (0..n)
             .map(|i| Cell::from_text(if i % 2 == 0 { "even" } else { "odd" }))
             .collect();
         let vals: Vec<i64> = (0..n).map(|i| i as i64).collect();
         let batch = crate::batch::RecordBatch {
-            names: std::sync::Arc::from([
-                "id".to_string(),
-                "grp".to_string(),
-                "val".to_string(),
-            ]),
+            names: std::sync::Arc::from(["id".to_string(), "grp".to_string(), "val".to_string()]),
             cols: vec![
                 crate::batch::Column::Cells(ids),
                 crate::batch::Column::Cells(grps),
@@ -1299,7 +1312,8 @@ mod preencoded_insert_tests {
         let docs_seed: Vec<String> = (0..40)
             .map(|i| format!(r#"{{ id: "d{i:02}", uri: "lin://d{i:02}", title: "Doc {i}" }}"#))
             .collect();
-        db.run(&format!("insert docs [{}]", docs_seed.join(","))).unwrap();
+        db.run(&format!("insert docs [{}]", docs_seed.join(",")))
+            .unwrap();
 
         db.run("col floats { id: text, v: f64 }\nindex floats unique [v]")
             .unwrap();
@@ -1316,13 +1330,18 @@ mod preencoded_insert_tests {
         assert!(db.store.is_disk_backed("floats"));
 
         // Multiple docs without `uri` do not conflict and stay on the cold overlay!
-        db.run(r#"insert docs { id: "no_uri_1", title: "A" }"#).unwrap();
-        db.run(r#"insert docs { id: "no_uri_2", title: "B" }"#).unwrap();
+        db.run(r#"insert docs { id: "no_uri_1", title: "A" }"#)
+            .unwrap();
+        db.run(r#"insert docs { id: "no_uri_2", title: "B" }"#)
+            .unwrap();
         assert!(
             db.store.is_disk_backed("docs") && !db.store.disk_rows_materialized("docs"),
             "docs without uri must remain cold without promotion"
         );
-        assert_eq!(db.run("docs | count").unwrap().scalar().unwrap(), Cell::Int(42));
+        assert_eq!(
+            db.run("docs | count").unwrap().scalar().unwrap(),
+            Cell::Int(42)
+        );
 
         // First NaN in unique float key succeeds on cold overlay; second NaN conflicts!
         let mut nan_batch = crate::batch::RecordBatch::with_capacity(
@@ -1366,10 +1385,21 @@ mod preencoded_insert_tests {
         hot_db.run(schema).unwrap();
 
         let accts: Vec<String> = (0..40)
-            .map(|i| format!(r#"{{ id: "a{i:02}", code: "C{i:02}", tier: "t{}" }}"#, i % 3))
+            .map(|i| {
+                format!(
+                    r#"{{ id: "a{i:02}", code: "C{i:02}", tier: "t{}" }}"#,
+                    i % 3
+                )
+            })
             .collect();
         let evs: Vec<String> = (0..40)
-            .map(|i| format!(r#"{{ id: "e{i:02}", acct_code: "C{:02}", amt: {} }}"#, i % 20, i * 5))
+            .map(|i| {
+                format!(
+                    r#"{{ id: "e{i:02}", acct_code: "C{:02}", amt: {} }}"#,
+                    i % 20,
+                    i * 5
+                )
+            })
             .collect();
         let docs: Vec<String> = (4..40)
             .map(|i| format!(r#"{{ id: "d{i:02}", uri: "lin://d{i:02}", title: "Node {i}" }}"#))
@@ -1401,7 +1431,10 @@ mod preencoded_insert_tests {
             panic!("expected query");
         };
         let cur_join = cold_db.cursor(&q_join).unwrap();
-        assert!(cur_join.is_lazy(), "expected lazy DiskJoinCursor for non-id FK");
+        assert!(
+            cur_join.is_lazy(),
+            "expected lazy DiskJoinCursor for non-id FK"
+        );
         let cur_rows: Vec<_> = cur_join.collect::<Result<Vec<_>, _>>().unwrap();
         let hot_rows = hot_db
             .run("events | join accounts on acct_code | pick { id, accounts.tier, amt } | take 10")
@@ -1435,7 +1468,10 @@ mod preencoded_insert_tests {
             panic!("expected query");
         };
         let cur_hop = cold_db.cursor(&q_hop).unwrap();
-        assert!(cur_hop.is_lazy(), "expected lazy DiskIdsCursor for depth-3 hop");
+        assert!(
+            cur_hop.is_lazy(),
+            "expected lazy DiskIdsCursor for depth-3 hop"
+        );
         let hop_rows: Vec<_> = cur_hop.collect::<Result<Vec<_>, _>>().unwrap();
         let hot_hop = hot_db
             .run(r#"docs | id == "d00" | hop wikilink depth=3 | pick { id, title } | take all"#)
@@ -1469,7 +1505,10 @@ mod preencoded_insert_tests {
             .into_rows();
         assert_eq!(rows.len(), 4);
         assert_eq!(rows[0].get("note").and_then(Cell::text), Some("present"));
-        assert!(!rows[1].contains_key("note"), "absent field must stay absent");
+        assert!(
+            !rows[1].contains_key("note"),
+            "absent field must stay absent"
+        );
         assert_eq!(rows[0].get("rnk"), Some(&Cell::Int(1)));
         assert_eq!(rows[1].get("rnk"), Some(&Cell::Int(2)));
 
@@ -1482,10 +1521,13 @@ mod preencoded_insert_tests {
         assert_eq!(batch_rows.len(), 2);
 
         // 3. `without` after window.
-        let q_wo =
-            "items | window row_number by grp sort score desc as rn | without { note } | sort id asc | take all";
+        let q_wo = "items | window row_number by grp sort score desc as rn | without { note } | sort id asc | take all";
         let wo_rows = db.run(q_wo).unwrap().into_rows();
-        assert!(wo_rows.iter().all(|r| !r.contains_key("note") && r.contains_key("rn")));
+        assert!(
+            wo_rows
+                .iter()
+                .all(|r| !r.contains_key("note") && r.contains_key("rn"))
+        );
     }
 
     #[test]
@@ -1869,7 +1911,11 @@ mod preencoded_insert_tests {
         );
         let expected_sum: i64 = (1..=workers as i64).map(|k| k * 10).sum();
         assert_eq!(
-            recovered.run("ledger | sum amount").unwrap().scalar().unwrap(),
+            recovered
+                .run("ledger | sum amount")
+                .unwrap()
+                .scalar()
+                .unwrap(),
             Cell::Float(expected_sum as f64)
         );
         recovered.close().unwrap();
@@ -2080,7 +2126,9 @@ mod preencoded_insert_tests {
         head.catalog_hash = "h:00000000deadbeef".to_string();
         crate::persist::write_head(&dir.0, &head).unwrap();
 
-        let err = Db::open(&dir.0).err().expect("stale catalog_hash must fail open");
+        let err = Db::open(&dir.0)
+            .err()
+            .expect("stale catalog_hash must fail open");
         assert!(err.to_string().contains("catalog_hash mismatch"), "{err}");
 
         let repaired_hash = Db::repair_catalog_hash(&dir.0).unwrap();

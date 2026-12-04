@@ -384,7 +384,9 @@ fn map_read_guarded<'a>(
         // Unmap cancels pending map cleanly before polling submission completion.
         guard.unmap_now();
         device.poll(wgpu::Maintain::WaitForSubmissionIndex(submission));
-        return Err(Error::canceled("GPU readback canceled while map_async in flight"));
+        return Err(Error::canceled(
+            "GPU readback canceled while map_async in flight",
+        ));
     }
     device.poll(wgpu::Maintain::WaitForSubmissionIndex(submission));
 
@@ -558,6 +560,9 @@ impl WgpuCompute {
         let chunk_rows = (max_bytes as usize / row_bytes)
             .min(max_bytes as usize / 4)
             .min(limits.max_compute_workgroups_per_dimension as usize);
+        if chunk_rows == 0 {
+            return Err(Error::runtime("GPU workgroup or buffer limit is zero"));
+        }
         let mut out = Vec::with_capacity(vectors.len());
         for chunk in vectors.chunks(chunk_rows) {
             out.extend(self.score_chunk(query, chunk, fault_mode, cancel)?);
@@ -628,6 +633,21 @@ impl WgpuCompute {
         });
 
         let mut uploaded_at_creation = false;
+        let _val_guard = self
+            .validation_lock
+            .lock()
+            .map_err(|_| Error::runtime("GPU validation lock poisoned"))?;
+        self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let pop_scopes = || -> Result<(), Error> {
+            let validation = pollster::block_on(self.device.pop_error_scope());
+            let allocation = pollster::block_on(self.device.pop_error_scope());
+            if let Some(error) = validation.or(allocation) {
+                return Err(Error::runtime(format!("GPU: {error}")));
+            }
+            Ok(())
+        };
+
         if needs_alloc {
             let storage_dst = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
             let prev_v = cosine.as_ref().map_or(0, |c| c.vectors.size());
@@ -729,6 +749,13 @@ impl WgpuCompute {
         }
         encoder.copy_buffer_to_buffer(&scratch.scores, 0, &scratch.readback, 0, s_size);
         let submission = self.queue.submit([encoder.finish()]);
+        if let Err(err) = pop_scopes() {
+            if needs_alloc {
+                *cosine = None;
+            }
+            return Err(err);
+        }
+        drop(_val_guard);
         let (mut guard, slice) = map_read_guarded(
             &self.device,
             &scratch.readback,
@@ -1024,6 +1051,9 @@ impl GpuCompute {
         }
         let chunk_rows = (max_bytes as usize / row_bytes)
             .min(limits.max_compute_workgroups_per_dimension as usize);
+        if chunk_rows == 0 {
+            return Err(Error::runtime("GPU workgroup or buffer limit is zero"));
+        }
         let kernel = self.builtin_kernel(
             |k| &mut k.cosine,
             include_str!("shaders/cosine.wgsl"),
@@ -1174,29 +1204,30 @@ impl GpuCompute {
                 .lock()
                 .map_err(|_| Error::runtime("GPU buffer pool lock poisoned"))?;
             let pooled = pool.readback.take().filter(|b| b.size() >= size);
-            let device = self.device();
-            let queue = self.queue();
-            let buffer = pooled.unwrap_or_else(|| {
-                device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("lin readback"),
-                    size,
-                    mapped_at_creation: false,
-                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                })
-            });
-            let mut encoder = device.create_command_encoder(&Default::default());
-            {
-                let mut pass = encoder.begin_compute_pass(&Default::default());
-                pass.set_pipeline(&corpus.kernel.pipeline);
-                pass.set_bind_group(0, &chunk.bind_group, &[]);
-                pass.dispatch_workgroups(chunk.rows as u32, 1, 1);
-            }
-            encoder.copy_buffer_to_buffer(&chunk.scores, 0, &buffer, 0, size);
-            let submission = queue.submit([encoder.finish()]);
+            let (buffer, submission) = self.checked(|device, queue| {
+                let buffer = pooled.unwrap_or_else(|| {
+                    device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("lin readback"),
+                        size,
+                        mapped_at_creation: false,
+                        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    })
+                });
+                let mut encoder = device.create_command_encoder(&Default::default());
+                {
+                    let mut pass = encoder.begin_compute_pass(&Default::default());
+                    pass.set_pipeline(&corpus.kernel.pipeline);
+                    pass.set_bind_group(0, &chunk.bind_group, &[]);
+                    pass.dispatch_workgroups(chunk.rows as u32, 1, 1);
+                }
+                encoder.copy_buffer_to_buffer(&chunk.scores, 0, &buffer, 0, size);
+                let submission = queue.submit([encoder.finish()]);
+                (buffer, submission)
+            })?;
             let fault_mode = self.readback_fault_mode();
             {
                 let (mut guard, slice) = map_read_guarded(
-                    device,
+                    self.device(),
                     &buffer,
                     size,
                     submission,
@@ -2087,7 +2118,11 @@ impl GpuCompute {
         values: &[f64],
         groups: usize,
     ) -> Result<Vec<f64>, Error> {
-        Ok(self.group_sums_compensated(ids, values, groups)?.into_iter().map(|[sum, _]| sum).collect())
+        Ok(self
+            .group_sums_compensated(ids, values, groups)?
+            .into_iter()
+            .map(|[sum, _]| sum)
+            .collect())
     }
 
     fn run_group_accum_chunks<V: Copy>(

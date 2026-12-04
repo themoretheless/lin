@@ -11,7 +11,12 @@ use crate::store::row::FieldSlot;
 use crate::store::{Cell, Row, RowProjector, row_text};
 
 #[inline]
-fn embed_query_checked(emb: &dyn Embedder, query: &str) -> Result<Arc<[f32]>, Error> {
+fn embed_query_checked(db: &Db, emb: &dyn Embedder, query: &str) -> Result<Arc<[f32]>, Error> {
+    if let Some(prov) = emb.network_provider()
+        && let Some(policy) = db.capability_policy()
+    {
+        policy.check_network_model_allowed(prov)?;
+    }
     if emb.is_strict_remote() {
         emb.try_embed_strict(query)
     } else {
@@ -132,8 +137,9 @@ impl Db {
             let slice = &ids[start..];
             let end = limit.map_or(slice.len(), |n| n.min(slice.len()));
             let names = proj.map(field_names);
-            let refs: Option<Vec<&str>> =
-                names.as_ref().map(|n| n.iter().map(String::as_str).collect());
+            let refs: Option<Vec<&str>> = names
+                .as_ref()
+                .map(|n| n.iter().map(String::as_str).collect());
             let mut projector = names.as_ref().map(|n| RowProjector::new(n));
             let mut out = Vec::with_capacity(end);
             for id in &slice[..end] {
@@ -214,7 +220,7 @@ impl Db {
             let Some(ref emb) = self.embedder else {
                 return Ok(Some(Vec::new()));
             };
-            let qv = embed_query_checked(emb.as_ref(), query)?;
+            let qv = embed_query_checked(self, emb.as_ref(), query)?;
             self.check_embed_dim(emb.as_ref(), &qv)?;
             if qv.is_empty() || rank_limit == Some(0) {
                 return Ok(Some(Vec::new()));
@@ -261,7 +267,7 @@ impl Db {
         let ranked: Vec<usize> = if hybrid {
             let mut vec_leg: Vec<usize> = Vec::new();
             if let Some(emb) = self.embedder.as_ref() {
-                let qv = embed_query_checked(emb.as_ref(), query)?;
+                let qv = embed_query_checked(self, emb.as_ref(), query)?;
                 self.check_embed_dim(emb.as_ref(), &qv)?;
                 if !qv.is_empty() {
                     let top_k = leg_limit.unwrap_or_else(|| eng.count_table(name).max(1));
@@ -361,7 +367,8 @@ impl Db {
         let lex = LexQuery::new(query);
         let mut scored: Vec<(i64, usize)> = Vec::with_capacity(candidates.len());
         for &i in &candidates {
-            let Some(row) = eng.get_projected_by_id(name, &ids[i], &["title", "body", "snippet"])?
+            let Some(row) =
+                eng.get_projected_by_id(name, &ids[i], &["title", "body", "snippet"])?
             else {
                 continue;
             };
@@ -370,9 +377,8 @@ impl Db {
                 scored.push((score, i));
             }
         }
-        let cmp_lex = |(sa, ia): &(i64, usize), (sb, ib): &(i64, usize)| {
-            sb.cmp(sa).then_with(|| ia.cmp(ib))
-        };
+        let cmp_lex =
+            |(sa, ia): &(i64, usize), (sb, ib): &(i64, usize)| sb.cmp(sa).then_with(|| ia.cmp(ib));
         if let Some(k) = rank_limit {
             if k == 0 {
                 scored.clear();
@@ -455,12 +461,8 @@ impl Db {
                     rank_limit.map(|k| k.saturating_mul(8).max(128))
                 };
                 let lex = self.search_fts_lex_indices(collection, query, leg_limit)?;
-                let vec = self.vector_search_indices_with_hint(
-                    Some(collection),
-                    all,
-                    query,
-                    leg_limit,
-                )?;
+                let vec =
+                    self.vector_search_indices_with_hint(Some(collection), all, query, leg_limit)?;
                 #[cfg(feature = "gpu")]
                 if let Some(gpu) = &self.gpu {
                     let lex_keys: Vec<usize> = lex.iter().map(|&(_, i)| i).collect();
@@ -471,10 +473,8 @@ impl Db {
                     }
                     return Ok(ranked);
                 }
-                let mut scores: FxHashMap<usize, f64> = FxHashMap::with_capacity_and_hasher(
-                    lex.len() + vec.len(),
-                    Default::default(),
-                );
+                let mut scores: FxHashMap<usize, f64> =
+                    FxHashMap::with_capacity_and_hasher(lex.len() + vec.len(), Default::default());
                 for (rank, (_, i)) in lex.iter().enumerate() {
                     *scores.entry(*i).or_default() += 1.0 / (RRF_K + rank as f64 + 1.0);
                 }
@@ -616,7 +616,7 @@ impl Db {
         let Some(emb) = self.embedder.as_ref() else {
             return Ok(Vec::new());
         };
-        let qv = embed_query_checked(emb.as_ref(), query)?;
+        let qv = embed_query_checked(self, emb.as_ref(), query)?;
         self.check_embed_dim(emb.as_ref(), &qv)?;
 
         // Fast-path: query maintained HNSW index if rows match collection
@@ -663,11 +663,9 @@ impl Db {
             let mat = match cached_mat {
                 Some(m) => m,
                 None => {
-                    let built = Arc::new(embed::FlatVecMatrix::build(
-                        rows.len(),
-                        qv.len(),
-                        |i| emb_slot.get_sync(&rows[i]).and_then(Cell::as_vec),
-                    ));
+                    let built = Arc::new(embed::FlatVecMatrix::build(rows.len(), qv.len(), |i| {
+                        emb_slot.get_sync(&rows[i]).and_then(Cell::as_vec)
+                    }));
                     if let Ok(mut guard) = self.vec_matrices.write() {
                         guard.insert(
                             col_name.to_string(),
@@ -898,7 +896,7 @@ impl Db {
                 positions.insert(pos, input);
             }
             if positions.len() == rows.len() {
-                let vector = embed_query_checked(embedder.as_ref(), query)?;
+                let vector = embed_query_checked(self, embedder.as_ref(), query)?;
                 self.check_embed_dim(embedder.as_ref(), &vector)?;
                 let max_candidates = collection_len.min(4096);
                 let mut candidates = limit.saturating_mul(2).max(64).min(max_candidates);
@@ -952,10 +950,18 @@ impl Db {
                 if rows.is_empty() {
                     return Ok(Vec::new());
                 }
-                let fields = vec!["title".to_string(), "body".to_string(), "snippet".to_string()];
+                let fields = vec![
+                    "title".to_string(),
+                    "body".to_string(),
+                    "snippet".to_string(),
+                ];
                 let eng = crate::fts_engine::FtsEngineV3::build(rows, &fields);
                 Ok(eng
-                    .search_dsl(query, &crate::fts_engine::Bm25fConfig::default(), rows.len())
+                    .search_dsl(
+                        query,
+                        &crate::fts_engine::Bm25fConfig::default(),
+                        rows.len(),
+                    )
                     .into_iter()
                     .filter_map(|h| rows.get(h.doc_id as usize).cloned())
                     .collect())
@@ -965,8 +971,11 @@ impl Db {
                     if rows.is_empty() {
                         return Ok(Vec::new());
                     }
-                    let fields =
-                        vec!["title".to_string(), "body".to_string(), "snippet".to_string()];
+                    let fields = vec![
+                        "title".to_string(),
+                        "body".to_string(),
+                        "snippet".to_string(),
+                    ];
                     let eng = crate::fts_engine::FtsEngineV3::build(rows, &fields);
                     return Ok(eng
                         .search_dsl(
@@ -1060,7 +1069,10 @@ impl Db {
                         .unwrap_or(std::cmp::Ordering::Equal)
                         .then_with(|| a.0.cmp(b.0))
                 });
-                Ok(ranked.into_iter().map(|(_, _, i)| rows[i].clone()).collect())
+                Ok(ranked
+                    .into_iter()
+                    .map(|(_, _, i)| rows[i].clone())
+                    .collect())
             }
         }
     }
@@ -1077,9 +1089,17 @@ impl Db {
         if self.follower {
             return Err(Error::runtime("follower is read-only"));
         }
+        if let Some(policy) = self.capability_policy() {
+            policy.check_stmt_allowed("reembed", Some(collection))?;
+        }
         let Some(emb) = self.embedder.clone() else {
             return Err(Error::runtime(format!("reembed {collection}: no embedder")));
         };
+        if let Some(prov) = emb.network_provider()
+            && let Some(policy) = self.capability_policy()
+        {
+            policy.check_network_model_allowed(prov)?;
+        }
         if self
             .catalog
             .collection(collection)
@@ -1092,6 +1112,11 @@ impl Db {
         let new_id = emb.id().to_string();
         let strict = self.strict_embed_dim;
         let expected_dim = emb.dim();
+        if let Some(prov) = emb.network_provider()
+            && let Some(policy) = self.capability_policy()
+        {
+            policy.check_network_model_allowed(prov)?;
+        }
         if emb.is_strict_remote() {
             let mut row_idxs = Vec::new();
             let mut texts = Vec::new();
@@ -1250,11 +1275,7 @@ impl Db {
         Ok(())
     }
 
-    pub(crate) fn maybe_embed_rows(
-        &self,
-        collection: &str,
-        rows: &mut [Row],
-    ) -> Result<(), Error> {
+    pub(crate) fn maybe_embed_rows(&self, collection: &str, rows: &mut [Row]) -> Result<(), Error> {
         let Some(emb) = self.embedder.as_ref() else {
             return Ok(());
         };
@@ -1264,6 +1285,11 @@ impl Db {
             .is_none_or(|c| !c.has_vec())
         {
             return Ok(());
+        }
+        if let Some(prov) = emb.network_provider()
+            && let Some(policy) = self.capability_policy()
+        {
+            policy.check_network_model_allowed(prov)?;
         }
         if emb.is_strict_remote() {
             embed_rows_slice_strict(emb.as_ref(), rows)?;

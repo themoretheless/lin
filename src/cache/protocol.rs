@@ -82,6 +82,10 @@ impl CacheEntry {
 /// Client and inter-node Commands over the custom binary protocol.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum CacheRequest {
+    // --- Session Authentication ---
+    Auth {
+        token: String,
+    },
     // --- Basic & String Operations ---
     Ping(Option<String>),
     Get {
@@ -398,10 +402,7 @@ pub fn read_frame_buf<R: Read, T: for<'de> Deserialize<'de>>(
     let expected = len as usize;
     buf.clear();
     buf.reserve(expected.min(64 * 1024));
-    let n = r
-        .take(u64::from(len))
-        .read_to_end(buf)
-        .map_err(cache_err)?;
+    let n = r.take(u64::from(len)).read_to_end(buf).map_err(cache_err)?;
     if n != expected {
         return Err(cache_err(format!(
             "truncated frame payload: expected {expected} bytes, got {n}"

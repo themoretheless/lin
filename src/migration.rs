@@ -399,9 +399,12 @@ pub fn diff_catalogs(from: &Catalog, to: &Catalog) -> SchemaDiffReport {
             .iter()
             .any(|(kind, _, _)| *kind == SchemaChangeKind::ChangeEmbedder);
 
-    let forward_compatible = changes
-        .iter()
-        .all(|(kind, _, _)| matches!(kind, SchemaChangeKind::AddIndex | SchemaChangeKind::RemoveIndex));
+    let forward_compatible = changes.iter().all(|(kind, _, _)| {
+        matches!(
+            kind,
+            SchemaChangeKind::AddIndex | SchemaChangeKind::RemoveIndex
+        )
+    });
 
     let downgrade_feasible = !irreversible && !has_incompatible_type;
 
@@ -514,7 +517,10 @@ fn rename_field_in_pred(pred: &mut Pred, from: &str, to: &str) {
 fn cell_matches_type(cell: &Cell, ty: Type) -> bool {
     match (cell, ty) {
         (Cell::Null, _) => true,
-        (Cell::Text(_) | Cell::SmallText(_), Type::Text | Type::Var | Type::Id | Type::Uri | Type::Rel) => true,
+        (
+            Cell::Text(_) | Cell::SmallText(_),
+            Type::Text | Type::Var | Type::Id | Type::Uri | Type::Rel,
+        ) => true,
         (Cell::Int(_), Type::I64) => true,
         (Cell::Float(f), Type::F64) => f.is_finite(),
         (Cell::Int(_), Type::F64) => true,
@@ -552,7 +558,12 @@ fn convert_cell(cell: Option<&Cell>, to_type: Type, required: bool) -> Result<Ce
         },
         Type::I64 => match c {
             Cell::Int(n) | Cell::Time(n) => Ok(Cell::Int(*n)),
-            Cell::Float(f) if f.is_finite() && f.fract() == 0.0 && *f >= i64::MIN as f64 && *f < i64::MAX as f64 => {
+            Cell::Float(f)
+                if f.is_finite()
+                    && f.fract() == 0.0
+                    && *f >= i64::MIN as f64
+                    && *f < i64::MAX as f64 =>
+            {
                 Ok(Cell::Int(*f as i64))
             }
             Cell::Bool(b) => Ok(Cell::Int(i64::from(*b))),
@@ -625,7 +636,19 @@ pub fn dry_run_migration(db: &Db, plan: &[MigrationPlan]) -> Result<MigrationDry
     let mut staged_cat = db.catalog.clone();
     let mut staged_rows: BTreeMap<String, Vec<Row>> = BTreeMap::new();
     for cname in staged_cat.collections.keys() {
-        staged_rows.insert(cname.clone(), db.store.collection(cname).to_vec());
+        let rows = if db.store.is_disk_backed(cname) {
+            let mut loaded = Vec::new();
+            if let Some(eng) = db.store.disk_engine_read() {
+                eng.scan_projected(cname, None, |r| {
+                    loaded.push(r.clone());
+                    Ok(true)
+                })?;
+            }
+            loaded
+        } else {
+            db.store.collection(cname).to_vec()
+        };
+        staged_rows.insert(cname.clone(), rows);
     }
 
     let mut affected_rows = 0usize;
@@ -697,7 +720,10 @@ pub fn dry_run_migration(db: &Db, plan: &[MigrationPlan]) -> Result<MigrationDry
                     ));
                     continue;
                 }
-                if !staged_cat.collections[collection].fields.contains_key(field) {
+                if !staged_cat.collections[collection]
+                    .fields
+                    .contains_key(field)
+                {
                     dependency_conflicts.push(format!(
                         "step {}: unknown field `{collection}.{field}`",
                         step_idx + 1
@@ -709,7 +735,10 @@ pub fn dry_run_migration(db: &Db, plan: &[MigrationPlan]) -> Result<MigrationDry
                 for idx in staged_cat.indexes.values() {
                     if &idx.collection == collection
                         && (idx.fields.iter().any(|f| f == field)
-                            || idx.pred.as_ref().is_some_and(|p| pred_mentions_field(p, field)))
+                            || idx
+                                .pred
+                                .as_ref()
+                                .is_some_and(|p| pred_mentions_field(p, field)))
                     {
                         dependency_conflicts.push(format!(
                             "step {}: field `{collection}.{field}` is referenced by index `{}`",
@@ -748,22 +777,22 @@ pub fn dry_run_migration(db: &Db, plan: &[MigrationPlan]) -> Result<MigrationDry
                         blocked = true;
                     }
                 }
-                    if let Some(ref fpred) = staged_cat.collections[collection].filter
-                        && pred_mentions_field(fpred, field)
-                    {
-                        dependency_conflicts.push(format!(
-                            "step {}: field `{collection}.{field}` is referenced by collection filter",
-                            step_idx + 1
-                        ));
+                if let Some(ref fpred) = staged_cat.collections[collection].filter
+                    && pred_mentions_field(fpred, field)
+                {
+                    dependency_conflicts.push(format!(
+                        "step {}: field `{collection}.{field}` is referenced by collection filter",
+                        step_idx + 1
+                    ));
+                    blocked = true;
+                }
+                for c in staged_cat.constraints.values() {
+                    if let Some(reason) = constraint_field_drop_conflict(c, collection, field) {
+                        dependency_conflicts.push(format!("step {}: {reason}", step_idx + 1));
                         blocked = true;
                     }
-                    for c in staged_cat.constraints.values() {
-                        if let Some(reason) = constraint_field_drop_conflict(c, collection, field) {
-                            dependency_conflicts.push(format!("step {}: {reason}", step_idx + 1));
-                            blocked = true;
-                        }
-                    }
-                    if blocked {
+                }
+                if blocked {
                     continue;
                 }
                 let removed = staged_cat
@@ -898,9 +927,13 @@ pub fn dry_run_migration(db: &Db, plan: &[MigrationPlan]) -> Result<MigrationDry
                         step_idx + 1
                     )));
                 }
-                if matches!(from.as_str(), "docs" | "facts" | "catalog" | "users" | "orders")
-                    || matches!(to.as_str(), "docs" | "facts" | "catalog" | "users" | "orders")
-                {
+                if matches!(
+                    from.as_str(),
+                    "docs" | "facts" | "catalog" | "users" | "orders"
+                ) || matches!(
+                    to.as_str(),
+                    "docs" | "facts" | "catalog" | "users" | "orders"
+                ) {
                     dependency_conflicts.push(format!(
                         "step {}: cannot rename built-in collection (`{from}` -> `{to}`)",
                         step_idx + 1
@@ -1058,10 +1091,12 @@ fn constraint_field_drop_conflict(
 ) -> Option<String> {
     use crate::constraints::ConstraintKind;
     match &c.kind {
-        ConstraintKind::NotNull { field: cf } if c.collection == collection && cf == field => Some(format!(
-            "field `{collection}.{field}` is referenced by NOT NULL constraint `{}`",
-            c.name
-        )),
+        ConstraintKind::NotNull { field: cf } if c.collection == collection && cf == field => {
+            Some(format!(
+                "field `{collection}.{field}` is referenced by NOT NULL constraint `{}`",
+                c.name
+            ))
+        }
         ConstraintKind::Check(chk)
             if c.collection == collection && pred_mentions_field(&chk.pred, field) =>
         {
@@ -1345,7 +1380,10 @@ pub fn apply_migration(
                             "cannot drop primary key `{collection}.id`"
                         )));
                     }
-                    if !db.catalog.collections[collection].fields.contains_key(field) {
+                    if !db.catalog.collections[collection]
+                        .fields
+                        .contains_key(field)
+                    {
                         return Err(Error::check(format!(
                             "unknown field `{collection}.{field}`"
                         )));
@@ -1430,9 +1468,7 @@ pub fn apply_migration(
                         )));
                     }
                     if !db.catalog.collections[collection].fields.contains_key(from) {
-                        return Err(Error::check(format!(
-                            "unknown field `{collection}.{from}`"
-                        )));
+                        return Err(Error::check(format!("unknown field `{collection}.{from}`")));
                     }
                     if db.catalog.collections[collection].fields.contains_key(to) {
                         return Err(Error::check(format!(
@@ -1510,9 +1546,13 @@ pub fn apply_migration(
                             "unknown collection `{from}`"
                         )));
                     }
-                    if matches!(from.as_str(), "docs" | "facts" | "catalog" | "users" | "orders")
-                        || matches!(to.as_str(), "docs" | "facts" | "catalog" | "users" | "orders")
-                    {
+                    if matches!(
+                        from.as_str(),
+                        "docs" | "facts" | "catalog" | "users" | "orders"
+                    ) || matches!(
+                        to.as_str(),
+                        "docs" | "facts" | "catalog" | "users" | "orders"
+                    ) {
                         return Err(Error::check(format!(
                             "cannot rename built-in collection (`{from}` -> `{to}`)"
                         )));
@@ -1555,12 +1595,16 @@ pub fn apply_migration(
                         }
                     }
                     rename_collection_in_constraints(&mut db.catalog.constraints, from, to);
+                    if db.store.is_disk_backed(from) {
+                        db.store.try_promote_disk_col(from)?;
+                    }
                     let moved_rows = db.store.collections.remove(from).unwrap_or_default();
                     rows_migrated += moved_rows.len();
                     db.store.collections.insert(to.clone(), moved_rows);
                     db.store.fts.remove(from);
                     db.store.hnsw.remove(from);
                     db.store.by_id.remove(from);
+                    db.store.col_counts.remove(from);
                 }
                 MigrationPlan::ConvertFieldType {
                     collection,
@@ -1620,9 +1664,8 @@ pub fn apply_migration(
             let mut live = crate::index::LiveIndex::new(idx_def.clone());
             let rows = db.store.collection(&idx_def.collection);
             for (row_i, row) in rows.iter().enumerate() {
-                live.insert_at_new(row_i, row).map_err(|msg| {
-                    Error::runtime(msg).with_collection(&idx_def.collection)
-                })?;
+                live.insert_at_new(row_i, row)
+                    .map_err(|msg| Error::runtime(msg).with_collection(&idx_def.collection))?;
             }
             db.store.indexes.insert(label.clone(), live);
         }
@@ -1643,6 +1686,22 @@ pub fn apply_migration(
         db.store.r#gen = db.store.r#gen.saturating_add(1);
         db.clear_plan_cache();
         db.reader_cache = None;
+        if let Ok(mut m) = db.col_mirrors.write() {
+            m.clear();
+        }
+        if let Ok(mut v) = db.vec_matrices.write() {
+            v.clear();
+        }
+        if let Ok(mut mv) = db.mat_views.write() {
+            mv.clear();
+        }
+        if let Ok(mut iv) = db.interval_indexes.write() {
+            iv.clear();
+        }
+        #[cfg(feature = "gpu")]
+        if let Ok(mut gc) = db.gpu_cache.lock() {
+            *gc = Default::default();
+        }
 
         if let Some(p) = db.persist.as_mut() {
             p.catalog_hash = db.catalog.hash_str().to_string();

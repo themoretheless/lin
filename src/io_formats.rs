@@ -236,7 +236,10 @@ impl<'a> JsonParser<'a> {
             let key = self.parse_string()?;
             self.skip_ws();
             if self.src.get(self.pos) != Some(&b':') {
-                return Err(format!("expected `:` after key `{key}` at byte {}", self.pos));
+                return Err(format!(
+                    "expected `:` after key `{key}` at byte {}",
+                    self.pos
+                ));
             }
             self.pos += 1;
             let val = self.parse_value(depth + 1)?;
@@ -281,10 +284,7 @@ impl<'a> JsonParser<'a> {
                     return Ok(JsonVal::Array(items));
                 }
                 _ => {
-                    return Err(format!(
-                        "expected `,` or `]` in array at byte {}",
-                        self.pos
-                    ));
+                    return Err(format!("expected `,` or `]` in array at byte {}", self.pos));
                 }
             }
         }
@@ -354,8 +354,9 @@ impl<'a> JsonParser<'a> {
                                 return Err("unpaired UTF-16 high surrogate".to_string());
                             }
                         } else {
-                            let ch = char::from_u32(u32::from(hi))
-                                .ok_or_else(|| "invalid Unicode scalar in \\u escape".to_string())?;
+                            let ch = char::from_u32(u32::from(hi)).ok_or_else(|| {
+                                "invalid Unicode scalar in \\u escape".to_string()
+                            })?;
                             out.push(ch);
                         }
                     }
@@ -509,9 +510,7 @@ fn json_val_to_cell(
             Some(Type::Text | Type::Var | Type::Id | Type::Uri | Type::Rel) => {
                 Ok(Cell::from_text(&n.to_string()))
             }
-            Some(other) if other != Type::I64 => {
-                Err(format!("expected {}, got int", other.name()))
-            }
+            Some(other) if other != Type::I64 => Err(format!("expected {}, got int", other.name())),
             _ => Ok(Cell::Int(n)),
         },
         JsonVal::Float(f) => match target_ty {
@@ -764,7 +763,11 @@ fn read_csv_record<R: BufRead>(
             .fill_buf()
             .map_err(|e| Error::io(format!("csv read error: {e}")))?;
         if buf.is_empty() {
-            if raw.is_empty() && fields.is_empty() && cur_bytes.is_empty() && state == State::FieldStart {
+            if raw.is_empty()
+                && fields.is_empty()
+                && cur_bytes.is_empty()
+                && state == State::FieldStart
+            {
                 return Ok(CsvRecordOutcome::Eof);
             }
             if state == State::Quoted {
@@ -814,10 +817,18 @@ fn read_csv_record<R: BufRead>(
                         state = State::Quoted;
                     }
                     b',' => {
-                        fields.push(CsvField {
-                            value: String::new(),
-                            was_quoted: false,
-                        });
+                        if parse_err.is_none() {
+                            if fields.len() >= 4_096 {
+                                parse_err = Some(
+                                    "CSV record exceeds maximum column count (4096)".to_string(),
+                                );
+                            } else {
+                                fields.push(CsvField {
+                                    value: String::new(),
+                                    was_quoted: false,
+                                });
+                            }
+                        }
                         cur_bytes.clear();
                         cur_quoted = false;
                     }
@@ -837,18 +848,28 @@ fn read_csv_record<R: BufRead>(
                 },
                 State::Unquoted => match b {
                     b',' => {
-                        let s = String::from_utf8(std::mem::take(&mut cur_bytes)).unwrap_or_else(
-                            |e| {
-                                if parse_err.is_none() {
+                        if parse_err.is_none() {
+                            let s = String::from_utf8(std::mem::take(&mut cur_bytes))
+                                .unwrap_or_else(|e| {
                                     parse_err = Some(format!("invalid UTF-8 in CSV field: {e}"));
+                                    String::new()
+                                });
+                            if parse_err.is_none() {
+                                if fields.len() >= 4_096 {
+                                    parse_err = Some(
+                                        "CSV record exceeds maximum column count (4096)"
+                                            .to_string(),
+                                    );
+                                } else {
+                                    fields.push(CsvField {
+                                        value: s,
+                                        was_quoted: false,
+                                    });
                                 }
-                                String::new()
-                            },
-                        );
-                        fields.push(CsvField {
-                            value: s,
-                            was_quoted: false,
-                        });
+                            }
+                        } else {
+                            cur_bytes.clear();
+                        }
                         cur_quoted = false;
                         state = State::FieldStart;
                     }
@@ -861,7 +882,8 @@ fn read_csv_record<R: BufRead>(
                     }
                     b'"' => {
                         if parse_err.is_none() {
-                            parse_err = Some("unescaped quote inside unquoted CSV field".to_string());
+                            parse_err =
+                                Some("unescaped quote inside unquoted CSV field".to_string());
                         }
                     }
                     other => {
@@ -885,18 +907,28 @@ fn read_csv_record<R: BufRead>(
                         state = State::Quoted;
                     }
                     b',' => {
-                        let s = String::from_utf8(std::mem::take(&mut cur_bytes)).unwrap_or_else(
-                            |e| {
-                                if parse_err.is_none() {
+                        if parse_err.is_none() {
+                            let s = String::from_utf8(std::mem::take(&mut cur_bytes))
+                                .unwrap_or_else(|e| {
                                     parse_err = Some(format!("invalid UTF-8 in CSV field: {e}"));
+                                    String::new()
+                                });
+                            if parse_err.is_none() {
+                                if fields.len() >= 4_096 {
+                                    parse_err = Some(
+                                        "CSV record exceeds maximum column count (4096)"
+                                            .to_string(),
+                                    );
+                                } else {
+                                    fields.push(CsvField {
+                                        value: s,
+                                        was_quoted: true,
+                                    });
                                 }
-                                String::new()
-                            },
-                        );
-                        fields.push(CsvField {
-                            value: s,
-                            was_quoted: true,
-                        });
+                            }
+                        } else {
+                            cur_bytes.clear();
+                        }
                         cur_quoted = false;
                         state = State::FieldStart;
                     }
@@ -909,8 +941,9 @@ fn read_csv_record<R: BufRead>(
                     }
                     _ => {
                         if parse_err.is_none() {
-                            parse_err =
-                                Some("unexpected character after closing quote in CSV field".to_string());
+                            parse_err = Some(
+                                "unexpected character after closing quote in CSV field".to_string(),
+                            );
                         }
                         state = State::Unquoted;
                     }
@@ -1048,7 +1081,9 @@ pub fn infer_jsonl_schema<R: BufRead>(
             &mut fnv,
         )? {
             BoundedReadOutcome::Eof => break,
-            BoundedReadOutcome::RowTooLong { byte_offset, len, .. } => {
+            BoundedReadOutcome::RowTooLong {
+                byte_offset, len, ..
+            } => {
                 return Err(Error::resource_limit(format!(
                     "row {} (byte {byte_offset}): length {len} exceeds max_row_bytes {}",
                     sampled_rows + 1,
@@ -1178,7 +1213,11 @@ pub fn infer_csv_schema<R: BufRead>(
                 )));
             }
             CsvRecordOutcome::Record { fields, .. } => {
-                if fields.len() == 1 && !fields[0].was_quoted && fields[0].value.is_empty() && headers.len() > 1 {
+                if fields.len() == 1
+                    && !fields[0].was_quoted
+                    && fields[0].value.is_empty()
+                    && headers.len() > 1
+                {
                     continue;
                 }
                 sampled_rows += 1;
@@ -1199,8 +1238,7 @@ pub fn infer_csv_schema<R: BufRead>(
                         inferred.insert(h.clone(), Some(exp_ty));
                     } else {
                         let ty = infer_csv_scalar_type(&cell_f.value, cell_f.was_quoted);
-                        let merged =
-                            merge_inferred_type(inferred.get(h).copied().flatten(), ty);
+                        let merged = merge_inferred_type(inferred.get(h).copied().flatten(), ty);
                         inferred.insert(h.clone(), Some(merged));
                     }
                 }
@@ -1269,8 +1307,7 @@ fn ensure_collection_for_rows(
     if !field_types.contains_key("id") {
         field_types.insert("id".to_string(), Type::Text);
     }
-    let mut col_fields: Vec<(String, crate::ast::TypeExpr)> =
-        Vec::with_capacity(field_types.len());
+    let mut col_fields: Vec<(String, crate::ast::TypeExpr)> = Vec::with_capacity(field_types.len());
     for (fname, ty) in &field_types {
         if !is_valid_lin_ident(fname) {
             return Err(Error::runtime(format!(
@@ -1289,12 +1326,7 @@ fn ensure_collection_for_rows(
                     _ => None,
                 })
                 .unwrap_or(32);
-            let raw_model = db
-                .catalog
-                .embed_id
-                .split('/')
-                .next()
-                .unwrap_or("hash");
+            let raw_model = db.catalog.embed_id.split('/').next().unwrap_or("hash");
             let clean_model: String = raw_model
                 .chars()
                 .map(|c| {
@@ -1691,11 +1723,10 @@ fn coerce_csv_cell(
             .parse::<i64>()
             .map(Cell::Time)
             .map_err(|_| (format!("cannot parse `{raw_val}` as timestamp i64"), false)),
-        Some(Type::Vec) => parse_vec_str(raw_val, expected_vec_dim)
-            .map_err(|msg| {
-                let is_model = msg.contains("embedding dimension mismatch");
-                (msg, is_model)
-            }),
+        Some(Type::Vec) => parse_vec_str(raw_val, expected_vec_dim).map_err(|msg| {
+            let is_model = msg.contains("embedding dimension mismatch");
+            (msg, is_model)
+        }),
         None => {
             if was_quoted {
                 return Ok(Cell::from_text(raw_val));
@@ -1985,9 +2016,12 @@ fn format_row_jsonl(row: &Row, line: &mut String) {
 }
 
 fn query_has_explicit_sort(q: &Query) -> bool {
-    q.steps
-        .iter()
-        .any(|s| matches!(s, Step::Sort { .. } | Step::Search { .. } | Step::ArgExtremum { .. }))
+    q.steps.iter().any(|s| {
+        matches!(
+            s,
+            Step::Sort { .. } | Step::Search { .. } | Step::ArgExtremum { .. }
+        )
+    })
 }
 
 fn sort_rows_deterministically(rows: &mut [Row]) {
@@ -2024,7 +2058,10 @@ fn validate_export_query(db: &Db, query: &str) -> Result<Query, Error> {
 }
 
 fn export_unbounded_query(q: Query) -> Query {
-    if q.steps.iter().any(|s| matches!(s, crate::ast::Step::Take { .. })) {
+    if q.steps
+        .iter()
+        .any(|s| matches!(s, crate::ast::Step::Take { .. }))
+    {
         q
     } else {
         let mut out = q;
@@ -2077,8 +2114,7 @@ pub fn export_jsonl_writer<W: Write>(
 }
 
 fn write_csv_field<W: Write>(writer: &mut W, s: &str, force_quotes: bool) -> Result<(), Error> {
-    let needs_quotes =
-        force_quotes || s.bytes().any(|b| matches!(b, b',' | b'"' | b'\n' | b'\r'));
+    let needs_quotes = force_quotes || s.bytes().any(|b| matches!(b, b',' | b'"' | b'\n' | b'\r'));
     if !needs_quotes {
         return writer
             .write_all(s.as_bytes())
@@ -2114,8 +2150,7 @@ fn write_csv_cell<W: Write>(writer: &mut W, cell: &Cell) -> Result<(), Error> {
         }
         Cell::Float(f) => {
             if f.is_finite() {
-                write!(writer, "{f}")
-                    .map_err(|e| Error::io(format!("CSV export write error: {e}")))
+                write!(writer, "{f}").map_err(|e| Error::io(format!("CSV export write error: {e}")))
             } else {
                 Ok(())
             }
@@ -2307,6 +2342,13 @@ pub fn import_columnar_ipc_batches<R: BufRead>(
             .read_exact(&mut payload)
             .map_err(|e| Error::corrupt(format!("IPC truncated frame payload: {e}")))?;
         let batch = RecordBatch::from_wire_bytes(&payload)?;
+        total_bytes = total_bytes.saturating_add(batch.byte_size());
+        if total_bytes > limits.max_total_bytes {
+            return Err(Error::resource_limit(format!(
+                "IPC decoded batches exceeded max_total_bytes ({})",
+                limits.max_total_bytes
+            )));
+        }
         out.push(batch);
     }
     Ok(out)
@@ -2377,11 +2419,7 @@ pub fn import_csv_path(
 }
 
 /// Export query results as JSONL to `path`, enforcing [`CapabilityPolicy`](crate::security::CapabilityPolicy) path sandboxing and capabilities (`A-04`).
-pub fn export_jsonl_path(
-    db: &mut Db,
-    query: &str,
-    path: impl AsRef<Path>,
-) -> Result<usize, Error> {
+pub fn export_jsonl_path(db: &mut Db, query: &str, path: impl AsRef<Path>) -> Result<usize, Error> {
     let _ = validate_export_query(db, query)?;
     let resolved = resolve_io_path(db, path.as_ref())?;
     let file = std::fs::File::create(&resolved)
@@ -2391,11 +2429,7 @@ pub fn export_jsonl_path(
 }
 
 /// Export query results as CSV to `path`, enforcing [`CapabilityPolicy`](crate::security::CapabilityPolicy) path sandboxing and capabilities (`A-04`).
-pub fn export_csv_path(
-    db: &mut Db,
-    query: &str,
-    path: impl AsRef<Path>,
-) -> Result<usize, Error> {
+pub fn export_csv_path(db: &mut Db, query: &str, path: impl AsRef<Path>) -> Result<usize, Error> {
     let _ = validate_export_query(db, query)?;
     let resolved = resolve_io_path(db, path.as_ref())?;
     let file = std::fs::File::create(&resolved)

@@ -528,8 +528,18 @@ impl FtsIndex {
 
     /// Positions where `tok` currently matches, borrowed when no pending edits exist.
     pub fn matches_cow<'a>(&'a self, tok: &str) -> Option<std::borrow::Cow<'a, [usize]>> {
-        let dels = self.inner.dels.get(tok).map(|v| v.as_slice()).unwrap_or(&[]);
-        let adds = self.inner.adds.get(tok).map(|v| v.as_slice()).unwrap_or(&[]);
+        let dels = self
+            .inner
+            .dels
+            .get(tok)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[]);
+        let adds = self
+            .inner
+            .adds
+            .get(tok)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[]);
         if dels.is_empty() && adds.is_empty() {
             return self
                 .inner
@@ -626,19 +636,11 @@ impl FtsIndex {
             .postings
             .get(tok)
             .map_or(&[][..], |v| v.as_slice());
-        let adds = self
-            .inner
-            .adds
-            .get(tok)
-            .map_or(&[][..], |v| v.as_slice());
+        let adds = self.inner.adds.get(tok).map_or(&[][..], |v| v.as_slice());
         if base.is_empty() && adds.is_empty() {
             return Some(Vec::new());
         }
-        let dels = self
-            .inner
-            .dels
-            .get(tok)
-            .map_or(&[][..], |v| v.as_slice());
+        let dels = self.inner.dels.get(tok).map_or(&[][..], |v| v.as_slice());
         if dels.is_empty() && adds.is_empty() {
             let cap = base.len().min(k);
             let end = if cap == 0 || base[cap - 1] < max_exclusive {
@@ -922,8 +924,7 @@ impl FtsIndex {
                 if !seen_terms.insert(term) {
                     continue;
                 }
-                if let Some(dist) =
-                    bounded_levenshtein(q_tok, term, max_edits, cfg.prefix_lock)
+                if let Some(dist) = bounded_levenshtein(q_tok, term, max_edits, cfg.prefix_lock)
                     && dist > 0
                 {
                     expanded.push((dist, term));
@@ -1027,8 +1028,10 @@ impl FtsIndex {
             fields.push(read_str(bytes, &mut i)?);
         }
         let nterms = read_u32(bytes, &mut i)? as usize;
-        let mut postings =
-            FxHashMap::with_capacity_and_hasher(nterms.min((bytes.len() - i) / 8), Default::default());
+        let mut postings = FxHashMap::with_capacity_and_hasher(
+            nterms.min((bytes.len() - i) / 8),
+            Default::default(),
+        );
         for _ in 0..nterms {
             let tok = read_arc_str(bytes, &mut i)?;
             let n = read_u32(bytes, &mut i)? as usize;
@@ -1148,9 +1151,8 @@ impl FtsIndex {
             }
         }
 
-        let valid = unsorted_base_terms == 0
-            && overlap_add_del_terms == 0
-            && out_of_bounds_postings == 0;
+        let valid =
+            unsorted_base_terms == 0 && overlap_add_del_terms == 0 && out_of_bounds_postings == 0;
         FtsInvariantReport {
             valid,
             unsorted_base_terms,
@@ -1790,7 +1792,15 @@ fn collect_tokens_into_buffers(
     let base_ptr = scratch.as_ptr() as usize;
     for_each_word(scratch, |word| {
         let word_offset = (word.as_ptr() as usize) - base_ptr;
-        tokens.push((word_offset as u32, (word_offset + word.len()) as u32));
+        if let (Ok(s), Ok(e)) = (
+            u32::try_from(word_offset),
+            word_offset
+                .checked_add(word.len())
+                .ok_or(())
+                .and_then(|end| u32::try_from(end).map_err(|_| ())),
+        ) {
+            tokens.push((s, e));
+        }
     });
 
     let bytes = scratch.as_bytes();
@@ -1865,12 +1875,7 @@ pub fn write_fts(
     write_fts_ext(data, name, idx, generation, nrows, true)
 }
 
-fn write_fts_encoded(
-    data: &Path,
-    name: &str,
-    body: &[u8],
-    sync_parent: bool,
-) -> Result<(), Error> {
+fn write_fts_encoded(data: &Path, name: &str, body: &[u8], sync_parent: bool) -> Result<(), Error> {
     let dir = fts_dir(data);
     fs::create_dir_all(&dir).map_err(io_err)?;
     let path = fts_path(data, name);
@@ -2504,7 +2509,15 @@ mod pending_order_tests {
             Some(vec![0, 3, 5])
         );
 
-        for q in ["rust_wal", "RUST_WAL", "ёж", "ЁЖ", "οδος", "ΟΔΟΣ", "absent_tok"] {
+        for q in [
+            "rust_wal",
+            "RUST_WAL",
+            "ёж",
+            "ЁЖ",
+            "οδος",
+            "ΟΔΟΣ",
+            "absent_tok",
+        ] {
             for k in [0, 1, 5, 10, 500] {
                 for max_excl in [0, 10, 50, rows.len()] {
                     let got = index.single_alnum_term_first_k(q, k, max_excl).unwrap();
@@ -2527,8 +2540,20 @@ mod pending_order_tests {
         }
 
         // Queries that must decline the fast-path (`None`).
-        for rejected in ["", "  rust_wal", "rust_wal ", "rust wal", "rust*", "rust-wal", "a!b"] {
-            assert_eq!(index.single_alnum_term_first_k(rejected, 10, 200), None, "{rejected:?}");
+        for rejected in [
+            "",
+            "  rust_wal",
+            "rust_wal ",
+            "rust wal",
+            "rust*",
+            "rust-wal",
+            "a!b",
+        ] {
+            assert_eq!(
+                index.single_alnum_term_first_k(rejected, 10, 200),
+                None,
+                "{rejected:?}"
+            );
         }
 
         // Non-standard indexed fields outside {title, body, snippet} must also decline (`None`).
@@ -2584,12 +2609,7 @@ fn merge_edits(base: &[usize], dels: &[usize], adds: &[usize]) -> Vec<usize> {
 
 /// Bounded Levenshtein edit distance returning `Some(distance)` iff `distance <= max_edits`
 /// and the first `prefix_lock` Unicode characters match (`LIN-0936`).
-pub fn bounded_levenshtein(
-    a: &str,
-    b: &str,
-    max_edits: u8,
-    prefix_lock: usize,
-) -> Option<u8> {
+pub fn bounded_levenshtein(a: &str, b: &str, max_edits: u8, prefix_lock: usize) -> Option<u8> {
     if a == b {
         return Some(0);
     }
@@ -2653,9 +2673,7 @@ fn bounded_edit_slice<T: PartialEq>(a: &[T], b: &[T], max_d: usize) -> Option<u8
         let mut row_min = curr[0];
         for j in lo..=hi {
             let cost = usize::from(a[i - 1] != b[j - 1]);
-            let v = (prev[j] + 1)
-                .min(curr[j - 1] + 1)
-                .min(prev[j - 1] + cost);
+            let v = (prev[j] + 1).min(curr[j - 1] + 1).min(prev[j - 1] + cost);
             curr[j] = v;
             if v < row_min {
                 row_min = v;

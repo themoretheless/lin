@@ -410,7 +410,8 @@ pub struct PreparedNamed {
     pub(crate) append_only: bool,
     pub(crate) schema: bool,
     pub(crate) param_names: Vec<String>,
-    pub(crate) expectations: std::collections::BTreeMap<String, Vec<crate::check::ParamExpectation>>,
+    pub(crate) expectations:
+        std::collections::BTreeMap<String, Vec<crate::check::ParamExpectation>>,
 }
 
 /// Validated, AST-bound statement bundle produced by [`PreparedNamed::bind`] (`LIN-0458`).
@@ -454,10 +455,8 @@ impl PreparedNamed {
                 .or_else(|| raw_name.strip_prefix('$'))
                 .unwrap_or(raw_name);
             if clean.is_empty() {
-                return Err(
-                    Error::check("named parameter cannot have an empty name")
-                        .with_code(crate::error::ErrorCode::CheckSchema),
-                );
+                return Err(Error::check("named parameter cannot have an empty name")
+                    .with_code(crate::error::ErrorCode::CheckSchema));
             }
             if !self.expectations.contains_key(clean) {
                 return Err(Error::check(format!(
@@ -476,10 +475,8 @@ impl PreparedNamed {
 
         for req in &self.param_names {
             if !seen_provided.contains(req.as_str()) {
-                return Err(Error::check(format!(
-                    "missing named parameter `{req}`"
-                ))
-                .with_code(crate::error::ErrorCode::CheckSchema));
+                return Err(Error::check(format!("missing named parameter `{req}`"))
+                    .with_code(crate::error::ErrorCode::CheckSchema));
             }
         }
 
@@ -547,6 +544,7 @@ impl BoundNamed {
     }
 
     pub fn run_read(&self, db: &ReadDb) -> Result<super::Handle, Error> {
+        db.as_db().check_capability_stmts(&self.stmts)?;
         if self.writes {
             return Err(
                 Error::permission_denied("read-only snapshot: writes not allowed")
@@ -606,7 +604,10 @@ fn infer_query_schema_info(
                 (Some(c.clone()), collection_fields_info(cat, c))
             }
         }
-        Source::Page(_) => (Some("docs".to_string()), collection_fields_info(cat, "docs")),
+        Source::Page(_) => (
+            Some("docs".to_string()),
+            collection_fields_info(cat, "docs"),
+        ),
         Source::Catalog => (
             Some("catalog".to_string()),
             collection_fields_info(cat, "catalog"),
@@ -622,7 +623,12 @@ fn infer_query_schema_info(
 
     for step in &q.steps {
         match step {
-            Step::Filter(_) | Step::Sort { .. } | Step::Skip { .. } | Step::Take { .. } | Step::Search { .. } | Step::ArgExtremum { .. } => {}
+            Step::Filter(_)
+            | Step::Sort { .. }
+            | Step::Skip { .. }
+            | Step::Take { .. }
+            | Step::Search { .. }
+            | Step::ArgExtremum { .. } => {}
             Step::Join { collection, .. } => {
                 for (rk, rty) in collection_fields_info(cat, collection) {
                     let qual = format!("{collection}.{rk}");
@@ -723,8 +729,9 @@ fn infer_query_schema_info(
                         crate::ast::AggFunc::Count | crate::ast::AggFunc::DCount(_) => {
                             "i64".to_string()
                         }
-                        crate::ast::AggFunc::Avg(_)
-                        | crate::ast::AggFunc::Percentile { .. } => "f64".to_string(),
+                        crate::ast::AggFunc::Avg(_) | crate::ast::AggFunc::Percentile { .. } => {
+                            "f64".to_string()
+                        }
                         crate::ast::AggFunc::Sum(f)
                         | crate::ast::AggFunc::Min(f)
                         | crate::ast::AggFunc::Max(f) => lookup_ty(&cols, &f.as_str()),
@@ -737,7 +744,12 @@ fn infer_query_schema_info(
                 }
                 cols = next;
             }
-            Step::Window { func, field, as_field, .. } => {
+            Step::Window {
+                func,
+                field,
+                as_field,
+                ..
+            } => {
                 let wty = match func {
                     crate::window::WindowFunction::RowNumber
                     | crate::window::WindowFunction::Rank
@@ -811,8 +823,7 @@ pub(crate) fn classify_docs_wing_indexes(
                 && live_idx.def.fields[1] == "ts"
             {
                 has_wing_ts = true;
-            } else if live_idx.def.pred.is_some()
-                || live_idx.def.fields.iter().any(|f| f == "wing")
+            } else if live_idx.def.pred.is_some() || live_idx.def.fields.iter().any(|f| f == "wing")
             {
                 has_complex = true;
             }
@@ -837,9 +848,11 @@ impl Db {
         };
         if records.is_empty()
             || records.iter().any(record_needs_now)
-            || records
-                .iter()
-                .any(|r| r.fields.iter().any(|(k, _)| !matches!(k.as_str(), "s" | "p" | "o")))
+            || records.iter().any(|r| {
+                r.fields
+                    .iter()
+                    .any(|(k, _)| !matches!(k.as_str(), "s" | "p" | "o"))
+            })
         {
             return None;
         }
@@ -931,7 +944,11 @@ impl Db {
         let Source::Collection(collection) = &q.source else {
             return None;
         };
-        if !q.ignore_filter && cat.collection(collection).is_some_and(|c| c.filter.is_some()) {
+        if !q.ignore_filter
+            && cat
+                .collection(collection)
+                .is_some_and(|c| c.filter.is_some())
+        {
             return None;
         }
         let Some(Step::Filter(first_pred)) = q.steps.first() else {
@@ -955,8 +972,12 @@ impl Db {
             return None;
         }
         let (rel, depth, is_hop) = match q.steps.get(1)? {
-            Step::Graph { rel, depth } => (rel.as_str(), depth.unwrap_or(1).clamp(1, 3) as usize, false),
-            Step::Hop { rel, depth } => (rel.as_str(), depth.unwrap_or(1).clamp(1, 3) as usize, true),
+            Step::Graph { rel, depth } => {
+                (rel.as_str(), depth.unwrap_or(1).clamp(1, 3) as usize, false)
+            }
+            Step::Hop { rel, depth } => {
+                (rel.as_str(), depth.unwrap_or(1).clamp(1, 3) as usize, true)
+            }
             _ => return None,
         };
         let mut skip = 0usize;
@@ -1150,14 +1171,15 @@ impl Db {
         }))
     }
 
-    pub(crate) fn try_extract_scan_project(
-        q: &Query,
-        cat: &Catalog,
-    ) -> Option<ScanProjectPlan> {
+    pub(crate) fn try_extract_scan_project(q: &Query, cat: &Catalog) -> Option<ScanProjectPlan> {
         let Source::Collection(collection) = &q.source else {
             return None;
         };
-        if !q.ignore_filter && cat.collection(collection).is_some_and(|c| c.filter.is_some()) {
+        if !q.ignore_filter
+            && cat
+                .collection(collection)
+                .is_some_and(|c| c.filter.is_some())
+        {
             return None;
         }
         let mut fields: Option<Vec<String>> = None;
@@ -1200,9 +1222,7 @@ impl Db {
                         .iter()
                         .all(|f| matches!(f.as_str(), "id" | "title" | "layer" | "wing"))
             });
-        let projector = fields
-            .as_deref()
-            .map(crate::store::OwnedRowProjector::new);
+        let projector = fields.as_deref().map(crate::store::OwnedRowProjector::new);
         Some(ScanProjectPlan {
             collection: collection.clone(),
             fields,
@@ -1306,9 +1326,7 @@ impl Db {
         };
         let prepared_docs_epoch = store.docs_epoch;
         let prepared_rewrite_epoch = store.collections.rewrite_epoch();
-        let projector = fields
-            .as_deref()
-            .map(crate::store::OwnedRowProjector::new);
+        let projector = fields.as_deref().map(crate::store::OwnedRowProjector::new);
         let pred_slots = (!simple_eq).then(|| crate::eval::OwnedPredSlots::new(pred));
         Some(PointGetPlan {
             collection: name,
@@ -1342,8 +1360,7 @@ impl Db {
             return None;
         };
         // Deletes from a foreign-key target or constrained collection take the general path.
-        if catalog.fks.iter().any(|fk| fk.to_col == *collection)
-            || !catalog.constraints.is_empty()
+        if catalog.fks.iter().any(|fk| fk.to_col == *collection) || !catalog.constraints.is_empty()
         {
             return None;
         }
@@ -1555,8 +1572,7 @@ impl Db {
             {
                 i
             } else {
-                self.store
-                    .point_index(&pg.collection, &pg.field, &pg.key)?
+                self.store.point_index(&pg.collection, &pg.field, &pg.key)?
             };
             if pg.is_simple_eq
                 && pg.is_docs_hot_proj
@@ -1626,7 +1642,11 @@ impl Db {
             let mut count = 0usize;
             let cap = if want_rows {
                 sp.take
-                    .unwrap_or_else(|| self.store.get_col_count(&sp.collection).saturating_sub(sp.skip))
+                    .unwrap_or_else(|| {
+                        self.store
+                            .get_col_count(&sp.collection)
+                            .saturating_sub(sp.skip)
+                    })
                     .min(self.store.get_col_count(&sp.collection))
             } else {
                 0
@@ -1704,13 +1724,19 @@ impl Db {
                 let idxs: SmallVec<[usize; 64]> = (sp.skip..end).collect();
                 self.store.project_docs_hot(&idxs, fs).unwrap_or_else(|| {
                     let proj = sp.projector.as_ref().unwrap();
-                    col[sp.skip..end].iter().map(|r| proj.project_sync(r)).collect()
+                    col[sp.skip..end]
+                        .iter()
+                        .map(|r| proj.project_sync(r))
+                        .collect()
                 })
             } else {
                 let idxs: Vec<usize> = (sp.skip..end).collect();
                 self.store.project_docs_hot(&idxs, fs).unwrap_or_else(|| {
                     let proj = sp.projector.as_ref().unwrap();
-                    col[sp.skip..end].iter().map(|r| proj.project_sync(r)).collect()
+                    col[sp.skip..end]
+                        .iter()
+                        .map(|r| proj.project_sync(r))
+                        .collect()
                 })
             }
         } else if let Some(ref proj) = sp.projector {

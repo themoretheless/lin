@@ -70,7 +70,9 @@ impl<'s> SegProjPlan<'s> {
             .map(|(&pos, _)| pos)
             .collect();
         Ok(Row::from_sorted(
-            present_cols.iter().map(|&pos| self.seg.cols[pos].0.as_str()),
+            present_cols
+                .iter()
+                .map(|&pos| self.seg.cols[pos].0.as_str()),
             cells.into_iter().filter(|c| !matches!(c, Cell::Null)),
         ))
     }
@@ -148,7 +150,9 @@ impl<'s> SegProjPlan<'s> {
                 .map(|(&pos, _)| pos)
                 .collect();
             *dst = Row::from_sorted(
-                present_cols.iter().map(|&pos| self.seg.cols[pos].0.as_str()),
+                present_cols
+                    .iter()
+                    .map(|&pos| self.seg.cols[pos].0.as_str()),
                 cells.into_iter().filter(|c| !matches!(c, Cell::Null)),
             );
         }
@@ -373,7 +377,8 @@ impl DiskSegment {
     }
 
     pub(super) fn prepare_projection<'s>(&'s self, fields: &[&str]) -> SegProjPlan<'s> {
-        let mut cols: smallvec::SmallVec<[usize; 8]> = smallvec::SmallVec::with_capacity(fields.len());
+        let mut cols: smallvec::SmallVec<[usize; 8]> =
+            smallvec::SmallVec::with_capacity(fields.len());
         for &fname in fields {
             if let Some(&pos) = self.col_pos.get(fname) {
                 cols.push(pos);
@@ -603,16 +608,20 @@ impl DiskSegment {
                     let s = MmapTextCol::slice_block_str(raw, utf8_ok, s_off, e_off)?;
                     return Ok(Some(s));
                 }
-                let need_load = match last_block {
-                    Some((lb, _)) => *lb != bidx,
+                let need_load = match last_block.as_ref() {
+                    Some((lb, cached_arc)) => {
+                        *lb != bidx || !tc.cached_arc_utf8_ok(bidx, cached_arc)
+                    }
                     None => true,
                 };
-                if need_load {
-                    let (decoded, _) = tc.decode_block_checked(bidx)?;
+                let utf8_ok = if need_load {
+                    let (decoded, ok) = tc.decode_block_checked(bidx)?;
                     *last_block = Some((bidx, decoded));
-                }
+                    ok
+                } else {
+                    true
+                };
                 let (_, ref block) = *last_block.as_ref().unwrap();
-                let utf8_ok = tc.block_is_utf8_cached(bidx, block);
                 let s = MmapTextCol::slice_block_str(block, utf8_ok, s_off, e_off)?;
                 Ok(Some(s))
             }
@@ -1028,8 +1037,11 @@ fn write_single_column(
                     .map_err(io_err)?;
             }
             let tgram_bytes = super::columns::encode_tgram(&tgram_blocks);
-            fs::write(seg_dir.join(format!("col_{}.tgram", col.name)), &tgram_bytes)
-                .map_err(io_err)?;
+            fs::write(
+                seg_dir.join(format!("col_{}.tgram", col.name)),
+                &tgram_bytes,
+            )
+            .map_err(io_err)?;
             Ok(DiskColKind::TextZstd)
         }
         DiskColKind::VecF32Sq8 { dim } => {

@@ -289,10 +289,16 @@ pub(crate) fn bind_stmt_ast_values(
     use crate::ast::{EdgeTarget, InsertEdge, Query, Record, Step, Stmt};
 
     fn lookup_ast_val<'a>(params: &'a [(&str, Value)], name: &str) -> Option<&'a Value> {
-        params.iter().rfind(|(k, _)| {
-            let clean = k.strip_prefix(':').or_else(|| k.strip_prefix('$')).unwrap_or(k);
-            clean == name
-        }).map(|(_, v)| v)
+        params
+            .iter()
+            .rfind(|(k, _)| {
+                let clean = k
+                    .strip_prefix(':')
+                    .or_else(|| k.strip_prefix('$'))
+                    .unwrap_or(k);
+                clean == name
+            })
+            .map(|(_, v)| v)
     }
 
     fn bind_val(v: &Value, params: &[(&str, Value)]) -> Value {
@@ -497,34 +503,75 @@ fn resolve_cached_regex(pattern: &str, flags: &str) -> Option<Arc<regex::Regex>>
         {
             return lre.clone();
         }
-        if let Some((_, re)) = state
-            .map
-            .get(pattern)
-            .and_then(|v| v.iter().find(|(f, _)| f == flags))
+        let limit = active_max_regex_bytes();
+        let use_default_cache = limit == DEFAULT_MAX_REGEX_BYTES;
+        if use_default_cache
+            && let Some((_, re)) = state
+                .map
+                .get(pattern)
+                .and_then(|v| v.iter().find(|(f, _)| f == flags))
         {
             let cloned = re.clone();
             state.last = Some((pattern.to_owned(), flags.to_owned(), cloned.clone()));
             return cloned;
         }
-        if state.map.len() >= REGEX_CACHE_MAX_PATTERNS {
-            state.map.clear();
-        }
         let compiled = {
             let mut b = regex::RegexBuilder::new(pattern);
-            b.size_limit(10 * 1024 * 1024);
+            b.size_limit(limit);
+            b.dfa_size_limit(limit);
             if flags.contains('i') {
                 b.case_insensitive(true);
             }
             b.build().ok().map(Arc::new)
         };
-        state
-            .map
-            .entry(pattern.to_owned())
-            .or_default()
-            .push((flags.to_owned(), compiled.clone()));
-        state.last = Some((pattern.to_owned(), flags.to_owned(), compiled.clone()));
+        if use_default_cache {
+            if state.map.len() >= REGEX_CACHE_MAX_PATTERNS {
+                state.map.clear();
+            }
+            state
+                .map
+                .entry(pattern.to_owned())
+                .or_default()
+                .push((flags.to_owned(), compiled.clone()));
+            state.last = Some((pattern.to_owned(), flags.to_owned(), compiled.clone()));
+        }
         compiled
     })
+}
+
+pub(crate) const DEFAULT_MAX_REGEX_BYTES: usize = 10 * 1024 * 1024;
+
+thread_local! {
+    static ACTIVE_MAX_REGEX_BYTES: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(DEFAULT_MAX_REGEX_BYTES) };
+}
+
+#[inline]
+pub(crate) fn active_max_regex_bytes() -> usize {
+    ACTIVE_MAX_REGEX_BYTES
+        .try_with(std::cell::Cell::get)
+        .unwrap_or(DEFAULT_MAX_REGEX_BYTES)
+}
+
+pub(crate) struct RegexQuotaScope {
+    prev: usize,
+}
+
+impl RegexQuotaScope {
+    #[inline]
+    pub(crate) fn enter(max_bytes: usize) -> Self {
+        let prev = ACTIVE_MAX_REGEX_BYTES
+            .try_with(|c| c.replace(max_bytes))
+            .unwrap_or(DEFAULT_MAX_REGEX_BYTES);
+        Self { prev }
+    }
+}
+
+impl Drop for RegexQuotaScope {
+    #[inline]
+    fn drop(&mut self) {
+        let _ = ACTIVE_MAX_REGEX_BYTES.try_with(|c| c.set(self.prev));
+    }
 }
 
 /// A leaf predicate decided on the value of its field (`Cell::Null` when absent).
@@ -541,12 +588,8 @@ pub(crate) fn eval_leaf(pred: &Pred, cell: &Cell, now: i64) -> bool {
             values.iter().any(|v| cell_eq_val(left, v, now))
         }
         Pred::Cmp { op, value, .. } => cmp_cell(cell, value, *op, now),
-        Pred::Has { ci, needle, .. } => cell
-            .text()
-            .is_some_and(|s| has_word(s, needle, *ci)),
-        Pred::Contains { needle, .. } => cell
-            .text()
-            .is_some_and(|s| text_contains(s, needle)),
+        Pred::Has { ci, needle, .. } => cell.text().is_some_and(|s| has_word(s, needle, *ci)),
+        Pred::Contains { needle, .. } => cell.text().is_some_and(|s| text_contains(s, needle)),
         Pred::Regex { pattern, flags, .. } => {
             let Some(text) = cell.text() else {
                 return false;
@@ -554,41 +597,47 @@ pub(crate) fn eval_leaf(pred: &Pred, cell: &Cell, now: i64) -> bool {
 
             REGEX_CACHE.with(|cache| {
                 let mut state = cache.borrow_mut();
-                if let Some((ref lp, ref lf, ref lre)) = state.last
+                let limit = active_max_regex_bytes();
+                let use_default_cache = limit == DEFAULT_MAX_REGEX_BYTES;
+                if use_default_cache
+                    && let Some((ref lp, ref lf, ref lre)) = state.last
                     && lp == pattern
                     && lf == flags
                 {
                     return lre.as_ref().is_some_and(|re| re.is_match(text));
                 }
-                if let Some((_, re)) = state
-                    .map
-                    .get(pattern.as_str())
-                    .and_then(|v| v.iter().find(|(f, _)| f == flags))
+                if use_default_cache
+                    && let Some((_, re)) = state
+                        .map
+                        .get(pattern.as_str())
+                        .and_then(|v| v.iter().find(|(f, _)| f == flags))
                 {
                     let cloned = re.clone();
                     let matched = cloned.as_ref().is_some_and(|r| r.is_match(text));
                     state.last = Some((pattern.clone(), flags.clone(), cloned));
                     return matched;
                 }
-                // Patterns can come from parameters: keep the cache bounded.
-                if state.map.len() >= REGEX_CACHE_MAX_PATTERNS {
-                    state.map.clear();
-                }
                 let compiled = {
                     let mut b = regex::RegexBuilder::new(pattern);
-                    b.size_limit(10 * 1024 * 1024);
+                    b.size_limit(limit);
+                    b.dfa_size_limit(limit);
                     if flags.contains('i') {
                         b.case_insensitive(true);
                     }
                     b.build().ok().map(Arc::new)
                 };
-                state
-                    .map
-                    .entry(pattern.clone())
-                    .or_default()
-                    .push((flags.clone(), compiled.clone()));
                 let matched = compiled.as_ref().is_some_and(|re| re.is_match(text));
-                state.last = Some((pattern.clone(), flags.clone(), compiled));
+                if use_default_cache {
+                    if state.map.len() >= REGEX_CACHE_MAX_PATTERNS {
+                        state.map.clear();
+                    }
+                    state
+                        .map
+                        .entry(pattern.clone())
+                        .or_default()
+                        .push((flags.clone(), compiled.clone()));
+                    state.last = Some((pattern.clone(), flags.clone(), compiled));
+                }
                 matched
             })
         }
@@ -997,7 +1046,9 @@ pub(crate) fn cmp_cell(left: &Cell, value: &Value, op: CmpOp, now: i64) -> bool 
                 (Cell::Int(l), Value::Int(r)) => Some(l.cmp(r)),
                 (Cell::Time(l), Value::Timestamp(r)) => Some(l.cmp(r)),
                 (Cell::Time(l), Value::Now) => Some(l.cmp(&now)),
-                (Cell::Time(l), Value::NowMinus(d)) => Some(l.cmp(&(now.saturating_sub(d.as_millis())))),
+                (Cell::Time(l), Value::NowMinus(d)) => {
+                    Some(l.cmp(&(now.saturating_sub(d.as_millis()))))
+                }
                 (Cell::Int(l), Value::Duration(d)) => Some(l.cmp(&d.as_millis())),
                 (Cell::Float(l), Value::Float(r)) => l.partial_cmp(r),
                 (Cell::Int(l), Value::Float(r)) => cmp_i64_f64(*l, *r),
@@ -1197,9 +1248,11 @@ impl<'a> SliceRowProjector<'a> {
         };
         Row::from_parts(
             Arc::clone(shape),
-            self.slots
-                .iter_mut()
-                .map(|slot| slot.get(row).map(Cell::clone_for_borrow).unwrap_or(Cell::Null)),
+            self.slots.iter_mut().map(|slot| {
+                slot.get(row)
+                    .map(Cell::clone_for_borrow)
+                    .unwrap_or(Cell::Null)
+            }),
         )
     }
 }
@@ -1427,7 +1480,10 @@ pub(crate) fn sort_rows_top_k(
         .enumerate()
         .map(|(i, r)| {
             (
-                key_slot.get(r).map(Cell::clone_for_borrow).unwrap_or(Cell::Null),
+                key_slot
+                    .get(r)
+                    .map(Cell::clone_for_borrow)
+                    .unwrap_or(Cell::Null),
                 i,
             )
         })
@@ -1670,7 +1726,10 @@ pub(crate) fn window_values_len(
                     })
                     .collect()
             } else {
-                let first_val = tv.first().map(|c| c.clone_for_borrow()).unwrap_or(Cell::Null);
+                let first_val = tv
+                    .first()
+                    .map(|c| c.clone_for_borrow())
+                    .unwrap_or(Cell::Null);
                 vec![first_val; n]
             }
         }
@@ -1693,7 +1752,10 @@ pub(crate) fn window_values_len(
                     })
                     .collect()
             } else {
-                let last_val = tv.last().map(|c| c.clone_for_borrow()).unwrap_or(Cell::Null);
+                let last_val = tv
+                    .last()
+                    .map(|c| c.clone_for_borrow())
+                    .unwrap_or(Cell::Null);
                 vec![last_val; n]
             }
         }
@@ -1866,8 +1928,10 @@ pub(crate) fn eval_window(
     let total_len = rows.len();
     let by_keys: smallvec::SmallVec<[std::borrow::Cow<'_, str>; 4]> =
         by.iter().map(|b| b.as_cow_str()).collect();
-    let order_keys: smallvec::SmallVec<[(std::borrow::Cow<'_, str>, bool); 4]> =
-        order.iter().map(|s| (s.field.as_cow_str(), s.desc)).collect();
+    let order_keys: smallvec::SmallVec<[(std::borrow::Cow<'_, str>, bool); 4]> = order
+        .iter()
+        .map(|s| (s.field.as_cow_str(), s.desc))
+        .collect();
     let target_field: Option<std::borrow::Cow<'_, str>> = field.map(|f| f.as_cow_str());
 
     let partition_vec: Vec<Vec<Row>> = if by_keys.is_empty() {
@@ -1904,7 +1968,11 @@ pub(crate) fn eval_window(
         for row in rows {
             key_buf.clear();
             for bs in &mut by_slots {
-                key_buf.push(bs.get(&row).map(Cell::clone_for_borrow).unwrap_or(Cell::Null));
+                key_buf.push(
+                    bs.get(&row)
+                        .map(Cell::clone_for_borrow)
+                        .unwrap_or(Cell::Null),
+                );
             }
             let slot = match partition_of.get(&key_buf) {
                 Some(&slot) => slot,
@@ -2018,9 +2086,11 @@ pub(crate) fn eval_window(
         };
 
         for (mut row, val) in part.into_iter().zip(vals) {
-            let hit = row
-                .shape_arc()
-                .and_then(|s| shape_cache.iter().position(|(cs, _, _, _)| Arc::ptr_eq(cs, s)));
+            let hit = row.shape_arc().and_then(|s| {
+                shape_cache
+                    .iter()
+                    .position(|(cs, _, _, _)| Arc::ptr_eq(cs, s))
+            });
             if let Some(ci) = hit {
                 let (_, pos, overwrite, ref dst_shape) = shape_cache[ci];
                 if overwrite {

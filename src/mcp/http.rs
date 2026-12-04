@@ -21,6 +21,8 @@ const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_HISTORY_EVENTS: usize = 256;
 const MAX_CONNECTIONS: usize = 64;
+const MAX_SSE_CONNECTIONS: usize = 16;
+const MAX_SSE_PER_SESSION: usize = 2;
 const MAX_SESSIONS: usize = 32;
 
 #[derive(Clone, Debug)]
@@ -236,6 +238,7 @@ struct ServerState<H> {
     use_seq: AtomicU64,
     shutdown: AtomicBool,
     connections: AtomicUsize,
+    sse_connections: AtomicUsize,
 }
 
 impl<H: McpHandler> ServerState<H> {
@@ -322,6 +325,7 @@ impl<H: McpHandler + 'static> HttpMcpServer<H> {
             use_seq: AtomicU64::new(0),
             shutdown: AtomicBool::new(false),
             connections: AtomicUsize::new(0),
+            sse_connections: AtomicUsize::new(0),
         });
         let loop_state = Arc::clone(&state);
         let join = thread::spawn(move || accept_loop(listener, loop_state));
@@ -416,6 +420,7 @@ struct ParsedRequest {
 
 fn handle_connection<H: McpHandler + 'static>(mut stream: TcpStream, state: Arc<ServerState<H>>) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
     let _ = stream.set_nonblocking(false);
     let Ok(cloned) = stream.try_clone() else {
         return;
@@ -447,20 +452,62 @@ fn handle_connection<H: McpHandler + 'static>(mut stream: TcpStream, state: Arc<
     }
 }
 
-fn read_http_request<R: BufRead>(reader: &mut R) -> Result<ParsedRequest, (&'static str, String)> {
-    let mut request_line = String::new();
-    let n = reader.read_line(&mut request_line).map_err(|_| {
-        (
-            "400 Bad Request",
-            r#"{"error":"bad request line"}"#.to_owned(),
-        )
-    })?;
-    if n == 0 || request_line.len() > 8192 {
-        return Err((
-            "400 Bad Request",
-            r#"{"error":"empty or oversized request line"}"#.to_owned(),
-        ));
+fn read_bounded_http_line<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> io::Result<Option<String>> {
+    let mut out = Vec::with_capacity(256);
+    loop {
+        let avail = reader.fill_buf()?;
+        if avail.is_empty() {
+            if out.is_empty() {
+                return Ok(None);
+            }
+            return String::from_utf8(out)
+                .map(Some)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e));
+        }
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if out.len().saturating_add(take) > max_bytes {
+                reader.consume(take);
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "HTTP line exceeds maximum byte limit",
+                ));
+            }
+            out.extend_from_slice(&avail[..take]);
+            reader.consume(take);
+            return String::from_utf8(out)
+                .map(Some)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e));
+        }
+        let len = avail.len();
+        if out.len().saturating_add(len) > max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "HTTP line exceeds maximum byte limit",
+            ));
+        }
+        out.extend_from_slice(avail);
+        reader.consume(len);
     }
+}
+
+fn read_http_request<R: BufRead>(reader: &mut R) -> Result<ParsedRequest, (&'static str, String)> {
+    let request_line = read_bounded_http_line(reader, 8192)
+        .map_err(|_| {
+            (
+                "400 Bad Request",
+                r#"{"error":"empty or oversized request line"}"#.to_owned(),
+            )
+        })?
+        .ok_or_else(|| {
+            (
+                "400 Bad Request",
+                r#"{"error":"empty or oversized request line"}"#.to_owned(),
+            )
+        })?;
     let parts: Vec<&str> = request_line.split_whitespace().collect();
     if parts.len() < 2 {
         return Err((
@@ -485,15 +532,28 @@ fn read_headers<R: BufRead>(
     let mut headers = HashMap::new();
     let mut bytes_read = 0usize;
     loop {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line).map_err(|_| {
-            (
+        let remaining = MAX_HEADER_BYTES.saturating_sub(bytes_read);
+        if remaining == 0 {
+            return Err((
                 "400 Bad Request",
-                r#"{"error":"header read failed"}"#.to_owned(),
-            )
-        })?;
-        bytes_read += n;
-        if n == 0 || bytes_read > MAX_HEADER_BYTES {
+                r#"{"error":"invalid headers"}"#.to_owned(),
+            ));
+        }
+        let line = read_bounded_http_line(reader, remaining)
+            .map_err(|_| {
+                (
+                    "400 Bad Request",
+                    r#"{"error":"invalid headers"}"#.to_owned(),
+                )
+            })?
+            .ok_or_else(|| {
+                (
+                    "400 Bad Request",
+                    r#"{"error":"invalid headers"}"#.to_owned(),
+                )
+            })?;
+        bytes_read = bytes_read.saturating_add(line.len());
+        if bytes_read > MAX_HEADER_BYTES {
             return Err((
                 "400 Bad Request",
                 r#"{"error":"invalid headers"}"#.to_owned(),
@@ -553,13 +613,15 @@ fn read_body<R: BufRead>(
 fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, (&'static str, String)> {
     let mut out = Vec::new();
     loop {
-        let mut size_line = String::new();
-        if reader.read_line(&mut size_line).is_err() {
-            return Err((
-                "400 Bad Request",
-                r#"{"error":"invalid chunked body"}"#.to_owned(),
-            ));
-        }
+        let size_line = read_bounded_http_line(reader, 1024)
+            .ok()
+            .flatten()
+            .ok_or_else(|| {
+                (
+                    "400 Bad Request",
+                    r#"{"error":"invalid chunked body"}"#.to_owned(),
+                )
+            })?;
         let hex = size_line.trim().split(';').next().unwrap_or("");
         let size = usize::from_str_radix(hex, 16).map_err(|_| {
             (
@@ -568,8 +630,7 @@ fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, (&'static st
             )
         })?;
         if size == 0 {
-            let mut tail = String::new();
-            let _ = reader.read_line(&mut tail);
+            let _ = read_bounded_http_line(reader, 1024);
             return Ok(out);
         }
         if out.len().saturating_add(size) > MAX_BODY_BYTES {
@@ -744,6 +805,28 @@ fn handle_post<H: McpHandler + 'static>(
             return;
         }
     };
+    if state.sse_connections.load(Ordering::Relaxed) >= MAX_SSE_CONNECTIONS
+        || session
+            .subscribers
+            .lock()
+            .is_ok_and(|s| s.len() >= MAX_SSE_PER_SESSION)
+    {
+        let _ = write_simple_response(
+            stream,
+            "503 Service Unavailable",
+            "application/json",
+            br#"{"error":"too many concurrent SSE streams"}"#,
+        );
+        return;
+    }
+    struct SseCountGuard<'a, H: McpHandler>(&'a ServerState<H>);
+    impl<H: McpHandler> Drop for SseCountGuard<'_, H> {
+        fn drop(&mut self) {
+            self.0.sse_connections.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+    state.sse_connections.fetch_add(1, Ordering::Relaxed);
+    let _sse_guard = SseCountGuard(state);
     if !obj.contains_key("id") {
         let sink: Arc<dyn OutboundSink> =
             Arc::new(PostSink::new(Arc::clone(&session), false, None));
@@ -775,6 +858,28 @@ fn handle_post_batch<H: McpHandler + 'static>(
             return;
         }
     };
+    if state.sse_connections.load(Ordering::Relaxed) >= MAX_SSE_CONNECTIONS
+        || session
+            .subscribers
+            .lock()
+            .is_ok_and(|s| s.len() >= MAX_SSE_PER_SESSION)
+    {
+        let _ = write_simple_response(
+            stream,
+            "503 Service Unavailable",
+            "application/json",
+            br#"{"error":"too many concurrent SSE streams"}"#,
+        );
+        return;
+    }
+    struct SseCountGuard<'a, H: McpHandler>(&'a ServerState<H>);
+    impl<H: McpHandler> Drop for SseCountGuard<'_, H> {
+        fn drop(&mut self) {
+            self.0.sse_connections.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+    state.sse_connections.fetch_add(1, Ordering::Relaxed);
+    let _sse_guard = SseCountGuard(state);
     let mut remainder = Vec::with_capacity(batch.len());
     let mut has_requests = false;
     for item in batch {
@@ -911,6 +1016,28 @@ fn handle_get<H: McpHandler>(
             return;
         }
     };
+    if state.sse_connections.load(Ordering::Relaxed) >= MAX_SSE_CONNECTIONS
+        || session
+            .subscribers
+            .lock()
+            .is_ok_and(|s| s.len() >= MAX_SSE_PER_SESSION)
+    {
+        let _ = write_simple_response(
+            stream,
+            "503 Service Unavailable",
+            "application/json",
+            br#"{"error":"too many concurrent SSE streams"}"#,
+        );
+        return;
+    }
+    struct SseCountGuard<'a, H: McpHandler>(&'a ServerState<H>);
+    impl<H: McpHandler> Drop for SseCountGuard<'_, H> {
+        fn drop(&mut self) {
+            self.0.sse_connections.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+    state.sse_connections.fetch_add(1, Ordering::Relaxed);
+    let _sse_guard = SseCountGuard(state);
     let last_event_id = req
         .headers
         .get("last-event-id")

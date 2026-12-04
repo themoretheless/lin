@@ -13,8 +13,8 @@ use std::time::Instant;
 use smallvec::SmallVec;
 
 use crate::ast::{
-    AggFunc, AggSpec, BinStep, CmpOp, Decl, EdgeTarget, GroupExpr, GroupKey, MatchHop, Pred,
-    Query, Record, SearchMode, Source, Step, Stmt, TypeExpr, Value,
+    AggFunc, AggSpec, BinStep, CmpOp, Decl, EdgeTarget, GroupExpr, GroupKey, MatchHop, Pred, Query,
+    Record, SearchMode, Source, Step, Stmt, TypeExpr, Value,
 };
 use crate::batch::{Column, RecordBatch};
 use crate::error::Error;
@@ -87,10 +87,7 @@ fn hash_f64_canonical(f: f64) -> u64 {
         return hash_u64_tagged(2, u64::MAX);
     }
     let f = if f == 0.0 { 0.0 } else { f };
-    if f.is_finite()
-        && f.fract() == 0.0
-        && f >= i64::MIN as f64
-        && f < 9_223_372_036_854_775_808.0
+    if f.is_finite() && f.fract() == 0.0 && f >= i64::MIN as f64 && f < 9_223_372_036_854_775_808.0
     {
         let as_i = f as i64;
         if (as_i as f64) == f {
@@ -191,26 +188,38 @@ impl ShardConfig {
 // Predicate shard pruning
 // =========================================================================
 
-fn prune_mask(pred: &Pred, shard_key: &str, num_shards: usize, strategy: ShardStrategy) -> Option<u64> {
+fn shard_hash_value_typed(val: &Value, is_time_col: bool) -> Option<u64> {
+    if is_time_col && let Value::Int(ms) = val {
+        return Some(hash_u64_tagged(3, *ms as u64));
+    }
+    shard_hash_value(val)
+}
+
+fn prune_mask(
+    pred: &Pred,
+    shard_key: &str,
+    is_time_col: bool,
+    num_shards: usize,
+    strategy: ShardStrategy,
+) -> Option<u64> {
     match pred {
         Pred::Cmp {
             field,
             op: CmpOp::Eq,
             value,
-        } if field.as_str() == shard_key => {
-            shard_hash_value(value).map(|h| 1u64 << pick_shard(h, num_shards, strategy))
-        }
+        } if field.as_str() == shard_key => shard_hash_value_typed(value, is_time_col)
+            .map(|h| 1u64 << pick_shard(h, num_shards, strategy)),
         Pred::In { field, values } if field.as_str() == shard_key => {
             let mut mask = 0u64;
             for v in values {
-                let h = shard_hash_value(v)?;
+                let h = shard_hash_value_typed(v, is_time_col)?;
                 mask |= 1u64 << pick_shard(h, num_shards, strategy);
             }
             Some(mask)
         }
         Pred::And(a, b) => match (
-            prune_mask(a, shard_key, num_shards, strategy),
-            prune_mask(b, shard_key, num_shards, strategy),
+            prune_mask(a, shard_key, is_time_col, num_shards, strategy),
+            prune_mask(b, shard_key, is_time_col, num_shards, strategy),
         ) {
             (Some(ma), Some(mb)) => Some(ma & mb),
             (Some(ma), None) => Some(ma),
@@ -218,8 +227,8 @@ fn prune_mask(pred: &Pred, shard_key: &str, num_shards: usize, strategy: ShardSt
             (None, None) => None,
         },
         Pred::Or(a, b) => match (
-            prune_mask(a, shard_key, num_shards, strategy),
-            prune_mask(b, shard_key, num_shards, strategy),
+            prune_mask(a, shard_key, is_time_col, num_shards, strategy),
+            prune_mask(b, shard_key, is_time_col, num_shards, strategy),
         ) {
             (Some(ma), Some(mb)) => Some(ma | mb),
             _ => None,
@@ -228,26 +237,31 @@ fn prune_mask(pred: &Pred, shard_key: &str, num_shards: usize, strategy: ShardSt
     }
 }
 
-fn prune_set(pred: &Pred, shard_key: &str, num_shards: usize, strategy: ShardStrategy) -> Option<BTreeSet<usize>> {
+fn prune_set(
+    pred: &Pred,
+    shard_key: &str,
+    is_time_col: bool,
+    num_shards: usize,
+    strategy: ShardStrategy,
+) -> Option<BTreeSet<usize>> {
     match pred {
         Pred::Cmp {
             field,
             op: CmpOp::Eq,
             value,
-        } if field.as_str() == shard_key => {
-            shard_hash_value(value).map(|h| BTreeSet::from([pick_shard(h, num_shards, strategy)]))
-        }
+        } if field.as_str() == shard_key => shard_hash_value_typed(value, is_time_col)
+            .map(|h| BTreeSet::from([pick_shard(h, num_shards, strategy)])),
         Pred::In { field, values } if field.as_str() == shard_key => {
             let mut set = BTreeSet::new();
             for v in values {
-                let h = shard_hash_value(v)?;
+                let h = shard_hash_value_typed(v, is_time_col)?;
                 set.insert(pick_shard(h, num_shards, strategy));
             }
             Some(set)
         }
         Pred::And(a, b) => match (
-            prune_set(a, shard_key, num_shards, strategy),
-            prune_set(b, shard_key, num_shards, strategy),
+            prune_set(a, shard_key, is_time_col, num_shards, strategy),
+            prune_set(b, shard_key, is_time_col, num_shards, strategy),
         ) {
             (Some(sa), Some(sb)) => Some(sa.intersection(&sb).copied().collect()),
             (Some(sa), None) => Some(sa),
@@ -255,8 +269,8 @@ fn prune_set(pred: &Pred, shard_key: &str, num_shards: usize, strategy: ShardStr
             (None, None) => None,
         },
         Pred::Or(a, b) => match (
-            prune_set(a, shard_key, num_shards, strategy),
-            prune_set(b, shard_key, num_shards, strategy),
+            prune_set(a, shard_key, is_time_col, num_shards, strategy),
+            prune_set(b, shard_key, is_time_col, num_shards, strategy),
         ) {
             (Some(sa), Some(sb)) => Some(sa.union(&sb).copied().collect()),
             _ => None,
@@ -268,6 +282,7 @@ fn prune_set(pred: &Pred, shard_key: &str, num_shards: usize, strategy: ShardStr
 fn target_shards_for_pred(
     pred: Option<&Pred>,
     shard_key: Option<&str>,
+    is_time_col: bool,
     num_shards: usize,
     strategy: ShardStrategy,
 ) -> Vec<usize> {
@@ -281,7 +296,7 @@ fn target_shards_for_pred(
         return (0..num_shards).collect();
     };
     if num_shards <= 64 {
-        return match prune_mask(p, key, num_shards, strategy) {
+        return match prune_mask(p, key, is_time_col, num_shards, strategy) {
             Some(mut m) => {
                 let mut out = Vec::with_capacity(m.count_ones() as usize);
                 while m != 0 {
@@ -294,7 +309,7 @@ fn target_shards_for_pred(
             None => (0..num_shards).collect(),
         };
     }
-    match prune_set(p, key, num_shards, strategy) {
+    match prune_set(p, key, is_time_col, num_shards, strategy) {
         Some(set) => set.into_iter().collect(),
         None => (0..num_shards).collect(),
     }
@@ -881,7 +896,48 @@ fn fmt_decl(d: &Decl) -> String {
             out.push_str(" }");
         }
         Decl::Constraint(c) => {
-            let _ = write!(out, "constraint {} on {}", c.name, c.collection);
+            use crate::constraints::{ConstraintKind, ConstraintValidationMode};
+            let _ = write!(out, "constraint {} on {} ", c.name, c.collection);
+            match &c.kind {
+                ConstraintKind::Unique {
+                    fields,
+                    null_distinctness,
+                    partial_pred,
+                } => {
+                    out.push_str("unique [");
+                    for (i, f) in fields.iter().enumerate() {
+                        if i > 0 {
+                            out.push_str(", ");
+                        }
+                        out.push_str(f);
+                    }
+                    let _ = write!(out, "] {null_distinctness}");
+                    if let Some(p) = partial_pred {
+                        out.push_str(" where ");
+                        write_pred(&mut out, p);
+                    }
+                }
+                ConstraintKind::Check(chk) => {
+                    out.push_str("check (");
+                    write_pred(&mut out, &chk.pred);
+                    out.push(')');
+                }
+                ConstraintKind::NotNull { field } => {
+                    let _ = write!(out, "not null {field}");
+                }
+                ConstraintKind::ForeignKey {
+                    field,
+                    ref_collection,
+                    ref_field,
+                } => {
+                    let _ = write!(out, "fk {field} -> {ref_collection}.{ref_field}");
+                }
+            }
+            match c.mode {
+                ConstraintValidationMode::Immediate => {}
+                ConstraintValidationMode::Deferred => out.push_str(" deferred"),
+                ConstraintValidationMode::Novalidate => out.push_str(" novalidate"),
+            }
         }
     }
     out
@@ -973,16 +1029,49 @@ pub struct ShardRouter {
 impl ShardRouter {
     pub fn connect(config: ShardConfig) -> Result<Self, Error> {
         if config.shard_addrs.is_empty() {
-            return Err(Error::runtime("ShardConfig requires at least one shard address"));
+            return Err(Error::runtime(
+                "ShardConfig requires at least one shard address",
+            ));
         }
         let mut shards = Vec::with_capacity(config.shard_addrs.len());
         for addr in &config.shard_addrs {
             shards.push(ServerClient::connect(addr.clone(), config.client.clone())?);
         }
+        let mut coord = Db::empty();
+        if let Ok(cat_batch) = shards[0].query("catalog | take all") {
+            let mut col_fields: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+            for row in cat_batch.into_rows() {
+                if row.get("kind").and_then(Cell::text) == Some("field")
+                    && let (Some(col), Some(fname), Some(fty)) = (
+                        row.get("collection").and_then(Cell::text),
+                        row.get("name").and_then(Cell::text),
+                        row.get("type").and_then(Cell::text),
+                    )
+                {
+                    col_fields
+                        .entry(col.to_string())
+                        .or_default()
+                        .push((fname.to_string(), fty.to_string()));
+                }
+            }
+            for (cname, fields) in col_fields {
+                if !coord.catalog.collections.contains_key(&cname) {
+                    let mut dsl = format!("col {cname} {{ ");
+                    for (i, (k, t)) in fields.iter().enumerate() {
+                        if i > 0 {
+                            dsl.push_str(", ");
+                        }
+                        let _ = write!(dsl, "{k}: {t}");
+                    }
+                    dsl.push_str(" }");
+                    let _ = coord.run(&dsl);
+                }
+            }
+        }
         Ok(Self {
             config,
             shards,
-            coord_db: Mutex::new(Db::empty()),
+            coord_db: Mutex::new(coord),
             quotas: Quotas::default(),
             next_id: AtomicU64::new(1),
         })
@@ -1107,9 +1196,12 @@ impl ShardRouter {
                     Column::Time { vals, valid } => {
                         if valid.null_count() == 0 {
                             for (row_idx, &v) in vals.iter().enumerate() {
-                                per_shard
-                                    [pick_shard(hash_u64_tagged(3, v as u64), num_shards, strategy)]
-                                    .push(row_idx as u32);
+                                per_shard[pick_shard(
+                                    hash_u64_tagged(3, v as u64),
+                                    num_shards,
+                                    strategy,
+                                )]
+                                .push(row_idx as u32);
                             }
                         } else {
                             for (row_idx, &v) in vals.iter().enumerate() {
@@ -1283,8 +1375,9 @@ impl ShardRouter {
             let mut out: Vec<Result<ExecutionReceipt, Error>> = handles
                 .into_iter()
                 .map(|h| {
-                    h.join()
-                        .unwrap_or_else(|_| Err(Error::runtime("shard insert_batch worker panicked")))
+                    h.join().unwrap_or_else(|_| {
+                        Err(Error::runtime("shard insert_batch worker panicked"))
+                    })
                 })
                 .collect();
             out.push(last_res);
@@ -1356,7 +1449,9 @@ impl ShardRouter {
     pub fn query_with_stats(&self, linql: &str) -> Result<(RecordBatch, ClusterStats), Error> {
         let stmt = crate::parse::parse(linql)?;
         let Stmt::Query(q) = stmt else {
-            return Err(Error::runtime("query_with_stats requires a query statement"));
+            return Err(Error::runtime(
+                "query_with_stats requires a query statement",
+            ));
         };
         self.query_struct_with_stats(&q)
     }
@@ -1377,7 +1472,11 @@ impl ShardRouter {
     }
 
     fn max_shard_gen(&self) -> u64 {
-        self.shards.iter().map(|s| s.session_gen()).max().unwrap_or(0)
+        self.shards
+            .iter()
+            .map(|s| s.session_gen())
+            .max()
+            .unwrap_or(0)
     }
 
     fn execute_single_stmt(
@@ -1387,7 +1486,9 @@ impl ShardRouter {
     ) -> Result<ExecutionReceipt, Error> {
         match stmt {
             Stmt::Decl(decl) => {
-                let dsl = raw_single.map(str::to_string).unwrap_or_else(|| fmt_decl(decl));
+                let dsl = raw_single
+                    .map(str::to_string)
+                    .unwrap_or_else(|| fmt_decl(decl));
                 if let Ok(mut db) = self.coord_db.lock() {
                     let _ = db.run(&dsl);
                 }
@@ -1432,9 +1533,12 @@ impl ShardRouter {
                         "cannot update shard key field {sk:?} on sharded collection {collection:?}"
                     )));
                 }
+                let sk = self.config.shard_key_for(collection);
+                let is_time = sk.is_some_and(|k| self.is_time_field(collection, k));
                 let target = target_shards_for_pred(
                     pred.as_ref(),
-                    self.config.shard_key_for(collection),
+                    sk,
+                    is_time,
                     self.shards.len(),
                     self.config.strategy,
                 );
@@ -1447,9 +1551,12 @@ impl ShardRouter {
                 cas,
                 cas_each,
             } => {
+                let sk = self.config.shard_key_for(collection);
+                let is_time = sk.is_some_and(|k| self.is_time_field(collection, k));
                 let target = target_shards_for_pred(
                     Some(pred),
-                    self.config.shard_key_for(collection),
+                    sk,
+                    is_time,
                     self.shards.len(),
                     self.config.strategy,
                 );
@@ -1497,16 +1604,21 @@ impl ShardRouter {
             });
         }
         let shard_key = self.config.shard_key_for(collection);
+        let sk_is_time = shard_key.is_some_and(|k| self.is_time_field(collection, k));
         let num_shards = self.shards.len();
         let est_cap = (records.len() / num_shards).saturating_add(4);
-        let mut buckets: Vec<Vec<Cow<'a, Record>>> =
-            (0..num_shards).map(|_| Vec::with_capacity(est_cap)).collect();
+        let mut buckets: Vec<Vec<Cow<'a, Record>>> = (0..num_shards)
+            .map(|_| Vec::with_capacity(est_cap))
+            .collect();
 
         for (idx, rec) in records.iter().enumerate() {
             let (shard, item): (usize, Cow<'a, Record>) = if let Some(sk) = shard_key {
                 if let Some((_, val)) = rec.fields.iter().find(|(k, _)| k == sk) {
-                    match shard_hash_value(val) {
-                        Some(h) => (pick_shard(h, num_shards, self.config.strategy), Cow::Borrowed(rec)),
+                    match shard_hash_value_typed(val, sk_is_time) {
+                        Some(h) => (
+                            pick_shard(h, num_shards, self.config.strategy),
+                            Cow::Borrowed(rec),
+                        ),
                         None => {
                             return Err(Error::runtime(format!(
                                 "shard key field {sk:?} must have literal value on insert"
@@ -1539,7 +1651,19 @@ impl ShardRouter {
                 };
                 (s, Cow::Borrowed(rec))
             } else {
-                (idx % num_shards, Cow::Borrowed(rec))
+                let gen_id = format!(
+                    "{}_{}",
+                    self.config.id_prefix,
+                    self.next_id.fetch_add(1, Ordering::Relaxed)
+                );
+                let val = Value::String(Arc::from(gen_id));
+                let s = match shard_hash_value(&val) {
+                    Some(h) => pick_shard(h, num_shards, self.config.strategy),
+                    None => idx % num_shards,
+                };
+                let mut rec_owned = rec.clone();
+                rec_owned.fields.push(("id".to_string(), val));
+                (s, Cow::Owned(rec_owned))
             };
             buckets[shard].push(item);
         }
@@ -1722,14 +1846,13 @@ impl ShardRouter {
         let target_shards = target_shards_for_pred(
             combined_leading_filter.as_ref(),
             shard_key,
+            col_name
+                .zip(shard_key)
+                .is_some_and(|(c, k)| self.is_time_field(c, k)),
             self.shards.len(),
             self.config.strategy,
         );
-        if target_shards.len() > 1
-            && q.steps
-                .iter()
-                .any(|s| matches!(s, Step::Search { .. }))
-        {
+        if target_shards.len() > 1 && q.steps.iter().any(|s| matches!(s, Step::Search { .. })) {
             return Ok(None);
         }
 
@@ -1882,6 +2005,9 @@ impl ShardRouter {
         let target_shards = target_shards_for_pred(
             combined_leading_filter.as_ref(),
             shard_key,
+            col_name
+                .zip(shard_key)
+                .is_some_and(|(c, k)| self.is_time_field(c, k)),
             self.shards.len(),
             self.config.strategy,
         );
@@ -1945,8 +2071,7 @@ impl ShardRouter {
                         &sum_flags,
                         self.quotas.effective_aggregate_bytes(),
                     )?;
-                    merged =
-                        apply_coordinator_post_steps(merged, post_steps, now, &self.quotas)?;
+                    merged = apply_coordinator_post_steps(merged, post_steps, now, &self.quotas)?;
                     let elapsed_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
                     return Ok((
                         merged,
@@ -2178,7 +2303,9 @@ impl ShardRouter {
         let mut pure_sort_topk = !has_window && !post.is_empty();
         for s in post {
             match s {
-                Step::Sort { .. } if sort_step.is_none() && total_skip == 0 && take_limit.is_none() => {
+                Step::Sort { .. }
+                    if sort_step.is_none() && total_skip == 0 && take_limit.is_none() =>
+                {
                     sort_step = Some(s);
                 }
                 Step::Project(_) | Step::Without(_) if re_rank_search.is_some() => {}
@@ -2359,6 +2486,18 @@ impl ShardRouter {
         crate::exec::sum_f64_flags_for(col_def, specs)
     }
 
+    fn is_time_field(&self, collection: &str, field: &str) -> bool {
+        let Ok(guard) = self.coord_db.lock() else {
+            return false;
+        };
+        guard
+            .catalog
+            .collections
+            .get(collection)
+            .and_then(|c| c.fields.get(field))
+            .is_some_and(|f| f.ty == crate::catalog::Type::Time)
+    }
+
     fn fanout_partial_summarize(
         &self,
         targets: &[usize],
@@ -2380,8 +2519,9 @@ impl ShardRouter {
             let mut out: Vec<Result<(u64, Vec<u8>), Error>> = handles
                 .into_iter()
                 .map(|h| {
-                    h.join()
-                        .unwrap_or_else(|_| Err(Error::runtime("partial summarize worker panicked")))
+                    h.join().unwrap_or_else(|_| {
+                        Err(Error::runtime("partial summarize worker panicked"))
+                    })
                 })
                 .collect();
             out.push(last_res);
@@ -2437,11 +2577,7 @@ impl ShardRouter {
         Ok((max_gen, batches))
     }
 
-    fn fanout_query_rows(
-        &self,
-        targets: &[usize],
-        dsl: &str,
-    ) -> Result<(u64, Vec<Row>), Error> {
+    fn fanout_query_rows(&self, targets: &[usize], dsl: &str) -> Result<(u64, Vec<Row>), Error> {
         let (max_gen, batches) = self.fanout_query_batches(targets, dsl)?;
         let total_rows: usize = batches.iter().map(RecordBatch::n).sum();
         let mut all_rows = Vec::with_capacity(total_rows);
@@ -2497,7 +2633,8 @@ impl ShardedCluster {
             return Err(Error::runtime("ShardedCluster requires num_shards >= 1"));
         }
         let root = root.as_ref();
-        std::fs::create_dir_all(root).map_err(|e| Error::runtime(format!("create cluster root: {e}")))?;
+        std::fs::create_dir_all(root)
+            .map_err(|e| Error::runtime(format!("create cluster root: {e}")))?;
         let mut handles = Vec::with_capacity(num_shards);
         let mut addrs = Vec::with_capacity(num_shards);
         for idx in 0..num_shards {
@@ -2526,7 +2663,10 @@ impl ShardedCluster {
     }
 
     pub fn shard_addrs(&self) -> Vec<String> {
-        self.handles.iter().map(|h| h.local_addr().to_string()).collect()
+        self.handles
+            .iter()
+            .map(|h| h.local_addr().to_string())
+            .collect()
     }
 
     pub fn shutdown(self) -> Result<Vec<Db>, Error> {

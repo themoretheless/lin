@@ -440,6 +440,17 @@ impl GpuResidentTable {
             g.clock += 1;
             let tick = g.clock;
             if let Some(existing) = g.slots.get_mut(&key) {
+                if existing.col.kind != kind || existing.col.row_count != row_count {
+                    return Err(Error::check(format!(
+                        "GPU resident column `{}.{}` metadata mismatch (cached {:?}/{} rows, requested {:?}/{} rows)",
+                        key.table_id,
+                        key.col_name,
+                        existing.col.kind,
+                        existing.col.row_count,
+                        kind,
+                        row_count
+                    )));
+                }
                 existing.last_touch_tick = tick;
                 let col = Arc::clone(&existing.col);
                 g.cache_hits += 1;
@@ -515,6 +526,12 @@ impl GpuResidentTable {
         g.clock += 1;
         let tick = g.clock;
         if let Some(raced) = g.slots.get_mut(&key) {
+            if raced.col.kind != kind || raced.col.row_count != row_count {
+                return Err(Error::check(format!(
+                    "GPU resident column `{}.{}` metadata mismatch after concurrent upload",
+                    key.table_id, key.col_name
+                )));
+            }
             raced.last_touch_tick = tick;
             let col = Arc::clone(&raced.col);
             g.cache_hits += 1;
@@ -735,6 +752,21 @@ impl GpuResidentBatch {
             return Ok(self.clone());
         }
 
+        let row_count_i32 = i32::try_from(self.row_count)
+            .map_err(|_| Error::resource_limit("GPU resident batch row_count exceeds i32::MAX"))?;
+        let mask_bytes = u64::try_from(self.row_count)
+            .ok()
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| Error::resource_limit("GPU resident selection mask size overflow"))?;
+        let limits = self.gpu.device().limits();
+        let max_bytes =
+            u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size);
+        if mask_bytes > max_bytes {
+            return Err(Error::resource_limit(format!(
+                "GPU resident selection mask ({mask_bytes} B) exceeds device buffer limit ({max_bytes} B)"
+            )));
+        }
+
         let dummy_prev;
         let (prev_buf, use_prev): (&wgpu::Buffer, i32) = match &self.selection_mask {
             Some(mask_arc) => (mask_arc.as_ref(), 1),
@@ -744,11 +776,9 @@ impl GpuResidentBatch {
             }
         };
 
-        let params_arr: [i32; 4] = [op as i32, rhs, use_prev, self.row_count as i32];
+        let params_arr: [i32; 4] = [op as i32, rhs, use_prev, row_count_i32];
         let params_buf = self.gpu.storage_buffer(bytemuck::cast_slice(&params_arr))?;
-        let out_mask = self
-            .gpu
-            .zeroed_storage_buffer((self.row_count * 4) as u64)?;
+        let out_mask = self.gpu.zeroed_storage_buffer(mask_bytes)?;
         let layout = self.gpu.bind_group_layout(&self.filter_kernel_i32, 0)?;
         let group = self.gpu.checked(|device, _| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -776,8 +806,7 @@ impl GpuResidentBatch {
         })?;
 
         let wg = workgroups_2d_for_rows(self.row_count);
-        self.gpu
-            .dispatch(&self.filter_kernel_i32, &[&group], wg)?;
+        self.gpu.dispatch(&self.filter_kernel_i32, &[&group], wg)?;
 
         Ok(Self {
             gpu: Arc::clone(&self.gpu),
@@ -798,16 +827,18 @@ impl GpuResidentBatch {
         if self.row_count == 0 {
             return Ok(0);
         }
+        let row_count_u32 = u32::try_from(self.row_count)
+            .map_err(|_| Error::resource_limit("GPU resident batch row_count exceeds u32::MAX"))?;
         let Some(ref mask) = self.selection_mask else {
             if let Some(f) = fence {
                 f.check(GpuPipelineStage::BeforeReadback)?;
             }
-            return Ok(self.row_count as u32);
+            return Ok(row_count_u32);
         };
 
         let params_buf = self
             .gpu
-            .storage_buffer(bytemuck::bytes_of(&(self.row_count as u32)))?;
+            .storage_buffer(bytemuck::bytes_of(&row_count_u32))?;
         let total_buf = self.gpu.zeroed_storage_buffer(4)?;
         let layout = self.gpu.bind_group_layout(&self.count_kernel, 0)?;
         let group = self.gpu.checked(|device, _| {
@@ -1140,11 +1171,7 @@ impl<T> FairGpuQueue<T> {
     /// - `quantum_bytes`: DRR byte credit granted per scheduling round.
     /// - `max_starvation_bypasses`: maximum number of times a waiting large batch dispatch can be
     ///   overtaken by fast-lane dispatches before being force-promoted to guarantee zero starvation.
-    pub fn new(
-        fast_lane_max_bytes: u64,
-        quantum_bytes: u64,
-        max_starvation_bypasses: u32,
-    ) -> Self {
+    pub fn new(fast_lane_max_bytes: u64, quantum_bytes: u64, max_starvation_bypasses: u32) -> Self {
         Self {
             fast_lane_max_bytes: fast_lane_max_bytes.max(1),
             quantum_bytes: quantum_bytes.max(1),
@@ -1161,11 +1188,14 @@ impl<T> FairGpuQueue<T> {
         let did = self.next_dispatch_id;
         self.next_dispatch_id += 1;
         let was_empty = {
-            let slot = self.clients.entry(cid.clone()).or_insert_with(|| GpuClientSlot {
-                deficit_bytes: 0,
-                wait_rounds: 0,
-                queue: VecDeque::new(),
-            });
+            let slot = self
+                .clients
+                .entry(cid.clone())
+                .or_insert_with(|| GpuClientSlot {
+                    deficit_bytes: 0,
+                    wait_rounds: 0,
+                    queue: VecDeque::new(),
+                });
             let empty = slot.queue.is_empty();
             slot.queue.push_back(ScheduledGpuDispatch {
                 client_id: cid.clone(),
@@ -1203,9 +1233,9 @@ impl<T> FairGpuQueue<T> {
 
         // 1. Starvation protection check.
         let starved_pos = self.ring.iter().position(|cid| {
-            self.clients
-                .get(cid)
-                .is_some_and(|c| !c.queue.is_empty() && c.wait_rounds >= self.max_starvation_bypasses)
+            self.clients.get(cid).is_some_and(|c| {
+                !c.queue.is_empty() && c.wait_rounds >= self.max_starvation_bypasses
+            })
         });
         if let Some(pos) = starved_pos {
             let cid = self.ring.remove(pos).unwrap();

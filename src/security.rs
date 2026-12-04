@@ -139,6 +139,8 @@ pub struct CapabilityPolicy {
     pub read_only: bool,
     pub deny_unsafe_ops: bool,
     pub allow_network_models: bool,
+    #[serde(default)]
+    pub allow_bypass_rls: bool,
     pub allowed_import_root: Option<PathBuf>,
     pub per_collection: FxHashMap<String, CollectionCapability>,
 }
@@ -149,6 +151,7 @@ impl Default for CapabilityPolicy {
             read_only: false,
             deny_unsafe_ops: true,
             allow_network_models: false,
+            allow_bypass_rls: false,
             allowed_import_root: None,
             per_collection: FxHashMap::default(),
         }
@@ -179,15 +182,8 @@ fn classify_stmt_kind(stmt_kind: &str) -> Option<ClassifiedOp> {
         "ddl" | "create" | "drop" | "alter" | "truncate" | "create_index" | "drop_index"
         | "create_view" | "drop_view" => Some(ClassifiedOp::Ddl),
         "export" | "backup" | "export_backup" | "export_wal" | "dump" => Some(ClassifiedOp::Export),
-        "unsafe"
-        | "ffi"
-        | "load_extension"
-        | "plugin"
-        | "raw_mmap"
-        | "raw_wal_truncate"
-        | "disable_checksum"
-        | "shell"
-        | "exec_host" => Some(ClassifiedOp::Unsafe),
+        "unsafe" | "ffi" | "load_extension" | "plugin" | "raw_mmap" | "raw_wal_truncate"
+        | "disable_checksum" | "shell" | "exec_host" => Some(ClassifiedOp::Unsafe),
         _ => None,
     }
 }
@@ -216,6 +212,11 @@ impl CapabilityPolicy {
 
     pub fn with_allow_network_models(mut self, allow_network_models: bool) -> Self {
         self.allow_network_models = allow_network_models;
+        self
+    }
+
+    pub fn with_allow_bypass_rls(mut self, allow_bypass_rls: bool) -> Self {
+        self.allow_bypass_rls = allow_bypass_rls;
         self
     }
 
@@ -293,6 +294,7 @@ impl CapabilityPolicy {
             read_only: self.read_only || other.read_only,
             deny_unsafe_ops: self.deny_unsafe_ops || other.deny_unsafe_ops,
             allow_network_models: self.allow_network_models && other.allow_network_models,
+            allow_bypass_rls: self.allow_bypass_rls && other.allow_bypass_rls,
             allowed_import_root,
             per_collection,
         }
@@ -317,7 +319,9 @@ impl CapabilityPolicy {
                     "permission denied: unsafe operation `{stmt_kind}` is disabled by default"
                 ))
                 .with_operation(stmt_kind)
-                .with_suggestion("explicitly set `deny_unsafe_ops = false` in a trusted host context"));
+                .with_suggestion(
+                    "explicitly set `deny_unsafe_ops = false` in a trusted host context",
+                ));
             }
             if self.read_only {
                 return Err(Error::permission_denied(format!(
@@ -335,6 +339,7 @@ impl CapabilityPolicy {
                     | ClassifiedOp::Update
                     | ClassifiedOp::Delete
                     | ClassifiedOp::Ddl
+                    | ClassifiedOp::Export
             )
         {
             let mut err = Error::permission_denied(format!(
@@ -496,6 +501,12 @@ impl CapabilityPolicy {
             Source::Page(_) => Some("docs"),
             Source::Catalog => None,
         };
+        if q.ignore_filter && !self.allow_bypass_rls {
+            return Err(Error::permission_denied(
+                "permission denied: `all` / `ignore_filters` RLS bypass is forbidden by capability policy",
+            )
+            .with_operation("bypass_rls"));
+        }
         // Even `explain` runs `exec_query` and returns rows, so it must pass `query` + `per_collection`.
         self.check_stmt_allowed("query", src_col)?;
         if q.explain.is_some() {
@@ -506,7 +517,7 @@ impl CapabilityPolicy {
                 Step::Join { collection, .. } => {
                     self.check_stmt_allowed("query", Some(collection.as_str()))?;
                 }
-                Step::Hop { .. } | Step::Match { .. } => {
+                Step::Hop { .. } | Step::Match { .. } | Step::Graph { .. } => {
                     self.check_stmt_allowed("query", Some("docs"))?;
                 }
                 Step::Union(rhs) => {
@@ -650,7 +661,9 @@ fn resolve_with_existing_ancestor_depth(target: &Path, depth: usize) -> Result<P
             let rebased = if link_target.is_absolute() {
                 link_target
             } else {
-                cur.parent().unwrap_or_else(|| Path::new("")).join(link_target)
+                cur.parent()
+                    .unwrap_or_else(|| Path::new(""))
+                    .join(link_target)
             };
             let mut base = resolve_with_existing_ancestor_depth(&rebased, depth + 1)?;
             for seg in tail_rev.into_iter().rev() {
@@ -1003,10 +1016,8 @@ pub fn try_alloc_bytes(n: usize, max_bytes: usize) -> Result<Vec<u8>, Error> {
     }
     let mut out = Vec::new();
     out.try_reserve_exact(n).map_err(|e| {
-        Error::allocation_failure(format!(
-            "failed to reserve byte buffer of {n} bytes: {e}"
-        ))
-        .with_code(ErrorCode::AllocationFailure)
+        Error::allocation_failure(format!("failed to reserve byte buffer of {n} bytes: {e}"))
+            .with_code(ErrorCode::AllocationFailure)
     })?;
     Ok(out)
 }

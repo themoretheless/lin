@@ -56,10 +56,9 @@ fn pred_is_static(p: &Pred) -> bool {
     match p {
         Pred::And(a, b) | Pred::Or(a, b) => pred_is_static(a) && pred_is_static(b),
         Pred::Not(inner) => pred_is_static(inner),
-        Pred::Cmp { value, .. } => !matches!(
-            value,
-            Value::Now | Value::NowMinus(_) | Value::Param(_)
-        ),
+        Pred::Cmp { value, .. } => {
+            !matches!(value, Value::Now | Value::NowMinus(_) | Value::Param(_))
+        }
         Pred::In { values, .. } => values
             .iter()
             .all(|v| !matches!(v, Value::Now | Value::NowMinus(_) | Value::Param(_))),
@@ -75,7 +74,8 @@ impl MaterializedSummarizeView {
                 "materialized view requires a read query ending with `summarize`",
             ));
         };
-        let _ = crate::check::check_program(std::slice::from_ref(&Stmt::Query(raw_q.clone())), cat)?;
+        let _ =
+            crate::check::check_program(std::slice::from_ref(&Stmt::Query(raw_q.clone())), cat)?;
         let mut q = crate::catalog::with_catalog_filter(&raw_q, cat).into_owned();
         if q.needs_simplify() {
             q.simplify_predicates();
@@ -161,10 +161,7 @@ impl MaterializedSummarizeView {
     }
 
     pub(crate) fn stats(&self) -> MaterializedViewStats {
-        self.rt
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .stats
+        self.rt.lock().unwrap_or_else(|e| e.into_inner()).stats
     }
 
     pub(crate) fn evaluate(
@@ -180,25 +177,49 @@ impl MaterializedSummarizeView {
             return Ok(None);
         }
         let empty_rows: Vec<Row> = Vec::new();
-        let rows = store.collections.get(&self.collection).unwrap_or(&empty_rows);
+        let rows = store
+            .collections
+            .get(&self.collection)
+            .unwrap_or(&empty_rows);
         let cur_epoch = store.collections.epoch();
         let cur_rewrite = store.collections.rewrite_epoch();
         let max_bytes = quotas.effective_aggregate_bytes();
 
         let mut rt = self.rt.lock().unwrap_or_else(|e| e.into_inner());
-        let base_rows: Arc<[Row]> = if rt.partial.is_some()
-            && rt.epoch == cur_epoch
-            && rt.cursor_len == rows.len()
-        {
-            rt.stats.cache_hits += 1;
-            Arc::clone(&rt.cached_rows)
-        } else if rt.partial.is_some()
-            && rt.rewrite_epoch == cur_rewrite
-            && rows.len() >= rt.cursor_len
-        {
-            if rows.len() > rt.cursor_len {
-                let delta = fold_summarize_rows(
-                    &rows[rt.cursor_len..],
+        let base_rows: Arc<[Row]> =
+            if rt.partial.is_some() && rt.epoch == cur_epoch && rt.cursor_len == rows.len() {
+                rt.stats.cache_hits += 1;
+                Arc::clone(&rt.cached_rows)
+            } else if rt.partial.is_some()
+                && rt.rewrite_epoch == cur_rewrite
+                && rows.len() >= rt.cursor_len
+            {
+                if rows.len() > rt.cursor_len {
+                    let delta = fold_summarize_rows(
+                        &rows[rt.cursor_len..],
+                        self.pre_filter.as_ref(),
+                        0,
+                        &self.specs,
+                        &self.by,
+                        &self.sum_f64_flags,
+                        max_bytes,
+                    )?;
+                    let partial = rt.partial.as_mut().unwrap();
+                    merge_partial_states(partial, delta, self.specs.len(), max_bytes)?;
+                    let finished = finish_partial_state_ref(partial, &self.by, &self.specs);
+                    let post = apply_coordinator_post_steps(finished, &self.post_steps, 0, quotas)?;
+                    rt.cached_rows = Arc::from(post);
+                    rt.cursor_len = rows.len();
+                    rt.stats.cursor_len = rows.len();
+                    rt.stats.incremental_refreshes += 1;
+                } else {
+                    rt.stats.cache_hits += 1;
+                }
+                rt.epoch = cur_epoch;
+                Arc::clone(&rt.cached_rows)
+            } else {
+                let mut full = fold_summarize_rows(
+                    rows,
                     self.pre_filter.as_ref(),
                     0,
                     &self.specs,
@@ -206,40 +227,17 @@ impl MaterializedSummarizeView {
                     &self.sum_f64_flags,
                     max_bytes,
                 )?;
-                let partial = rt.partial.as_mut().unwrap();
-                merge_partial_states(partial, delta, self.specs.len(), max_bytes)?;
-                let finished = finish_partial_state_ref(partial, &self.by, &self.specs);
+                let finished = finish_partial_state_ref(&mut full, &self.by, &self.specs);
                 let post = apply_coordinator_post_steps(finished, &self.post_steps, 0, quotas)?;
+                rt.partial = Some(full);
                 rt.cached_rows = Arc::from(post);
+                rt.epoch = cur_epoch;
+                rt.rewrite_epoch = cur_rewrite;
                 rt.cursor_len = rows.len();
                 rt.stats.cursor_len = rows.len();
-                rt.stats.incremental_refreshes += 1;
-            } else {
-                rt.stats.cache_hits += 1;
-            }
-            rt.epoch = cur_epoch;
-            Arc::clone(&rt.cached_rows)
-        } else {
-            let mut full = fold_summarize_rows(
-                rows,
-                self.pre_filter.as_ref(),
-                0,
-                &self.specs,
-                &self.by,
-                &self.sum_f64_flags,
-                max_bytes,
-            )?;
-            let finished = finish_partial_state_ref(&mut full, &self.by, &self.specs);
-            let post = apply_coordinator_post_steps(finished, &self.post_steps, 0, quotas)?;
-            rt.partial = Some(full);
-            rt.cached_rows = Arc::from(post);
-            rt.epoch = cur_epoch;
-            rt.rewrite_epoch = cur_rewrite;
-            rt.cursor_len = rows.len();
-            rt.stats.cursor_len = rows.len();
-            rt.stats.full_rebuilds += 1;
-            Arc::clone(&rt.cached_rows)
-        };
+                rt.stats.full_rebuilds += 1;
+                Arc::clone(&rt.cached_rows)
+            };
         drop(rt);
 
         let slice = if allow_implicit_take && !self.has_explicit_take && base_rows.len() > 50 {
@@ -366,11 +364,19 @@ impl IntervalRuntime {
             let start_idx = seg_lo * IV_BLOCK;
             let end_idx = (start_idx + IV_BLOCK).min(self.sorted.len());
             for &(s, e, rid) in &self.sorted[start_idx..end_idx] {
-                let s_ok = if start_strict { s < max_start } else { s <= max_start };
+                let s_ok = if start_strict {
+                    s < max_start
+                } else {
+                    s <= max_start
+                };
                 if !s_ok {
                     break;
                 }
-                let e_ok = if end_strict { e > min_end } else { e >= min_end };
+                let e_ok = if end_strict {
+                    e > min_end
+                } else {
+                    e >= min_end
+                };
                 if e_ok {
                     out.push(rid as usize);
                 }
@@ -435,8 +441,16 @@ impl IntervalRuntime {
             }
         }
         for &(s, e, rid) in &self.tail {
-            let s_ok = if start_strict { s < max_start } else { s <= max_start };
-            let e_ok = if end_strict { e > min_end } else { e >= min_end };
+            let s_ok = if start_strict {
+                s < max_start
+            } else {
+                s <= max_start
+            };
+            let e_ok = if end_strict {
+                e > min_end
+            } else {
+                e >= min_end
+            };
             if s_ok && e_ok {
                 out.push(rid as usize);
             }

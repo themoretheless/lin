@@ -58,9 +58,14 @@ jobs:
           mkdir "$RUNNER_TEMP/peer-results"
           lscpu > "$RUNNER_TEMP/peer-results/cpu.txt"
           cp target/release/lin-peer-worker "$RUNNER_TEMP/candidate"
-          git restore --source=6e7ab134b -- src
-          export LIN_TCMALLOC_ARCHIVE="$RUNNER_TEMP/perftools/usr/lib/x86_64-linux-gnu/libtcmalloc_minimal.a"
-          scripts/build-linux-release.sh
+          git worktree add --detach "$RUNNER_TEMP/baseline-wt" 6e7ab134b
+          (
+            cd "$RUNNER_TEMP/baseline-wt"
+            export LIN_TCMALLOC_ARCHIVE="$RUNNER_TEMP/perftools/usr/lib/x86_64-linux-gnu/libtcmalloc_minimal.a"
+            scripts/build-linux-release.sh
+            cp target/release/lin-peer-worker "$RUNNER_TEMP/baseline"
+          )
+          git worktree remove --force "$RUNNER_TEMP/baseline-wt"
           for rep in {1..6}; do
             variants=(baseline candidate)
             sizes=(1000 10000 100000)
@@ -70,7 +75,7 @@ jobs:
             fi
             for size in "${sizes[@]}"; do
               for variant in "${variants[@]}"; do
-                worker=target/release/lin-peer-worker
+                worker="$RUNNER_TEMP/baseline"
                 if [[ "$variant" == candidate ]]; then worker="$RUNNER_TEMP/candidate"; fi
                 LIN_PROJECTION_POSTWRITE=1 LIN_PROJECTION_FIRST="$RUNNER_TEMP/peer-results/first-$rep-$variant-$size.txt" LIN_PROJECTION_INIT="$RUNNER_TEMP/peer-results/init-$rep-$variant-$size.txt" LIN_COLUMN_PROFILE="$RUNNER_TEMP/peer-results/$rep-$variant-$size.jsonl" python scripts/bench-peers.py --lin-binary "$worker" --engines lin pandas --cases materialize --rows "$size" --samples 8 --repeats 1 --output "$RUNNER_TEMP/peer-results/$rep-$variant-$size"
               done

@@ -10,7 +10,7 @@ use std::time::Duration;
 use crate::error::Error;
 use crate::exec::{Db, OpenOpts, SyncMode};
 
-use super::client::{evict_peer_pool_addr, send_peer_rpc};
+use super::client::{evict_peer_pool_addr, send_peer_rpc_authed};
 use super::cluster::{
     ConsistentHashRing, NodeMember, NodeRole, PubSubEvent, RaftCommand, RaftState,
 };
@@ -92,6 +92,21 @@ impl CacheNode {
 
     /// Create a `CacheNode` wrapping an existing `lin::Db`.
     pub fn with_db(db: Db, cfg: CacheConfig) -> Result<Self, Error> {
+        if let Some(ref tok) = cfg.auth_token
+            && tok.trim().is_empty()
+        {
+            return Err(Error::permission_denied(
+                "cache: auth_token must not be empty or whitespace",
+            ));
+        }
+        if cfg.auth_token.is_none()
+            && let Ok(sa) = cfg.listen_addr.trim().parse::<SocketAddr>()
+            && !sa.ip().is_loopback()
+        {
+            return Err(Error::permission_denied(format!(
+                "cache: non-loopback listen_addr `{sa}` requires a non-empty `auth_token`"
+            )));
+        }
         let mut db_state = DbState::new(db);
         let store = CacheStore::new(&mut db_state)?;
         let cluster_meta = ClusterMeta::new(&cfg);
@@ -173,11 +188,7 @@ impl CacheNode {
     pub fn meet(&self, peer_id: impl Into<String>, peer_addr: impl Into<String>) {
         let peer_id = peer_id.into();
         let peer_addr = peer_addr.into();
-        let term = self
-            .raft
-            .lock()
-            .map(|r| r.current_term)
-            .unwrap_or(1);
+        let term = self.raft.lock().map(|r| r.current_term).unwrap_or(1);
         if let Ok(mut cl) = self.cluster.write() {
             cl.ring.add_node(&peer_id, &peer_addr);
             let now = unix_ms();
@@ -241,7 +252,9 @@ impl CacheNode {
                 let forwarded = CacheRequest::InternalShardExec {
                     inner: Box::new(make_forward_req()),
                 };
-                if let Ok(resp) = send_peer_rpc(&peer_addr, &forwarded) {
+                if let Ok(resp) =
+                    send_peer_rpc_authed(&peer_addr, &forwarded, self.cfg.auth_token.as_deref())
+                {
                     return resp;
                 }
                 // Peer unreachable: fall through to local shard read!
@@ -263,9 +276,9 @@ impl CacheNode {
         let mut db_guard = self.lock_db_for_mutation();
         let mut db_opt = db_guard.as_deref_mut();
         let mut sh = stripe.lock.write().unwrap();
-        if let Some(slot_idx) = self
-            .store
-            .touch_or_remove_expired_in_shard(stripe, &mut sh, &mut db_opt, key)
+        if let Some(slot_idx) =
+            self.store
+                .touch_or_remove_expired_in_shard(stripe, &mut sh, &mut db_opt, key)
         {
             on_hit(stripe, &sh.occupied(slot_idx).entry)
         } else {
@@ -282,7 +295,15 @@ impl CacheNode {
         if sa.port() == 0 {
             return Err("ERR peer socket port must be non-zero".to_string());
         }
-        let ip = sa.ip();
+        // Canonicalize IPv4-mapped IPv6 (`[::ffff:127.0.0.1]`, `[::ffff:169.254.169.254]`)
+        // to `IpAddr::V4` so loopback, broadcast, and link-local SSRF guards apply uniformly (`A-03`).
+        let ip = match sa.ip() {
+            std::net::IpAddr::V6(v6) => v6
+                .to_ipv4_mapped()
+                .map(std::net::IpAddr::V4)
+                .unwrap_or(std::net::IpAddr::V6(v6)),
+            other => other,
+        };
         if ip.is_unspecified() || ip.is_multicast() {
             return Err(format!("ERR invalid peer address scope: {sa}"));
         }
@@ -296,17 +317,27 @@ impl CacheNode {
         {
             return Err(format!("ERR link-local IPv6 peer address rejected: {sa}"));
         }
+        let canon_loopback = |raw: std::net::IpAddr| -> bool {
+            match raw {
+                std::net::IpAddr::V6(v6) => v6
+                    .to_ipv4_mapped()
+                    .map(std::net::IpAddr::V4)
+                    .unwrap_or(std::net::IpAddr::V6(v6))
+                    .is_loopback(),
+                other => other.is_loopback(),
+            }
+        };
         let local_loopback = self
             .bound_addr
             .lock()
             .ok()
             .and_then(|g| *g)
-            .map(|a| a.ip().is_loopback())
+            .map(|a| canon_loopback(a.ip()))
             .unwrap_or_else(|| {
                 self.cfg
                     .listen_addr
                     .parse::<SocketAddr>()
-                    .is_ok_and(|a| a.ip().is_loopback())
+                    .is_ok_and(|a| canon_loopback(a.ip()))
             });
         if local_loopback != ip.is_loopback() {
             return Err(format!(
@@ -332,6 +363,20 @@ impl CacheNode {
 
         // 1. Fast path for read commands: single-shard `RwLock::read()` with zero write upgrades!
         match req {
+            CacheRequest::Auth { ref token } => {
+                return match self.cfg.auth_token.as_deref() {
+                    None => CacheResponse::Ok,
+                    Some(expected)
+                        if crate::ship_ext::constant_time_eq(
+                            token.as_bytes(),
+                            expected.as_bytes(),
+                        ) =>
+                    {
+                        CacheResponse::Ok
+                    }
+                    Some(_) => CacheResponse::Error("ERR invalid authentication token".to_string()),
+                };
+            }
             CacheRequest::Ping(msg) => {
                 return CacheResponse::Pong(msg.unwrap_or_else(|| self.cfg.node_id.clone()));
             }
@@ -498,8 +543,36 @@ impl CacheNode {
             _ => {}
         }
 
-        // 2. Check Consistent Hash Ring routing for write commands only when cluster has peers
-        if allow_routing
+        // 2. Route mutations:
+        //    - When Raft replication is active across peers (`needs_raft_replication()`), forward
+        //      mutations from Followers to the elected Raft Leader so log indices are strictly ordered (`A-09`).
+        //    - Otherwise (sharded non-Raft mode), route keys to their Consistent Hash primary owner.
+        if allow_routing && self.needs_raft_replication() {
+            let forward_leader = {
+                let raft = self.raft.lock().unwrap();
+                if raft.role != super::cluster::NodeRole::Leader {
+                    raft.leader_addr
+                        .as_ref()
+                        .filter(|a| *a != &self.cfg.listen_addr)
+                        .cloned()
+                } else {
+                    None
+                }
+            };
+            if let Some(leader_addr) = forward_leader
+                && (Self::extract_mutation_routing_key(&req).is_some()
+                    || matches!(req, CacheRequest::FlushAll | CacheRequest::LinQuery { .. }))
+            {
+                let forwarded = CacheRequest::InternalShardExec {
+                    inner: Box::new(req.clone()),
+                };
+                if let Ok(resp) =
+                    send_peer_rpc_authed(&leader_addr, &forwarded, self.cfg.auth_token.as_deref())
+                {
+                    return resp;
+                }
+            }
+        } else if allow_routing
             && self.cfg.sharding_enabled
             && self.has_peers.load(Ordering::Acquire)
             && let Some(key) = Self::extract_mutation_routing_key(&req)
@@ -512,7 +585,9 @@ impl CacheNode {
                 let forwarded = CacheRequest::InternalShardExec {
                     inner: Box::new(req.clone()),
                 };
-                if let Ok(resp) = send_peer_rpc(&peer_addr, &forwarded) {
+                if let Ok(resp) =
+                    send_peer_rpc_authed(&peer_addr, &forwarded, self.cfg.auth_token.as_deref())
+                {
                     return resp;
                 }
                 // Fallback to local execution if peer is unreachable
@@ -553,8 +628,11 @@ impl CacheNode {
             CacheRequest::Keys { prefix } => {
                 let mut db_guard = self.lock_db_for_mutation();
                 let mut db_opt = db_guard.as_deref_mut();
-                self.store
-                    .evict_global_overflow(&mut db_opt, self.cfg.max_entries, self.cfg.max_bytes);
+                self.store.evict_global_overflow(
+                    &mut db_opt,
+                    self.cfg.max_entries,
+                    self.cfg.max_bytes,
+                );
                 let pat = prefix.trim_end_matches('*');
                 let mut matching: Vec<String> = Vec::new();
                 for i in 0..NUM_SHARDS {
@@ -658,7 +736,7 @@ impl CacheNode {
                             members: members_snap,
                             pubsub_events: vec![event],
                         };
-                        Self::broadcast_peer_rpc(&peers, &sync_req);
+                        self.broadcast_peer_rpc(&peers, &sync_req);
                     }
                 }
                 CacheResponse::Int(local_subs as i64)
@@ -669,16 +747,12 @@ impl CacheNode {
 
             // --- Native Lin Query ---
             CacheRequest::LinQuery { query } => {
-                let stmts = match crate::parse::parse_program_with_limits(
-                    &query,
-                    16 * 1024 * 1024,
-                    128,
-                ) {
-                    Ok(s) => s,
-                    Err(e) => return CacheResponse::Error(e.to_string()),
-                };
-                let is_write =
-                    stmts.is_empty() || stmts.iter().any(crate::exec::dml::stmt_writes);
+                let stmts =
+                    match crate::parse::parse_program_with_limits(&query, 16 * 1024 * 1024, 128) {
+                        Ok(s) => s,
+                        Err(e) => return CacheResponse::Error(e.to_string()),
+                    };
+                let is_write = stmts.is_empty() || stmts.iter().any(crate::exec::dml::stmt_writes);
                 if !is_write && !self.store.has_pending_lin_sync.load(Ordering::Acquire) {
                     let fast_out = {
                         let st = self.state.read().unwrap();
@@ -911,7 +985,8 @@ impl CacheNode {
                 leader_commit,
             ),
             // Already handled in fast read dispatch / unwrapped above
-            CacheRequest::Ping(_)
+            CacheRequest::Auth { .. }
+            | CacheRequest::Ping(_)
             | CacheRequest::Get { .. }
             | CacheRequest::Exists { .. }
             | CacheRequest::Ttl { .. }
@@ -920,9 +995,9 @@ impl CacheNode {
             | CacheRequest::LRange { .. }
             | CacheRequest::SMembers { .. }
             | CacheRequest::SIsMember { .. }
-            | CacheRequest::InternalShardExec { .. } => {
-                CacheResponse::Error("ERR internal request cannot be dispatched directly".to_string())
-            }
+            | CacheRequest::InternalShardExec { .. } => CacheResponse::Error(
+                "ERR internal request cannot be dispatched directly".to_string(),
+            ),
         }
     }
 
@@ -1081,9 +1156,9 @@ impl CacheNode {
 
         let replicated_val = {
             let mut sh = stripe.lock.write().unwrap();
-            let Some(slot_idx) = self
-                .store
-                .purge_if_expired_in_shard(stripe, &mut sh, &mut db_opt, &key)
+            let Some(slot_idx) =
+                self.store
+                    .purge_if_expired_in_shard(stripe, &mut sh, &mut db_opt, &key)
             else {
                 return CacheResponse::Int(0);
             };
@@ -1141,9 +1216,9 @@ impl CacheNode {
 
         let replicated_val = {
             let mut sh = stripe.lock.write().unwrap();
-            let Some(slot_idx) = self
-                .store
-                .purge_if_expired_in_shard(stripe, &mut sh, &mut db_opt, &key)
+            let Some(slot_idx) =
+                self.store
+                    .purge_if_expired_in_shard(stripe, &mut sh, &mut db_opt, &key)
             else {
                 return CacheResponse::Int(0);
             };
@@ -1210,7 +1285,8 @@ impl CacheNode {
             {
                 Some(slot_idx) => {
                     let exp = sh.occupied(slot_idx).entry.expires_at_ms;
-                    let (is_new, added, removed) = match &mut sh.occupied_mut(slot_idx).entry.value {
+                    let (is_new, added, removed) = match &mut sh.occupied_mut(slot_idx).entry.value
+                    {
                         CacheValue::Hash(m) => {
                             let new_v_len = value.len();
                             let field_len = field.len();
@@ -1289,9 +1365,9 @@ impl CacheNode {
 
         let (removed_count, replicated_cmd) = {
             let mut sh = stripe.lock.write().unwrap();
-            let Some(slot_idx) = self
-                .store
-                .purge_if_expired_in_shard(stripe, &mut sh, &mut db_opt, &key)
+            let Some(slot_idx) =
+                self.store
+                    .purge_if_expired_in_shard(stripe, &mut sh, &mut db_opt, &key)
             else {
                 return CacheResponse::Int(0);
             };
@@ -1465,9 +1541,9 @@ impl CacheNode {
 
         let (popped_opt, replicated_cmd) = {
             let mut sh = stripe.lock.write().unwrap();
-            let Some(slot_idx) = self
-                .store
-                .purge_if_expired_in_shard(stripe, &mut sh, &mut db_opt, &key)
+            let Some(slot_idx) =
+                self.store
+                    .purge_if_expired_in_shard(stripe, &mut sh, &mut db_opt, &key)
             else {
                 return CacheResponse::Nil;
             };
@@ -1626,9 +1702,9 @@ impl CacheNode {
 
         let (removed_count, replicated_cmd) = {
             let mut sh = stripe.lock.write().unwrap();
-            let Some(slot_idx) = self
-                .store
-                .purge_if_expired_in_shard(stripe, &mut sh, &mut db_opt, &key)
+            let Some(slot_idx) =
+                self.store
+                    .purge_if_expired_in_shard(stripe, &mut sh, &mut db_opt, &key)
             else {
                 return CacheResponse::Int(0);
             };
@@ -1716,10 +1792,22 @@ impl CacheNode {
     /// Start background Gossip & TTL cleanup loop + serve TCP connections on `listener`.
     pub fn serve(&self, listener: TcpListener) -> Result<(), Error> {
         listener.set_nonblocking(false).map_err(cache_err)?;
-        if let Ok(local) = listener.local_addr()
-            && let Ok(mut g) = self.bound_addr.lock()
-        {
-            *g = Some(local);
+        if let Ok(local) = listener.local_addr() {
+            let canon_ip = match local.ip() {
+                std::net::IpAddr::V6(v6) => v6
+                    .to_ipv4_mapped()
+                    .map(std::net::IpAddr::V4)
+                    .unwrap_or(std::net::IpAddr::V6(v6)),
+                other => other,
+            };
+            if !canon_ip.is_loopback() && self.cfg.auth_token.is_none() {
+                return Err(Error::permission_denied(format!(
+                    "cache: non-loopback listener `{local}` requires a non-empty `auth_token`"
+                )));
+            }
+            if let Ok(mut g) = self.bound_addr.lock() {
+                *g = Some(local);
+            }
         }
 
         let bg_node = self.clone();
@@ -1868,6 +1956,8 @@ impl CacheNode {
         let mut read_buf = Vec::with_capacity(256);
         let mut write_buf = Vec::with_capacity(256);
 
+        let mut authed = self.cfg.auth_token.is_none();
+
         loop {
             if self.stop.load(Ordering::Relaxed) {
                 break;
@@ -1876,6 +1966,36 @@ impl CacheNode {
                 Ok(r) => r,
                 Err(_) => break,
             };
+
+            if let CacheRequest::Auth { ref token } = req {
+                let ok = match self.cfg.auth_token.as_deref() {
+                    None => true,
+                    Some(expected) => {
+                        crate::ship_ext::constant_time_eq(token.as_bytes(), expected.as_bytes())
+                    }
+                };
+                if ok {
+                    authed = true;
+                    write_frame_buf(&mut writer, &CacheResponse::Ok, &mut write_buf)?;
+                } else {
+                    let _ = write_frame_buf(
+                        &mut writer,
+                        &CacheResponse::Error("ERR invalid authentication token".to_string()),
+                        &mut write_buf,
+                    );
+                    break;
+                }
+                continue;
+            }
+
+            if !authed {
+                let _ = write_frame_buf(
+                    &mut writer,
+                    &CacheResponse::Error("NOAUTH Authentication required".to_string()),
+                    &mut write_buf,
+                );
+                break;
+            }
 
             // Special streaming path for SUBSCRIBE
             if let CacheRequest::Subscribe { channels } = req {

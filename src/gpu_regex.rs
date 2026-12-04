@@ -30,8 +30,11 @@ fn compile_or_get_gpu_regex(
     pattern: &str,
     case_insensitive: bool,
 ) -> Result<Option<Arc<CompiledGpuRegex>>, Error> {
+    let limit = crate::eval::active_max_regex_bytes();
+    let use_default_cache = limit == crate::eval::DEFAULT_MAX_REGEX_BYTES;
     let slot = usize::from(case_insensitive);
-    if let Ok(guard) = gpu_regex_cache().lock()
+    if use_default_cache
+        && let Ok(guard) = gpu_regex_cache().lock()
         && let Some(cached) = guard[slot].get(pattern)
     {
         return Ok(match cached {
@@ -40,9 +43,11 @@ fn compile_or_get_gpu_regex(
         });
     }
     let mut builder = regex::RegexBuilder::new(pattern);
+    builder.size_limit(limit);
+    builder.dfa_size_limit(limit);
     builder.case_insensitive(case_insensitive);
     if builder.build().is_err() {
-        if let Ok(mut guard) = gpu_regex_cache().lock() {
+        if use_default_cache && let Ok(mut guard) = gpu_regex_cache().lock() {
             if guard[slot].len() >= MAX_GPU_REGEX_CACHE {
                 guard[slot].clear();
             }
@@ -51,7 +56,11 @@ fn compile_or_get_gpu_regex(
         return Ok(None);
     }
     let nfa = NFA::compiler()
-        .configure(Config::new().which_captures(WhichCaptures::None))
+        .configure(
+            Config::new()
+                .which_captures(WhichCaptures::None)
+                .nfa_size_limit(Some(limit)),
+        )
         .syntax(syntax::Config::new().case_insensitive(case_insensitive))
         .build(pattern)
         .map_err(|e| Error::runtime(format!("GPU regex compilation: {e}")))?;
@@ -141,7 +150,10 @@ fn compile_or_get_gpu_regex(
         if guard[slot].len() >= MAX_GPU_REGEX_CACHE {
             guard[slot].clear();
         }
-        guard[slot].insert(Box::from(pattern), CachedGpuRegex::Valid(Arc::clone(&compiled)));
+        guard[slot].insert(
+            Box::from(pattern),
+            CachedGpuRegex::Valid(Arc::clone(&compiled)),
+        );
     }
     Ok(Some(compiled))
 }

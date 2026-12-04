@@ -157,6 +157,7 @@ pub struct Transaction<'a> {
     pub(crate) base_gen: u64,
     pub(crate) base_next_id: u64,
     pub(crate) committed: bool,
+    pub(crate) suppress_close_mark: bool,
     pub(crate) undo: Undo,
     pub(crate) cat_backup: Option<Box<Catalog>>,
     pub(crate) packs: Vec<Pack>,
@@ -182,7 +183,11 @@ pub(crate) fn dummy_dml_plan() -> Arc<Plan> {
     Arc::clone(&DUMMY)
 }
 
-pub(crate) fn cached_single_insert_plan(cat: &Catalog, collection: &str, has_body: bool) -> Arc<Plan> {
+pub(crate) fn cached_single_insert_plan(
+    cat: &Catalog,
+    collection: &str,
+    has_body: bool,
+) -> Arc<Plan> {
     thread_local! {
         static SINGLE_INSERT_PLANS: std::cell::RefCell<
             rustc_hash::FxHashMap<(u64, String, bool), Arc<Plan>>,
@@ -361,14 +366,13 @@ impl<'a> Transaction<'a> {
 
     /// Snapshot live execution, journal, backup, and wall-time diagnostics for this transaction (`LIN-0237`).
     pub fn diagnostics(&self) -> TxPhaseDiagnostics {
-        let (tx_id, statements_run, elapsed_micros) =
-            with_tx_runtime_state(self.db_key(), |st| {
-                (
-                    st.tx_id,
-                    st.statements_run,
-                    u64::try_from(st.started_at.elapsed().as_micros()).unwrap_or(u64::MAX),
-                )
-            });
+        let (tx_id, statements_run, elapsed_micros) = with_tx_runtime_state(self.db_key(), |st| {
+            (
+                st.tx_id,
+                st.statements_run,
+                u64::try_from(st.started_at.elapsed().as_micros()).unwrap_or(u64::MAX),
+            )
+        });
         let journal_entries = self
             .undo
             .entry_count()
@@ -672,6 +676,7 @@ impl<'a> Transaction<'a> {
         }
         // Ultra-fast single-row insert parser & executor for interactive transactions
         if !self.db.follower
+            && !self.db.read_only
             && src.len() <= self.db.quotas.max_ast_bytes.min(2048)
             && src.trim_start().starts_with("insert")
             && let Some((collection, fields)) = parse::try_parse_single_insert(src)
@@ -717,6 +722,7 @@ impl<'a> Transaction<'a> {
                 } if records.len() == 1 && edges.is_empty()
             )
             && !self.db.follower
+            && !self.db.read_only
         {
             let Some(Stmt::Insert {
                 collection,
@@ -757,6 +763,11 @@ impl<'a> Transaction<'a> {
         fields: smallvec::SmallVec<[(&str, crate::ast::Value); 8]>,
         want_rows: bool,
     ) -> Result<Handle, Error> {
+        if self.db.read_only {
+            return Err(Error::permission_denied(
+                "read-only database: writes not allowed",
+            ));
+        }
         if let Some(policy) = &self.db.capability_policy {
             policy.check_stmt_allowed("insert", Some(collection))?;
         }
@@ -797,6 +808,7 @@ impl<'a> Transaction<'a> {
             && fields.len() == 3
             && !needs_embed
             && self.db.catalog.constraints.is_empty()
+            && !self.db.enforces_dml_rls("orders")
             && !self.db.store.is_disk_backed("orders")
             && self.db.store.indexes.is_empty()
             && self.db.store.hnsw.is_empty()
@@ -840,25 +852,29 @@ impl<'a> Transaction<'a> {
                     {
                         return Err(Error::runtime(format!("duplicate id: {id_a}")));
                     }
+                    let mut fk_checked = false;
                     if !uid_a.is_empty()
-                        && !self.db.catalog.fks.is_empty()
                         && self.db.catalog.fks.len() == 1
+                        && !self.db.store.is_disk_backed("users")
                     {
                         let fk = &self.db.catalog.fks[0];
                         if fk.from_col == "orders"
                             && fk.from_field == "user_id"
                             && fk.to_col == "users"
                             && fk.to_field == "id"
-                            && !self
+                        {
+                            fk_checked = true;
+                            if !self
                                 .db
                                 .store
                                 .by_id
                                 .get("users")
                                 .is_some_and(|m| m.contains_key(uid_a.as_ref()))
-                        {
-                            return Err(Error::runtime(format!(
-                                "fk: orders.user_id → users.id missing {uid_a}"
-                            )));
+                            {
+                                return Err(Error::runtime(format!(
+                                    "fk: orders.user_id → users.id missing {uid_a}"
+                                )));
+                            }
                         }
                     }
                     let tot_tag = crate::store::order_total_tag(Some(&tot_c));
@@ -871,7 +887,7 @@ impl<'a> Transaction<'a> {
                         *s_tot = tot_c.clone();
                         *s_uid = uid_c;
                     }
-                    if self.db.catalog.fks.len() > 1 {
+                    if !fk_checked && !self.db.catalog.fks.is_empty() {
                         self.db.check_row_fks("orders", &row)?;
                     }
                     self.record_tx_single_insert("orders", &row)?;
@@ -997,6 +1013,10 @@ impl<'a> Transaction<'a> {
                 now,
             )?;
         }
+        if self.db.enforces_dml_rls(collection) {
+            let rls_now = if now != 0 { now } else { now_ms() };
+            self.db.check_row_dml_rls(collection, &row, rls_now)?;
+        }
         if needs_embed {
             self.db
                 .maybe_embed_rows(collection, std::slice::from_mut(&mut row))?;
@@ -1055,13 +1075,20 @@ impl<'a> Transaction<'a> {
         rec: crate::ast::Record,
         want_rows: bool,
     ) -> Result<Handle, Error> {
+        if self.db.read_only {
+            return Err(Error::permission_denied(
+                "read-only database: writes not allowed",
+            ));
+        }
         if let Some(policy) = &self.db.capability_policy {
             policy.check_stmt_allowed("insert", Some(&collection))?;
         }
         if self.db.store.has_deferred_doc_ops() {
             self.db.store.flush_fts_deferred_docs();
         }
-        if self.db.store.can_apply_disk_overlay(&collection) {
+        if !self.db.enforces_dml_rls(&collection)
+            && self.db.store.can_apply_disk_overlay(&collection)
+        {
             let had_sp = self.disk_savepoint;
             self.ensure_disk_savepoint();
             let has_body = rec.fields.iter().any(|(k, _)| k == "body");
@@ -1190,6 +1217,10 @@ impl<'a> Transaction<'a> {
                 true,
                 now,
             )?;
+        }
+        if self.db.enforces_dml_rls(&collection) {
+            let rls_now = if now != 0 { now } else { now_ms() };
+            self.db.check_row_dml_rls(&collection, &row, rls_now)?;
         }
         if needs_embed {
             self.db
@@ -1489,6 +1520,11 @@ impl<'a> Transaction<'a> {
         want_rows: bool,
     ) -> Result<Handle, Error> {
         self.db.check_capability_stmts(stmts)?;
+        if self.db.read_only && writes {
+            return Err(Error::permission_denied(
+                "read-only database: writes not allowed",
+            ));
+        }
         if self.db.follower && writes {
             return Err(Error::runtime(
                 "follower: read-only — apply_wal for replication, open primary for writes",
@@ -1640,6 +1676,15 @@ impl<'a> Transaction<'a> {
         want_rows: bool,
     ) -> Result<Handle, Error> {
         let was_committed = self.committed;
+        if prep.is_stale_for(self.db) {
+            let res = (|| -> Result<Handle, Error> {
+                self.db.check_capability_stmts(&prep.stmts)?;
+                let fresh = self.db.prepare_stmts_checked(prep.stmts.to_vec())?;
+                let ep = fresh.exec_plan();
+                self.run_exec_plan_ext(&ep, want_rows)
+            })();
+            return self.track_stmt_result(was_committed, res);
+        }
         let ep = prep.exec_plan();
         let res = self.run_exec_plan_ext(&ep, want_rows);
         self.track_stmt_result(was_committed, res)
@@ -1654,6 +1699,11 @@ impl<'a> Transaction<'a> {
         if self.committed {
             return Err(Error::runtime("transaction already committed"));
         }
+        if self.db.read_only && prep.writes {
+            return Err(Error::permission_denied(
+                "read-only database: writes not allowed",
+            ));
+        }
         if self.db.follower && prep.writes {
             return Err(Error::runtime(
                 "follower: read-only — apply_wal for replication, open primary for writes",
@@ -1665,8 +1715,13 @@ impl<'a> Transaction<'a> {
             }
             self.schema_changed = true;
         }
-        if prep.writes && !prep.schema && self.db.catalog.constraints.is_empty() && self.db.store.disk.is_some() {
+        if prep.writes
+            && !prep.schema
+            && self.db.catalog.constraints.is_empty()
+            && self.db.store.disk.is_some()
+        {
             if let Some(pd) = &prep.point_delete
+                && !self.db.enforces_dml_rls(&pd.collection)
                 && self.db.store.can_apply_disk_overlay(&pd.collection)
             {
                 if !pd.append_only && !pd.cas_each && pd.cas.is_none() {
@@ -1703,9 +1758,11 @@ impl<'a> Transaction<'a> {
             }
             if let Some(pu) = &prep.point_update
                 && self.db.store.can_apply_disk_overlay(&pu.collection)
-                && !pu.record.fields.iter().any(|(k, _)| {
-                    self.db.store.unique_key_needs_memory(&pu.collection, k)
-                })
+                && !pu
+                    .record
+                    .fields
+                    .iter()
+                    .any(|(k, _)| self.db.store.unique_key_needs_memory(&pu.collection, k))
             {
                 if !pu.cas_each && pu.cas.is_none() {
                     return Err(Error::runtime("update requires cas"));
@@ -1805,6 +1862,15 @@ impl<'a> Transaction<'a> {
         }
         if take_tx_runtime_state(self.db_key()).is_none() {
             NEXT_TX_ID.fetch_add(1, Ordering::Relaxed);
+        }
+        if self.db.read_only
+            && (self.mutation_count > 0 || !self.packs.is_empty() || self.schema_changed)
+        {
+            self.abort_into_rollback();
+            self.committed = true;
+            return Err(Error::permission_denied(
+                "read-only database: transaction commit not allowed",
+            ));
         }
         if let Err(e) = crate::constraints::verify_deferred_constraints(self.db) {
             self.abort_into_rollback();
@@ -1925,7 +1991,9 @@ impl<'a> Transaction<'a> {
 
 impl Drop for Transaction<'_> {
     fn drop(&mut self) {
-        mark_db_tx_closed(self.db);
+        if !self.suppress_close_mark {
+            mark_db_tx_closed(self.db);
+        }
         if !self.committed {
             let had_stmt_err = match take_tx_runtime_state(self.db_key()) {
                 Some(st) => st.had_stmt_error,
@@ -2316,6 +2384,11 @@ impl Db {
             };
             {
                 let rows = self.store.collection(&pd.collection);
+                if self.enforces_dml_rls(&pd.collection)
+                    && !self.row_passes_col_filter(&pd.collection, &rows[idx], now_ms())
+                {
+                    return Err(Error::runtime("delete: no matching row"));
+                }
                 if !pd.append_only && !pd.cas_each {
                     let got = crate::store::row_text(&rows[idx], "hash").unwrap_or("");
                     let cas = pd.cas.as_deref().unwrap_or("");
@@ -2399,7 +2472,7 @@ impl Db {
                     None => return Err(Error::runtime("update: no matching row")),
                 }
             };
-            if self.can_fast_docs_wing_update(pu) {
+            if !self.enforces_dml_rls(&pu.collection) && self.can_fast_docs_wing_update(pu) {
                 let (prev_cell, wing_slot, out_rows) =
                     self.exec_docs_wing_update_core(pu, idx, want_rows, true)?;
                 if let Undo::Rows(events) | Undo::Mixed { events } = undo {
@@ -2439,6 +2512,11 @@ impl Db {
             let updated = {
                 let rows = self.store.collection(&pu.collection);
                 let before_ref = &rows[idx];
+                if self.enforces_dml_rls(&pu.collection)
+                    && !self.row_passes_col_filter(&pu.collection, before_ref, now_ms())
+                {
+                    return Err(Error::runtime("update: no matching row"));
+                }
                 if !pu.cas_each {
                     let got = crate::store::row_text(before_ref, "hash").unwrap_or("");
                     let cas = pu.cas.as_deref().unwrap_or("");
@@ -2449,7 +2527,12 @@ impl Db {
                     }
                 }
                 if has_guards {
-                    self.check_row_update_guards(&pu.collection, before_ref, &pu.record.fields, now)?;
+                    self.check_row_update_guards(
+                        &pu.collection,
+                        before_ref,
+                        &pu.record.fields,
+                        now,
+                    )?;
                 }
                 self.check_update_id(&pu.collection, &pu.record, &[idx], now)?;
                 self.patch_updated_row(
@@ -2461,6 +2544,10 @@ impl Db {
                     reembed,
                 )?
             };
+            if self.enforces_dml_rls(&pu.collection) {
+                let rls_now = if now != 0 { now } else { now_ms() };
+                self.check_row_dml_rls(&pu.collection, &updated, rls_now)?;
+            }
             if !self.catalog.fks.is_empty() {
                 self.check_row_fks(&pu.collection, &updated)?;
             }

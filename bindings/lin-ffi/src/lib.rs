@@ -152,10 +152,10 @@ fn with_db_mut<F>(db: *mut LinDbHandle, op_name: &'static str, f: F) -> i32
 where
     F: FnOnce(&mut Db) -> i32,
 {
-    if db.is_null() {
+    if db.is_null() || !db.is_aligned() {
         return record_error(
             LIN_ERR_NULL_POINTER,
-            format!("null database handle passed to `{op_name}`"),
+            format!("null or misaligned database handle passed to `{op_name}`"),
         );
     }
     // SAFETY: Non-null handle created by `lin_db_open_*` and owned exclusively for the call.
@@ -234,11 +234,15 @@ pub extern "C" fn lin_version_str() -> *const c_char {
 #[unsafe(no_mangle)]
 pub extern "C" fn lin_db_open_memory(out_db: *mut *mut LinDbHandle) -> i32 {
     ffi_guard("lin_db_open_memory", || {
-        if out_db.is_null() {
+        if out_db.is_null() || !out_db.is_aligned() {
             return record_error(
                 LIN_ERR_NULL_POINTER,
-                "null pointer passed for argument `out_db` in `lin_db_open_memory`",
+                "null or misaligned pointer passed for argument `out_db` in `lin_db_open_memory`",
             );
+        }
+        // Initialize output to NULL before fallible operations.
+        unsafe {
+            *out_db = ptr::null_mut();
         }
         let handle = Box::new(LinDbHandle {
             inner: Some(Db::empty()),
@@ -254,15 +258,12 @@ pub extern "C" fn lin_db_open_memory(out_db: *mut *mut LinDbHandle) -> i32 {
 
 /// Open or create a durable database directory at `path_utf8`.
 #[unsafe(no_mangle)]
-pub extern "C" fn lin_db_open_path(
-    path_utf8: *const c_char,
-    out_db: *mut *mut LinDbHandle,
-) -> i32 {
+pub extern "C" fn lin_db_open_path(path_utf8: *const c_char, out_db: *mut *mut LinDbHandle) -> i32 {
     ffi_guard("lin_db_open_path", || {
-        if out_db.is_null() {
+        if out_db.is_null() || !out_db.is_aligned() {
             return record_error(
                 LIN_ERR_NULL_POINTER,
-                "null pointer passed for argument `out_db` in `lin_db_open_path`",
+                "null or misaligned pointer passed for argument `out_db` in `lin_db_open_path`",
             );
         }
         // Initialize output to NULL on failure paths.
@@ -272,10 +273,7 @@ pub extern "C" fn lin_db_open_path(
         let path_str = match read_c_utf8(path_utf8, "path_utf8") {
             Ok(s) if !s.is_empty() => s,
             Ok(_) => {
-                return record_error(
-                    LIN_ERR_IO,
-                    "empty path string passed to `lin_db_open_path`",
-                );
+                return record_error(LIN_ERR_IO, "empty path string passed to `lin_db_open_path`");
             }
             Err(code) => return code,
         };
@@ -302,10 +300,10 @@ pub extern "C" fn lin_db_open_path(
 #[unsafe(no_mangle)]
 pub extern "C" fn lin_db_close(db: *mut LinDbHandle) -> i32 {
     ffi_guard("lin_db_close", || {
-        if db.is_null() {
+        if db.is_null() || !db.is_aligned() {
             return record_error(
                 LIN_ERR_NULL_POINTER,
-                "null database handle passed to `lin_db_close`",
+                "null or misaligned database handle passed to `lin_db_close`",
             );
         }
         // SAFETY: `db` was allocated by `Box::into_raw` in `lin_db_open_*` and is consumed once here.
@@ -330,6 +328,12 @@ pub extern "C" fn lin_db_execute(
 ) -> i32 {
     ffi_guard("lin_db_execute", || {
         if !out_affected.is_null() {
+            if !out_affected.is_aligned() {
+                return record_error(
+                    LIN_ERR_NULL_POINTER,
+                    "misaligned pointer passed for argument `out_affected` in `lin_db_execute`",
+                );
+            }
             unsafe {
                 *out_affected = 0;
             }
@@ -363,10 +367,10 @@ pub extern "C" fn lin_db_query_json(
     out_json: *mut *mut c_char,
 ) -> i32 {
     ffi_guard("lin_db_query_json", || {
-        if out_json.is_null() {
+        if out_json.is_null() || !out_json.is_aligned() {
             return record_error(
                 LIN_ERR_NULL_POINTER,
-                "null pointer passed for argument `out_json` in `lin_db_query_json`",
+                "null or misaligned pointer passed for argument `out_json` in `lin_db_query_json`",
             );
         }
         unsafe {
@@ -421,7 +425,7 @@ pub extern "C" fn lin_last_error_code() -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn lin_last_error_message(out_msg: *mut *mut c_char) -> i32 {
     catch_unwind(AssertUnwindSafe(|| {
-        if out_msg.is_null() {
+        if out_msg.is_null() || !out_msg.is_aligned() {
             return LIN_ERR_NULL_POINTER;
         }
         // SAFETY: `out_msg` is non-null; clear output slot before fallible allocation.
@@ -499,7 +503,10 @@ mod tests {
 
         // Parse error sets thread-local error code and message
         let bad = CString::new("widgets | == ???").unwrap();
-        assert_eq!(lin_db_execute(db, bad.as_ptr(), &mut affected), LIN_ERR_PARSE);
+        assert_eq!(
+            lin_db_execute(db, bad.as_ptr(), &mut affected),
+            LIN_ERR_PARSE
+        );
         assert_eq!(lin_last_error_code(), LIN_ERR_PARSE);
         let mut err_ptr: *mut c_char = ptr::null_mut();
         assert_eq!(lin_last_error_message(&mut err_ptr), LIN_OK);
@@ -508,10 +515,7 @@ mod tests {
         lin_string_free(err_ptr);
 
         // Null pointer redacts cleanly without panicking
-        assert_eq!(
-            lin_db_open_memory(ptr::null_mut()),
-            LIN_ERR_NULL_POINTER
-        );
+        assert_eq!(lin_db_open_memory(ptr::null_mut()), LIN_ERR_NULL_POINTER);
         assert_eq!(lin_last_error_code(), LIN_ERR_NULL_POINTER);
 
         assert_eq!(lin_db_checkpoint(db), LIN_OK);

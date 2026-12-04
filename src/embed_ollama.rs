@@ -45,32 +45,39 @@ impl OllamaEmbedder {
         id: String,
         timeout: Option<Duration>,
     ) -> Result<Self, Error> {
-        let dim = id
-            .rsplit('/')
-            .next()
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(768)
-            .max(1);
-        let model = id
-            .rsplit_once('/')
-            .map(|(m, _)| m.to_string())
-            .unwrap_or_else(|| id.clone());
+        let (model, dim) = if let Some((m, suffix)) = id.rsplit_once('/') {
+            let parsed = suffix.parse::<usize>().map_err(|_| {
+                Error::runtime(format!(
+                    "ollama embedder: invalid dimension suffix in embed_id `{id}`"
+                ))
+            })?;
+            if parsed == 0 || m.trim().is_empty() {
+                return Err(Error::runtime(format!(
+                    "ollama embedder: embed_id `{id}` must have a non-empty model and dimension > 0"
+                )));
+            }
+            (m.to_string(), parsed)
+        } else {
+            if id.trim().is_empty() {
+                return Err(Error::runtime("ollama embedder: embed_id is empty"));
+            }
+            (id.clone(), 768)
+        };
         let base = base_url.trim().trim_end_matches('/').to_string();
         if base.is_empty() {
             return Err(Error::runtime("ollama base_url is empty"));
         }
         let lower_scheme = base.as_bytes().get(..8).map(|b| b.to_ascii_lowercase());
-        let (is_http, after_scheme) = if base.len() >= 7
-            && base.as_bytes()[..7].eq_ignore_ascii_case(b"http://")
-        {
-            (true, &base[7..])
-        } else if lower_scheme.as_deref() == Some(b"https://") {
-            (false, &base[8..])
-        } else {
-            return Err(Error::runtime(
-                "ollama base_url must start with http:// or https://",
-            ));
-        };
+        let (is_http, after_scheme) =
+            if base.len() >= 7 && base.as_bytes()[..7].eq_ignore_ascii_case(b"http://") {
+                (true, &base[7..])
+            } else if lower_scheme.as_deref() == Some(b"https://") {
+                (false, &base[8..])
+            } else {
+                return Err(Error::runtime(
+                    "ollama base_url must start with http:// or https://",
+                ));
+            };
         let authority = after_scheme.split('/').next().unwrap_or("");
         if authority.is_empty() || authority.contains('@') {
             return Err(Error::runtime("ollama base_url has invalid authority"));
@@ -156,7 +163,9 @@ impl OllamaEmbedder {
         if v.len() == self.dim {
             Ok(Arc::from(v))
         } else if v.is_empty() {
-            Err(Error::corrupt("ollama embed: empty embedding vector returned"))
+            Err(Error::corrupt(
+                "ollama embed: empty embedding vector returned",
+            ))
         } else {
             Err(Error::corrupt(format!(
                 "ollama embed: dimension mismatch (expected {}, got {})",
@@ -202,6 +211,10 @@ impl Embedder for OllamaEmbedder {
 
     fn is_strict_remote(&self) -> bool {
         self.strict_mode
+    }
+
+    fn network_provider(&self) -> Option<&str> {
+        Some("ollama")
     }
 }
 

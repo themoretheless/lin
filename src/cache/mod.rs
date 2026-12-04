@@ -52,6 +52,16 @@ pub struct CacheConfig {
     pub gossip_interval_ms: u64,
     /// Failure timeout in milliseconds.
     pub node_timeout_ms: u64,
+    /// Shared secret required for client and inter-node connections (mandatory on non-loopback binds).
+    pub auth_token: Option<String>,
+}
+
+impl CacheConfig {
+    #[must_use]
+    pub fn with_auth_token(mut self, token: impl Into<String>) -> Self {
+        self.auth_token = Some(token.into());
+        self
+    }
 }
 
 impl Default for CacheConfig {
@@ -67,6 +77,7 @@ impl Default for CacheConfig {
             raft_replication: true,
             gossip_interval_ms: 300,
             node_timeout_ms: 5_000,
+            auth_token: None,
         }
     }
 }

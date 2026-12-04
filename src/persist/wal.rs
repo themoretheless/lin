@@ -18,7 +18,6 @@ use super::types::{
     MAX_RECORD, Pack, SNAPSHOT_NAME, SyncMode, V2_FACTS_BULK, V2_INSERT_COLS,
 };
 
-
 pub fn io_err(e: impl std::fmt::Display) -> Error {
     Error::runtime(format!("persist: {e}"))
 }
@@ -70,7 +69,11 @@ pub fn log_len(dir: &Path) -> Result<u64, Error> {
 
 pub(crate) fn open_writer_lock(dir: &Path, create: bool) -> Result<File, Error> {
     let mut options = OpenOptions::new();
-    options.read(true).write(true).create(create).truncate(false);
+    options
+        .read(true)
+        .write(true)
+        .create(create)
+        .truncate(false);
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
@@ -80,7 +83,8 @@ pub(crate) fn open_writer_lock(dir: &Path, create: bool) -> Result<File, Error> 
     }
     let f = options.open(lock_path(dir)).map_err(|e| {
         #[cfg(windows)]
-        if e.raw_os_error() == Some(32) { // ERROR_SHARING_VIOLATION
+        if e.raw_os_error() == Some(32) {
+            // ERROR_SHARING_VIOLATION
             return Error::runtime("data dir locked by another writer");
         }
         io_err(e)
@@ -130,9 +134,8 @@ pub(crate) fn acquire_writer_lock_with_fault(
 pub fn acquire_reader_lock(dir: &Path) -> Result<File, Error> {
     validate_data_dir(dir)?;
     let path = fence_path(dir);
-    let _lease =
-        super::fault_fs::check_open_path(super::fault_fs::FaultOp::Reopen, &path, None)
-            .map_err(io_err_from_os)?;
+    let _lease = super::fault_fs::check_open_path(super::fault_fs::FaultOp::Reopen, &path, None)
+        .map_err(io_err_from_os)?;
     let f = match OpenOptions::new().read(true).open(&path) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -264,7 +267,6 @@ pub fn write_head_soft(dir: &Path, head: &Head) -> Result<(), Error> {
     Ok(())
 }
 
-
 pub(super) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), Error> {
     write_through_tmp(path, &path.with_extension("tmp"), bytes)?;
     if let Some(parent) = path.parent() {
@@ -279,9 +281,8 @@ pub(super) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), Error> {
 /// exclusive fence, when no live writer can hold a temp open.
 pub fn write_through_tmp(path: &Path, tmp: &Path, bytes: &[u8]) -> Result<(), Error> {
     let result = (|| -> Result<(), Error> {
-        let _lease =
-            super::fault_fs::check_open_path(super::fault_fs::FaultOp::Open, tmp, None)
-                .map_err(io_err_from_os)?;
+        let _lease = super::fault_fs::check_open_path(super::fault_fs::FaultOp::Open, tmp, None)
+            .map_err(io_err_from_os)?;
         super::fault_fs::check_path_op(super::fault_fs::FaultOp::Write, tmp, bytes.len())
             .map_err(io_err_from_os)?;
         let mut file = OpenOptions::new()
@@ -606,9 +607,8 @@ pub fn open_log(dir: &Path) -> Result<File, Error> {
 /// Returns `None` if the log file does not exist yet.
 pub fn open_log_read(dir: &Path) -> Result<Option<File>, Error> {
     let lp = log_path(dir);
-    let _lease =
-        super::fault_fs::check_open_path(super::fault_fs::FaultOp::Reopen, &lp, None)
-            .map_err(io_err_from_os)?;
+    let _lease = super::fault_fs::check_open_path(super::fault_fs::FaultOp::Reopen, &lp, None)
+        .map_err(io_err_from_os)?;
     match OpenOptions::new().read(true).open(&lp) {
         Ok(f) => Ok(Some(f)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -953,7 +953,6 @@ pub(crate) fn durable_sync(file: &File) -> io::Result<()> {
     res
 }
 
-
 /// Replay complete records with `gen > min_gen`. Returns the byte offset of
 /// the last good record (file should be truncated there).
 pub fn replay_log(
@@ -993,7 +992,14 @@ pub(crate) fn replay_log_indexed_with_offset(
     if let Some(idx) = wal_index.as_deref_mut() {
         idx.clear();
     }
-    match replay_from(log, min_gen, start, file_len, wal_index.as_deref_mut(), on_rec) {
+    match replay_from(
+        log,
+        min_gen,
+        start,
+        file_len,
+        wal_index.as_deref_mut(),
+        on_rec,
+    ) {
         Ok(end) => Ok(end),
         Err(ReplayFail::BadStart) if start > 0 => {
             if let Some(idx) = wal_index.as_deref_mut() {
@@ -1226,7 +1232,6 @@ pub(super) fn read_one_reader<R: Read>(
         Err(_) => ReadOne::Corrupt,
     }
 }
-
 
 pub(crate) fn truncate_log_with_sync(
     log: &mut File,
@@ -1468,9 +1473,7 @@ pub fn peek_wal_bounds(dir: &Path) -> Result<(u64, Option<u64>, u64), Error> {
                 if matches!(peek[0], 2 | 3 | 5)
                     && let Some(rec_gen) = peek_column_gen(&peek[1..10])
                 {
-                    reader
-                        .seek_relative(i64::from(len - 10))
-                        .map_err(io_err)?;
+                    reader.seek_relative(i64::from(len - 10)).map_err(io_err)?;
                     if first_wal_gen.is_none() {
                         first_wal_gen = Some(rec_gen);
                     }
@@ -1530,7 +1533,10 @@ pub fn peek_wal_bounds(dir: &Path) -> Result<(u64, Option<u64>, u64), Error> {
     Ok((head_gen, first_wal_gen, latest_gen))
 }
 
-fn expand_segment_pack_for_export(dir: &Path, pack: &Pack) -> Result<Option<Pack>, Error> {
+pub(super) fn expand_segment_pack_for_export(
+    dir: &Path,
+    pack: &Pack,
+) -> Result<Option<Pack>, Error> {
     match pack {
         Pack::RegisterSegment {
             collection, meta, ..
@@ -1585,7 +1591,9 @@ pub(super) fn decode_frame(magic: &[u8; 4], payload: &[u8]) -> Result<LogRecord,
                     .read_to_end(&mut raw)
                     .map_err(io_err)?;
                 if raw.len() as u64 > limit {
-                    return Err(io_err("compressed wal record exceeds the decoded size limit"));
+                    return Err(io_err(
+                        "compressed wal record exceeds the decoded size limit",
+                    ));
                 }
                 return rmp_serde::from_slice(&raw).map_err(io_err);
             }
@@ -1625,7 +1633,9 @@ pub(super) fn decode_frame(magic: &[u8; 4], payload: &[u8]) -> Result<LogRecord,
                     .read_to_end(&mut raw)
                     .map_err(io_err)?;
                 if raw.len() as u64 > limit {
-                    return Err(io_err("compressed wal record exceeds the decoded size limit"));
+                    return Err(io_err(
+                        "compressed wal record exceeds the decoded size limit",
+                    ));
                 }
                 return rmp_serde::from_slice(&raw).map_err(io_err);
             }
@@ -1674,9 +1684,8 @@ pub fn for_each_wal_frame_raw<'a>(
         }
         let end = pos + 8 + len;
         let payload = &frames[pos + 8..end];
-        let rec = decode_frame(&magic, payload).map_err(|e| {
-            Error::runtime(format!("{} (at wal byte offset {pos})", e.message))
-        })?;
+        let rec = decode_frame(&magic, payload)
+            .map_err(|e| Error::runtime(format!("{} (at wal byte offset {pos})", e.message)))?;
         on_frame(&frames[pos..end], rec)?;
         n += 1;
         pos = end;
@@ -1745,4 +1754,3 @@ pub(crate) fn append_validated_frame_slices(
     *log_bytes += total_len as u64;
     Ok(())
 }
-

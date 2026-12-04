@@ -598,8 +598,11 @@ fn clustered_compaction_orders_rows_and_tightens_zone_maps() {
                 let fc = seg.fixed_col("ts").unwrap();
                 (0..(seg.meta.row_count as usize).div_ceil(4096))
                     .filter(|&bi| {
-                        !fc.zone_block_relation(bi, crate::ast::CmpOp::Ge, &Cell::Int(5000)).0
-                            && !fc.zone_block_relation(bi, crate::ast::CmpOp::Lt, &Cell::Int(5200)).0
+                        !fc.zone_block_relation(bi, crate::ast::CmpOp::Ge, &Cell::Int(5000))
+                            .0
+                            && !fc
+                                .zone_block_relation(bi, crate::ast::CmpOp::Lt, &Cell::Int(5200))
+                                .0
                     })
                     .count()
             })
@@ -610,7 +613,10 @@ fn clustered_compaction_orders_rows_and_tightens_zone_maps() {
     let before_count = eng.count_table("ev");
     let before_blocks = blocks_overlapping(&eng);
     assert!(!before_ids.is_empty());
-    assert!(before_blocks >= 4, "scattered data should touch most blocks");
+    assert!(
+        before_blocks >= 4,
+        "scattered data should touch most blocks"
+    );
 
     let rep = eng.compact_table_clustered("ev", "ts").unwrap();
     assert_eq!(rep.tables_compacted, 1);
@@ -633,7 +639,10 @@ fn clustered_compaction_orders_rows_and_tightens_zone_maps() {
         match row.get("ts") {
             Some(Cell::Int(v)) => {
                 assert!(!seen_null, "non-null after null");
-                assert!(prev.is_none_or(|p| p <= *v), "not sorted: {prev:?} then {v}");
+                assert!(
+                    prev.is_none_or(|p| p <= *v),
+                    "not sorted: {prev:?} then {v}"
+                );
                 prev = Some(*v);
             }
             _ => seen_null = true,
@@ -825,15 +834,17 @@ fn bulk_segment_from_record_batch_matches_row_path() {
         b.cols[1].push(Cell::Int(1));
         b
     };
-    assert!(by_batch.write_bulk_segment_batch("t", &one("b-17")).is_err());
+    assert!(
+        by_batch
+            .write_bulk_segment_batch("t", &one("b-17"))
+            .is_err()
+    );
     let mut dup = one("fresh-1");
     dup.cols[0].push(Cell::from_text("fresh-1"));
     dup.cols[1].push(Cell::Int(2));
     assert!(by_batch.write_bulk_segment_batch("t", &dup).is_err());
-    let mut no_id = crate::batch::RecordBatch::with_capacity(
-        Arc::<[String]>::from(vec!["qty".to_string()]),
-        1,
-    );
+    let mut no_id =
+        crate::batch::RecordBatch::with_capacity(Arc::<[String]>::from(vec!["qty".to_string()]), 1);
     no_id.cols[0].push(Cell::Int(1));
     assert!(by_batch.write_bulk_segment_batch("t", &no_id).is_err());
     assert_eq!(by_batch.count_table("t"), N);
@@ -854,7 +865,10 @@ fn bulk_segment_from_record_batch_matches_row_path() {
     assert_eq!(reopened.count_table("t"), N + 1);
     let late = reopened.get_by_id("t", "fresh-2").unwrap().unwrap();
     assert_eq!(late.get("tag").and_then(Cell::text), Some("late"));
-    assert_eq!(reopened.get_by_id("t", "b-9").unwrap(), Some(rows[9].clone()));
+    assert_eq!(
+        reopened.get_by_id("t", "b-9").unwrap(),
+        Some(rows[9].clone())
+    );
 
     let _ = fs::remove_dir_all(&base);
 }
@@ -929,8 +943,13 @@ fn manifest_format_version_is_stamped_and_newer_is_refused_for_write() {
     // while a read-only open still works.
     rewrite_version(&manifest_path, DISK_FORMAT_VERSION + 1);
     let before = fs::read(&manifest_path).unwrap();
-    let err = DiskEngine::open(&tmp, false).err().expect("newer format must be refused");
-    assert!(err.to_string().contains("newer than this build supports"), "{err}");
+    let err = DiskEngine::open(&tmp, false)
+        .err()
+        .expect("newer format must be refused");
+    assert!(
+        err.to_string().contains("newer than this build supports"),
+        "{err}"
+    );
     assert_eq!(fs::read(&manifest_path).unwrap(), before);
     assert!(DiskEngine::open_read_only(&tmp).is_ok());
     assert_eq!(fs::read(&manifest_path).unwrap(), before);
@@ -949,9 +968,18 @@ fn zone_pruning_under_not_ne_and_null_checks() {
         schema: DiskTableSchema {
             name: "ev".into(),
             columns: vec![
-                DiskColSchema { name: "id".into(), kind: DiskColKind::TextZstd },
-                DiskColSchema { name: "band".into(), kind: DiskColKind::Int64 },
-                DiskColSchema { name: "gap".into(), kind: DiskColKind::Int64 },
+                DiskColSchema {
+                    name: "id".into(),
+                    kind: DiskColKind::TextZstd,
+                },
+                DiskColSchema {
+                    name: "band".into(),
+                    kind: DiskColKind::Int64,
+                },
+                DiskColSchema {
+                    name: "gap".into(),
+                    kind: DiskColKind::Int64,
+                },
             ],
             indexed_fields: Vec::new(),
             cluster_by: None,
@@ -973,7 +1001,11 @@ fn zone_pruning_under_not_ne_and_null_checks() {
             r
         })
         .collect();
-    eng.commit_ops(vec![DiskWalOp::UpsertBatch { table: "ev".into(), rows }]).unwrap();
+    eng.commit_ops(vec![DiskWalOp::UpsertBatch {
+        table: "ev".into(),
+        rows,
+    }])
+    .unwrap();
     eng.checkpoint().unwrap();
     let seg = &eng.segments["ev"][0];
     assert_eq!(seg.meta.row_count as usize, 4 * block);
@@ -1017,9 +1049,18 @@ fn get_many_by_id_matches_point_reads() {
         schema: DiskTableSchema {
             name: "t".into(),
             columns: vec![
-                DiskColSchema { name: "id".into(), kind: DiskColKind::TextZstd },
-                DiskColSchema { name: "v".into(), kind: DiskColKind::Int64 },
-                DiskColSchema { name: "note".into(), kind: DiskColKind::TextZstd },
+                DiskColSchema {
+                    name: "id".into(),
+                    kind: DiskColKind::TextZstd,
+                },
+                DiskColSchema {
+                    name: "v".into(),
+                    kind: DiskColKind::Int64,
+                },
+                DiskColSchema {
+                    name: "note".into(),
+                    kind: DiskColKind::TextZstd,
+                },
             ],
             indexed_fields: Vec::new(),
             cluster_by: None,
@@ -1030,7 +1071,10 @@ fn get_many_by_id_matches_point_reads() {
         let mut r = Row::new();
         r.insert("id", Cell::from_text(id));
         r.insert("v", Cell::Int(v));
-        r.insert("note", Cell::from_text(format!("note for {id} version {v}")));
+        r.insert(
+            "note",
+            Cell::from_text(format!("note for {id} version {v}")),
+        );
         r
     };
     // Two segments (the second overwrites some keys), then an overlay with updates,
@@ -1043,14 +1087,21 @@ fn get_many_by_id_matches_point_reads() {
     eng.checkpoint().unwrap();
     eng.commit_ops(vec![DiskWalOp::UpsertBatch {
         table: "t".into(),
-        rows: (0..3000).step_by(3).map(|i| row(&format!("k{i}"), 10_000 + i)).collect(),
+        rows: (0..3000)
+            .step_by(3)
+            .map(|i| row(&format!("k{i}"), 10_000 + i))
+            .collect(),
     }])
     .unwrap();
     eng.checkpoint().unwrap();
     eng.commit_ops(vec![
         DiskWalOp::UpsertBatch {
             table: "t".into(),
-            rows: (0..3000).step_by(7).map(|i| row(&format!("k{i}"), 20_000 + i)).chain([row("fresh", 1)]).collect(),
+            rows: (0..3000)
+                .step_by(7)
+                .map(|i| row(&format!("k{i}"), 20_000 + i))
+                .chain([row("fresh", 1)])
+                .collect(),
         },
         DiskWalOp::DeleteIds {
             table: "t".into(),
@@ -1059,14 +1110,24 @@ fn get_many_by_id_matches_point_reads() {
     ])
     .unwrap();
 
-    let mut keys: Vec<String> = (0..3100).rev().step_by(2).map(|i| format!("k{i}")).collect();
+    let mut keys: Vec<String> = (0..3100)
+        .rev()
+        .step_by(2)
+        .map(|i| format!("k{i}"))
+        .collect();
     keys.extend(["fresh", "missing", "k4", "k4", "k22"].map(String::from));
     // Twice: the second call is served partly from the hot cache the first one filled.
     for round in 0..2 {
-        let batch = eng.get_many_by_id("t", keys.iter().map(String::as_str)).unwrap();
+        let batch = eng
+            .get_many_by_id("t", keys.iter().map(String::as_str))
+            .unwrap();
         for k in &keys {
             let point = eng.get_by_id("t", k).unwrap();
-            assert_eq!(batch.get(k.as_str()), point.as_ref(), "round {round}, key {k}");
+            assert_eq!(
+                batch.get(k.as_str()),
+                point.as_ref(),
+                "round {round}, key {k}"
+            );
         }
         let distinct: std::collections::BTreeSet<&str> = keys
             .iter()
@@ -1428,7 +1489,10 @@ fn mem_only_overlay_skips_wal_updates_in_place_and_tracks_has_overlay() {
         .map(|i| {
             let mut r = Row::new();
             r.insert("id", Cell::from_text(format!("d-{i:04}")));
-            r.insert("wing", Cell::from_text(if i % 2 == 0 { "rag" } else { "sys" }));
+            r.insert(
+                "wing",
+                Cell::from_text(if i % 2 == 0 { "rag" } else { "sys" }),
+            );
             r.insert("title", Cell::from_text(format!("title {i}")));
             r
         })
@@ -1478,8 +1542,11 @@ fn mem_only_overlay_skips_wal_updates_in_place_and_tracks_has_overlay() {
 
     // Delete via mem_only: returns exact live deleted count and leaves cold/wal untouched.
     assert_eq!(
-        eng.delete_by_ids_mem_only("docs", &["d-0010".into(), "d-0020".into(), "missing".into()])
-            .unwrap(),
+        eng.delete_by_ids_mem_only(
+            "docs",
+            &["d-0010".into(), "d-0020".into(), "missing".into()]
+        )
+        .unwrap(),
         2
     );
     assert_eq!(fs::metadata(tmp.join(WAL_FILE)).unwrap().len(), 0);

@@ -369,7 +369,11 @@ enum SegPred<'s> {
     And(Vec<SegPred<'s>>),
     Or(Vec<SegPred<'s>>),
     Not(Box<SegPred<'s>>),
-    Cmp(&'s columns::MmapFixedCol, crate::ast::CmpOp, columns::FixedRhs),
+    Cmp(
+        &'s columns::MmapFixedCol,
+        crate::ast::CmpOp,
+        columns::FixedRhs,
+    ),
     DictEq(&'s columns::MmapDictCol, u16),
     DictSet(&'s columns::MmapDictCol, Vec<bool>),
     FixedIsNull(&'s columns::MmapFixedCol),
@@ -567,7 +571,11 @@ impl<'a> SlowRow<'a> {
             }
             return Some(&raw[s..e]);
         }
-        if self.text_block.as_ref().is_some_and(|(dk, db, _)| *dk == key && *db == bidx) {
+        if self
+            .text_block
+            .as_ref()
+            .is_some_and(|(dk, db, _)| *dk == key && *db == bidx)
+        {
             let block = &self.text_block.as_ref().unwrap().2;
             if e > block.len() {
                 self.err = Some(io_err("corrupt in-block text slice"));
@@ -826,7 +834,11 @@ fn compile_seg_leaf<'s>(
                 Some(MmapCol::Text(tc)) => SegPred::TextIsNull(tc),
                 Some(_) => return None,
             };
-            if *negated { fold_seg_not(is_null) } else { is_null }
+            if *negated {
+                fold_seg_not(is_null)
+            } else {
+                is_null
+            }
         }
         _ => return None,
     })
@@ -915,7 +927,9 @@ fn zone_prunable_terms(pred: &crate::ast::Pred, now_ms: i64) -> PredTerms<'_> {
                 }
             }
             Pred::Contains { field, needle } => match field.leaf() {
-                Some(name) => out.text_sets.push((name, TextSet::Contains(needle.as_str()))),
+                Some(name) => out
+                    .text_sets
+                    .push((name, TextSet::Contains(needle.as_str()))),
                 None => out.exact = false,
             },
             _ => out.exact = false,
@@ -1095,7 +1109,10 @@ impl<'s> ZonePrune<'s> {
                 let Some(dc) = seg.dict_col(name) else {
                     return ZonePrune::Never;
                 };
-                let Some(texts) = values.iter().map(pred_text_lit).collect::<Option<Vec<&str>>>()
+                let Some(texts) = values
+                    .iter()
+                    .map(pred_text_lit)
+                    .collect::<Option<Vec<&str>>>()
                 else {
                     return ZonePrune::Never;
                 };
@@ -1283,7 +1300,10 @@ impl MemTable {
         // `self.rows[old_idx]` in-place without growing `rows`, `dead_bits`, or rehashing `by_id`.
         if undo.is_none()
             && let Some(old_idx) = old_idx_opt
-            && self.sec.keys().all(|k| indexed_fields.iter().any(|f| f == k))
+            && self
+                .sec
+                .keys()
+                .all(|k| indexed_fields.iter().any(|f| f == k))
         {
             for field in indexed_fields {
                 if field == "id" {
@@ -1609,8 +1629,7 @@ pub(crate) struct FenceExclusiveGuard {
 
 impl Drop for FenceExclusiveGuard {
     fn drop(&mut self) {
-        self.flag
-            .store(false, std::sync::atomic::Ordering::Release);
+        self.flag.store(false, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -1727,7 +1746,8 @@ impl DiskEngine {
         // would make that permanent).
         if !manifest_path.exists()
             && fs::read_dir(dir.join(SEGMENTS_DIR)).is_ok_and(|mut entries| {
-                entries.any(|e| e.is_ok_and(|e| e.file_name().to_string_lossy().starts_with("seg_")))
+                entries
+                    .any(|e| e.is_ok_and(|e| e.file_name().to_string_lossy().starts_with("seg_")))
             })
         {
             return Err(Error::runtime(format!(
@@ -1761,7 +1781,21 @@ impl DiskEngine {
                 catalog_collections: BTreeMap::new(),
             };
             let bytes = serde_json::to_vec_pretty(&m).map_err(io_err)?;
-            fs::write(&manifest_path, bytes).map_err(io_err)?;
+            let tmp_manifest = dir.join(format!("{MANIFEST_FILE}.init.{}.tmp", std::process::id()));
+            {
+                let mut f = File::create(&tmp_manifest).map_err(io_err)?;
+                f.write_all(&bytes).map_err(io_err)?;
+                if sync_full {
+                    crate::persist::durable_sync(&f).map_err(crate::persist::io_err_from_os)?;
+                }
+            }
+            fs::rename(&tmp_manifest, &manifest_path).map_err(|e| {
+                let _ = fs::remove_file(&tmp_manifest);
+                io_err(e)
+            })?;
+            if sync_full {
+                crate::persist::sync_dir_checked(&dir)?;
+            }
             m
         };
 
@@ -2107,9 +2141,7 @@ impl DiskEngine {
         if !self.has_any_overlay {
             return None;
         }
-        self.memtables
-            .get(table)
-            .filter(|mt| !mt.by_id.is_empty())
+        self.memtables.get(table).filter(|mt| !mt.by_id.is_empty())
     }
 
     #[inline]
@@ -2744,7 +2776,8 @@ impl DiskEngine {
 
     /// Reclaim segments whose every row is tombstoned (`O(1)` extent drop without rewriting
     /// live segments). Skipped while a transaction savepoint is active so rollback stays valid.
-    fn drop_fully_dead_segments( /* SITE-A */
+    fn drop_fully_dead_segments(
+        /* SITE-A */
         &mut self,
         only_table: Option<&str>,
     ) -> Result<CompactionReport, Error> {
@@ -2811,7 +2844,12 @@ impl DiskEngine {
 
         drop(dropped_arcs);
         for &sid in &dead_ids {
-            safe_remove_seg_dir(&self.dir, sid, self.fence_exclusive_held.load(std::sync::atomic::Ordering::Acquire));
+            safe_remove_seg_dir(
+                &self.dir,
+                sid,
+                self.fence_exclusive_held
+                    .load(std::sync::atomic::Ordering::Acquire),
+            );
         }
 
         Ok(CompactionReport {
@@ -2892,7 +2930,12 @@ impl DiskEngine {
             self.hot_cache.clear_all();
             self.save_tombstones_and_manifest()?;
             for &sid in &old_seg_ids {
-                safe_remove_seg_dir(&self.dir, sid, self.fence_exclusive_held.load(std::sync::atomic::Ordering::Acquire));
+                safe_remove_seg_dir(
+                    &self.dir,
+                    sid,
+                    self.fence_exclusive_held
+                        .load(std::sync::atomic::Ordering::Acquire),
+                );
             }
             total.tables_compacted += 1;
             total.old_segments_removed += old_seg_ids.len();
@@ -3134,7 +3177,12 @@ impl DiskEngine {
 
         drop(old_segs_snapshot);
         for sid in &old_seg_ids {
-            safe_remove_seg_dir(&self.dir, *sid, self.fence_exclusive_held.load(std::sync::atomic::Ordering::Acquire));
+            safe_remove_seg_dir(
+                &self.dir,
+                *sid,
+                self.fence_exclusive_held
+                    .load(std::sync::atomic::Ordering::Acquire),
+            );
         }
 
         Ok(CompactionReport {
@@ -3238,16 +3286,14 @@ impl DiskEngine {
             }
             None => infer_schema_from_batch(table, batch),
         };
-        self.manifest.tables.insert(table.to_string(), schema.clone());
+        self.manifest
+            .tables
+            .insert(table.to_string(), schema.clone());
 
         let seg_id = self.manifest.next_seg_id;
         self.manifest.next_seg_id += 1;
-        let meta = segment::write_segment_from(
-            &self.dir,
-            seg_id,
-            &schema,
-            segment::SegSrc::Batch(batch),
-        )?;
+        let meta =
+            segment::write_segment_from(&self.dir, seg_id, &schema, segment::SegSrc::Batch(batch))?;
         let seg_dir = self.dir.join(SEGMENTS_DIR).join(format!("seg_{seg_id:08}"));
         let opened = DiskSegment::open_newly_written(&seg_dir, meta.clone())?;
         self.segments
@@ -3309,12 +3355,8 @@ impl DiskEngine {
             None => infer_schema_from_batch(table, batch),
         };
         let seg_id = self.manifest.next_seg_id;
-        let meta = segment::write_segment_from(
-            &self.dir,
-            seg_id,
-            &schema,
-            segment::SegSrc::Batch(batch),
-        )?;
+        let meta =
+            segment::write_segment_from(&self.dir, seg_id, &schema, segment::SegSrc::Batch(batch))?;
         // Unconditional (any `SyncMode`): the WAL `RegisterSegment` commit that follows
         // must never become durable before the segment files it points at.
         let seg_dir = self.dir.join(SEGMENTS_DIR).join(format!("seg_{seg_id:08}"));
@@ -3340,7 +3382,12 @@ impl DiskEngine {
         schema: DiskTableSchema,
         meta: SegmentMeta,
     ) -> Result<bool, Error> {
-        if self.manifest.segments.iter().any(|s| s.seg_id == meta.seg_id) {
+        if self
+            .manifest
+            .segments
+            .iter()
+            .any(|s| s.seg_id == meta.seg_id)
+        {
             return Ok(false);
         }
         let seg_dir = self
@@ -3364,10 +3411,7 @@ impl DiskEngine {
             .entry(table.to_string())
             .or_default()
             .push(Arc::new(opened));
-        self.manifest.next_seg_id = self
-            .manifest
-            .next_seg_id
-            .max(meta.seg_id.saturating_add(1));
+        self.manifest.next_seg_id = self.manifest.next_seg_id.max(meta.seg_id.saturating_add(1));
         self.manifest.segments.push(meta);
         self.manifest.generation += 1;
         self.hot_cache.clear_all();
@@ -3377,7 +3421,9 @@ impl DiskEngine {
     /// Reads all rows of a registered segment so `export_wal_since` can synthesize portable
     /// `Pack::InsertCols` frames for remote followers without shared disk storage.
     pub(crate) fn read_segment_rows(dir: &Path, meta: &SegmentMeta) -> Result<Vec<Row>, Error> {
-        let seg_dir = dir.join(SEGMENTS_DIR).join(format!("seg_{:08}", meta.seg_id));
+        let seg_dir = dir
+            .join(SEGMENTS_DIR)
+            .join(format!("seg_{:08}", meta.seg_id));
         let seg = DiskSegment::open(&seg_dir, meta.clone())?;
         let mut out = Vec::with_capacity(meta.row_count as usize);
         let ncols = seg.name_order.len();
@@ -3448,14 +3494,21 @@ impl DiskEngine {
                 )));
             }
         }
-        rmp_serde::from_slice(&bytes)
-            .map_err(|e| Error::runtime(format!("corrupt cold tombstones '{}': {e}", tomb_path.display())))
+        rmp_serde::from_slice(&bytes).map_err(|e| {
+            Error::runtime(format!(
+                "corrupt cold tombstones '{}': {e}",
+                tomb_path.display()
+            ))
+        })
     }
 
     pub fn save_tombstones_and_manifest(&self) -> Result<(), Error> {
         let tomb_tmp = self.dir.join("tombstones.bin.tmp");
         let tomb_bytes = rmp_serde::to_vec(&self.tombstones).map_err(io_err)?;
-        let tomb_crc = (tomb_bytes.len() as u64, crate::crc::hardware_crc32c(&tomb_bytes));
+        let tomb_crc = (
+            tomb_bytes.len() as u64,
+            crate::crc::hardware_crc32c(&tomb_bytes),
+        );
         {
             let mut f = File::create(&tomb_tmp).map_err(io_err)?;
             f.write_all(&tomb_bytes).map_err(io_err)?;
@@ -3506,8 +3559,7 @@ impl DiskEngine {
                     continue;
                 }
                 let all_live = dead == 0;
-                let mut seg_names: Vec<String> =
-                    seg.cols.iter().map(|(n, _)| n.clone()).collect();
+                let mut seg_names: Vec<String> = seg.cols.iter().map(|(n, _)| n.clone()).collect();
                 if seg_names.iter().any(|n| n.contains('.')) {
                     return None;
                 }
@@ -3533,7 +3585,10 @@ impl DiskEngine {
                 }
                 match &expected {
                     None => {
-                        if row.iter().any(|(k, c)| k.contains('.') || matches!(c, Cell::Null)) {
+                        if row
+                            .iter()
+                            .any(|(k, c)| k.contains('.') || matches!(c, Cell::Null))
+                        {
                             return None;
                         }
                         let mut names: Vec<String> = row.keys().cloned().collect();
@@ -3565,7 +3620,9 @@ impl DiskEngine {
 
     /// Exact live row count in O(#segments).
     pub fn count_table(&self, table: &str) -> usize {
-        let mem_live = self.active_memtable_rows(table).map_or(0, MemTable::live_count);
+        let mem_live = self
+            .active_memtable_rows(table)
+            .map_or(0, MemTable::live_count);
         let seg_live: usize = if let Some(segs) = self.segments.get(table) {
             segs.iter()
                 .map(|s| {
@@ -3664,34 +3721,35 @@ impl DiskEngine {
             Cell::Float(f) => (None, Some(*f)),
             _ => return Ok(None),
         };
-        let partials = self.map_segments(table, |seg| -> Result<Option<usize>, Error> {
-            let Some(fc) = seg.fixed_col(cmp_field) else {
-                return Ok(None);
-            };
-            let opt_dict = match eq_filter {
-                None => None,
-                Some((eq_field, eq_val)) => match seg.col(eq_field) {
-                    Some(MmapCol::Dict(dc)) => {
-                        let Some(code) = dc.find_code(eq_val) else {
-                            // Segment dictionary doesn't contain eq_val: 0 rows can match.
-                            return Ok(Some(0));
-                        };
-                        Some((dc, code))
-                    }
-                    _ => return Ok(None),
-                },
-            };
-            let sid = seg.meta.seg_id;
-            let seg_all_live = self.tombstones.dead_count(sid) == 0;
-            Ok(fc.count_cmp_with_opt_dict_eq(
-                op,
-                rhs_i64,
-                rhs_f64,
-                opt_dict,
-                seg_all_live,
-                |rid| !self.tombstones.is_dead(sid, rid),
-            ))
-        })?;
+        let partials =
+            self.map_segments(table, |seg| -> Result<Option<usize>, Error> {
+                let Some(fc) = seg.fixed_col(cmp_field) else {
+                    return Ok(None);
+                };
+                let opt_dict = match eq_filter {
+                    None => None,
+                    Some((eq_field, eq_val)) => match seg.col(eq_field) {
+                        Some(MmapCol::Dict(dc)) => {
+                            let Some(code) = dc.find_code(eq_val) else {
+                                // Segment dictionary doesn't contain eq_val: 0 rows can match.
+                                return Ok(Some(0));
+                            };
+                            Some((dc, code))
+                        }
+                        _ => return Ok(None),
+                    },
+                };
+                let sid = seg.meta.seg_id;
+                let seg_all_live = self.tombstones.dead_count(sid) == 0;
+                Ok(fc.count_cmp_with_opt_dict_eq(
+                    op,
+                    rhs_i64,
+                    rhs_f64,
+                    opt_dict,
+                    seg_all_live,
+                    |rid| !self.tombstones.is_dead(sid, rid),
+                ))
+            })?;
         let mut total = 0usize;
         for p in partials {
             let Some(n) = p else {
@@ -3720,9 +3778,11 @@ impl DiskEngine {
             let sid = seg.meta.seg_id;
             let has_dead = self.tombstones.dead_count(sid) > 0;
             Ok(match seg.col(field) {
-                Some(MmapCol::Text(tc)) => Some(tc.count_contains_live(needle.as_bytes(), |rid| {
-                    !has_dead || !self.tombstones.is_dead(sid, rid)
-                })?),
+                Some(MmapCol::Text(tc)) => {
+                    Some(tc.count_contains_live(needle.as_bytes(), |rid| {
+                        !has_dead || !self.tombstones.is_dead(sid, rid)
+                    })?)
+                }
                 Some(MmapCol::Dict(dc)) => Some(dc.count_contains_live(needle.as_bytes(), |rid| {
                     !has_dead || !self.tombstones.is_dead(sid, rid)
                 })),
@@ -3756,18 +3816,21 @@ impl DiskEngine {
     /// Columnar `SUM(field)` across `MmapFixedCol` segments and live `MemTable` rows.
     pub fn sum_f64_col(&self, table: &str, field: &str) -> Result<Option<f64>, Error> {
         // Per-segment sums are added in segment order, exactly as the sequential scan does.
-        let partials = self.map_segments(table, |seg| -> Result<Option<crate::exact_sum::ExactSum>, Error> {
-            let Some(fc) = seg.fixed_col(field) else {
-                return Ok(if seg.col(field).is_none() {
-                    Some(crate::exact_sum::ExactSum::default())
-                } else {
-                    None
-                });
-            };
-            let sid = seg.meta.seg_id;
-            let seg_all_live = self.tombstones.dead_count(sid) == 0;
-            Ok(fc.sum_f64_live(seg_all_live, |rid| !self.tombstones.is_dead(sid, rid)))
-        })?;
+        let partials = self.map_segments(
+            table,
+            |seg| -> Result<Option<crate::exact_sum::ExactSum>, Error> {
+                let Some(fc) = seg.fixed_col(field) else {
+                    return Ok(if seg.col(field).is_none() {
+                        Some(crate::exact_sum::ExactSum::default())
+                    } else {
+                        None
+                    });
+                };
+                let sid = seg.meta.seg_id;
+                let seg_all_live = self.tombstones.dead_count(sid) == 0;
+                Ok(fc.sum_f64_live(seg_all_live, |rid| !self.tombstones.is_dead(sid, rid)))
+            },
+        )?;
         let mut total = crate::exact_sum::ExactSum::default();
         for p in partials {
             let Some(seg_sum) = p else {
@@ -3910,8 +3973,7 @@ impl DiskEngine {
                 let all_live = self.tombstones.dead_count(seg.meta.seg_id) == 0;
                 let (ord_sums, ord_seen, null_sum, null_seen) =
                     self.accumulate_dict_sum_by(seg, fc, dc, is_int, all_live);
-                let mut entries =
-                    Vec::with_capacity(ord_sums.len() + usize::from(null_seen));
+                let mut entries = Vec::with_capacity(ord_sums.len() + usize::from(null_seen));
                 if null_seen {
                     entries.push((Cell::Null, null_sum.value()));
                 }
@@ -3952,104 +4014,112 @@ impl DiskEngine {
 
         // One partial map per segment (in parallel for large multi-segment tables), merged in
         // segment order so the float sums do not depend on scheduling.
-        let partials = self.map_segments(table, |seg| -> Result<Option<FxHashMap<Cell, crate::exact_sum::ExactSum>>, Error> {
-            let mut map: FxHashMap<Cell, crate::exact_sum::ExactSum> = FxHashMap::default();
-            let Some(fc) = seg.fixed_col(val_field) else {
-                if seg.col(val_field).is_none() {
-                    return Ok(Some(map));
-                }
-                return Ok(None);
-            };
-            let is_int = match fc.kind() {
-                DiskColKind::Float64 => false,
-                DiskColKind::Int64 => true,
-                _ => return Ok(None),
-            };
-            let sid = seg.meta.seg_id;
-            let all_live = self.tombstones.dead_count(sid) == 0;
-            let rc = seg.meta.row_count.min(fc.row_count());
+        let partials = self.map_segments(
+            table,
+            |seg| -> Result<Option<FxHashMap<Cell, crate::exact_sum::ExactSum>>, Error> {
+                let mut map: FxHashMap<Cell, crate::exact_sum::ExactSum> = FxHashMap::default();
+                let Some(fc) = seg.fixed_col(val_field) else {
+                    if seg.col(val_field).is_none() {
+                        return Ok(Some(map));
+                    }
+                    return Ok(None);
+                };
+                let is_int = match fc.kind() {
+                    DiskColKind::Float64 => false,
+                    DiskColKind::Int64 => true,
+                    _ => return Ok(None),
+                };
+                let sid = seg.meta.seg_id;
+                let all_live = self.tombstones.dead_count(sid) == 0;
+                let rc = seg.meta.row_count.min(fc.row_count());
 
-            match seg.col(by_field) {
-                Some(MmapCol::Dict(dc)) => {
-                    let (ord_sums, ord_seen, null_sum, null_seen) =
-                        self.accumulate_dict_sum_by(seg, fc, dc, is_int, all_live);
-                    if null_seen {
-                        map.entry(Cell::Null).or_default().merge(null_sum);
-                    }
-                    for (ci, (&sum_v, &seen)) in ord_sums.iter().zip(ord_seen.iter()).enumerate() {
-                        if seen {
-                            let cell = dc.get_cell_by_code(ci as u16);
-                            map.entry(cell).or_default().merge(sum_v);
+                match seg.col(by_field) {
+                    Some(MmapCol::Dict(dc)) => {
+                        let (ord_sums, ord_seen, null_sum, null_seen) =
+                            self.accumulate_dict_sum_by(seg, fc, dc, is_int, all_live);
+                        if null_seen {
+                            map.entry(Cell::Null).or_default().merge(null_sum);
                         }
-                    }
-                }
-                Some(MmapCol::Text(tc)) => {
-                    let mut blocks = Vec::with_capacity(tc.block_count as usize);
-                    for b in 0..tc.block_count {
-                        if let Some(raw) = tc.raw_uncompressed_block(b)? {
-                            blocks.push(TextBlockRef::Borrowed(raw));
-                        } else {
-                            blocks.push(TextBlockRef::Owned(tc.decode_block(b)?));
-                        }
-                    }
-                    let mut seg_map: FxHashMap<&str, crate::exact_sum::ExactSum> =
-                        FxHashMap::default();
-                    let mut null_sum: Option<crate::exact_sum::ExactSum> = None;
-                    for rid in 0..rc {
-                        if !all_live && self.tombstones.is_dead(sid, rid) {
-                            continue;
-                        }
-                        let s_opt = match tc.get_loc(rid) {
-                            None => None,
-                            Some((_, _, 0)) => Some(""),
-                            Some((bidx, in_off, len)) => {
-                                let block = blocks
-                                    .get(bidx as usize)
-                                    .ok_or_else(|| io_err("corrupt block index"))?
-                                    .as_slice();
-                                let s_off = in_off as usize;
-                                let e_off = s_off + (len as usize);
-                                if e_off > block.len() {
-                                    return Err(io_err("corrupt in-block text slice"));
-                                }
-                                Some(std::str::from_utf8(&block[s_off..e_off]).map_err(io_err)?)
+                        for (ci, (&sum_v, &seen)) in
+                            ord_sums.iter().zip(ord_seen.iter()).enumerate()
+                        {
+                            if seen {
+                                let cell = dc.get_cell_by_code(ci as u16);
+                                map.entry(cell).or_default().merge(sum_v);
                             }
-                        };
-                        let acc = match s_opt {
-                            Some(s) => seg_map.entry(s).or_default(),
-                            None => null_sum.get_or_insert_with(Default::default),
-                        };
-                        if !fc.is_null(rid) {
-                            if is_int {
-                                acc.add_i64(fc.read_i64(rid));
+                        }
+                    }
+                    Some(MmapCol::Text(tc)) => {
+                        let mut blocks = Vec::with_capacity(tc.block_count as usize);
+                        for b in 0..tc.block_count {
+                            if let Some(raw) = tc.raw_uncompressed_block(b)? {
+                                blocks.push(TextBlockRef::Borrowed(raw));
                             } else {
-                                acc.add_f64(fc.read_f64(rid));
+                                blocks.push(TextBlockRef::Owned(tc.decode_block(b)?));
                             }
                         }
+                        let mut seg_map: FxHashMap<&str, crate::exact_sum::ExactSum> =
+                            FxHashMap::default();
+                        let mut null_sum: Option<crate::exact_sum::ExactSum> = None;
+                        for rid in 0..rc {
+                            if !all_live && self.tombstones.is_dead(sid, rid) {
+                                continue;
+                            }
+                            let s_opt = match tc.get_loc(rid) {
+                                None => None,
+                                Some((_, _, 0)) => Some(""),
+                                Some((bidx, in_off, len)) => {
+                                    let block = blocks
+                                        .get(bidx as usize)
+                                        .ok_or_else(|| io_err("corrupt block index"))?
+                                        .as_slice();
+                                    let s_off = in_off as usize;
+                                    let e_off = s_off + (len as usize);
+                                    if e_off > block.len() {
+                                        return Err(io_err("corrupt in-block text slice"));
+                                    }
+                                    Some(
+                                        std::str::from_utf8(&block[s_off..e_off])
+                                            .map_err(io_err)?,
+                                    )
+                                }
+                            };
+                            let acc = match s_opt {
+                                Some(s) => seg_map.entry(s).or_default(),
+                                None => null_sum.get_or_insert_with(Default::default),
+                            };
+                            if !fc.is_null(rid) {
+                                if is_int {
+                                    acc.add_i64(fc.read_i64(rid));
+                                } else {
+                                    acc.add_f64(fc.read_f64(rid));
+                                }
+                            }
+                        }
+                        for (k, sum_v) in seg_map {
+                            map.entry(Cell::from_text(k)).or_default().merge(sum_v);
+                        }
+                        if let Some(ns) = null_sum {
+                            map.entry(Cell::Null).or_default().merge(ns);
+                        }
                     }
-                    for (k, sum_v) in seg_map {
-                        map.entry(Cell::from_text(k)).or_default().merge(sum_v);
+                    None => {
+                        let seg_sum = fc
+                            .sum_f64_live(all_live, |rid| !self.tombstones.is_dead(sid, rid))
+                            .unwrap_or_default();
+                        let live_cnt = seg
+                            .meta
+                            .row_count
+                            .saturating_sub(self.tombstones.dead_count(sid));
+                        if live_cnt > 0 {
+                            map.entry(Cell::Null).or_default().merge(seg_sum);
+                        }
                     }
-                    if let Some(ns) = null_sum {
-                        map.entry(Cell::Null).or_default().merge(ns);
-                    }
+                    _ => return Ok(None),
                 }
-                None => {
-                    let seg_sum = fc
-                        .sum_f64_live(all_live, |rid| !self.tombstones.is_dead(sid, rid))
-                        .unwrap_or_default();
-                    let live_cnt = seg
-                        .meta
-                        .row_count
-                        .saturating_sub(self.tombstones.dead_count(sid));
-                    if live_cnt > 0 {
-                        map.entry(Cell::Null).or_default().merge(seg_sum);
-                    }
-                }
-                _ => return Ok(None),
-            }
-            Ok(Some(map))
-        })?;
+                Ok(Some(map))
+            },
+        )?;
         let mut map: FxHashMap<Cell, crate::exact_sum::ExactSum> = FxHashMap::default();
         for partial in partials {
             let Some(partial) = partial else {
@@ -4533,9 +4603,7 @@ impl DiskEngine {
         };
 
         if cacheable
-            && let Some(cached) = self
-                .hot_cache
-                .get_sec_query(self.query_cache_gen(), qhash)
+            && let Some(cached) = self.hot_cache.get_sec_query(self.query_cache_gen(), qhash)
         {
             for row in cached.iter() {
                 if !visit(row)? {
@@ -4727,9 +4795,8 @@ impl DiskEngine {
         if !encode_index_cell_key(key, &mut kbuf) {
             return Ok(true);
         }
-        let cacheable = seen_seg.is_empty()
-            && seen_mem.is_empty()
-            && !crate::eval::pred_needs_now(pred);
+        let cacheable =
+            seen_seg.is_empty() && seen_mem.is_empty() && !crate::eval::pred_needs_now(pred);
         let qhash = if cacheable {
             use std::hash::{Hash, Hasher};
             let mut h = rustc_hash::FxHasher::default();
@@ -4784,10 +4851,7 @@ impl DiskEngine {
                 }
             } else {
                 for (idx, row) in mt.rows.iter().enumerate() {
-                    if !mt.is_dead_mem(idx)
-                        && row.get(field) == Some(key)
-                        && !on_mem(idx, row)
-                    {
+                    if !mt.is_dead_mem(idx) && row.get(field) == Some(key) && !on_mem(idx, row) {
                         return Ok(false);
                     }
                 }
@@ -4966,7 +5030,8 @@ impl DiskEngine {
         let segs_opt = self.segments.get(left_name);
         let segs: &[Arc<DiskSegment>] = segs_opt.map(Vec::as_slice).unwrap_or(&[]);
 
-        let mut left_plans: SmallVec<[Option<LeftColPlan>; 8]> = SmallVec::with_capacity(col_sources.len());
+        let mut left_plans: SmallVec<[Option<LeftColPlan>; 8]> =
+            SmallVec::with_capacity(col_sources.len());
         let mut cols: Vec<crate::batch::Column> = Vec::with_capacity(col_sources.len());
         let right_schema = self.manifest.tables.get(right_col);
 
@@ -5025,7 +5090,10 @@ impl DiskEngine {
                         right_schema.is_some_and(|s| {
                             s.columns.iter().any(|c| {
                                 c.name == *rf
-                                    && matches!(c.kind, DiskColKind::TextDict | DiskColKind::TextZstd)
+                                    && matches!(
+                                        c.kind,
+                                        DiskColKind::TextDict | DiskColKind::TextZstd
+                                    )
                             })
                         })
                     });
@@ -5151,21 +5219,29 @@ impl DiskEngine {
 
             let has_slow = compiled.has_slow();
             let mut on_block = SegBlockCache::default();
-            let mut sel_rids: Vec<u32> = Vec::with_capacity(if has_slow { 0 } else { columns::ZONE_BLOCK_ROWS });
-            let mut sel_right: Vec<Option<&[Cell]>> =
-                Vec::with_capacity(if has_slow { 0 } else { columns::ZONE_BLOCK_ROWS });
+            let mut sel_rids: Vec<u32> = Vec::with_capacity(if has_slow {
+                0
+            } else {
+                columns::ZONE_BLOCK_ROWS
+            });
+            let mut sel_right: Vec<Option<&[Cell]>> = Vec::with_capacity(if has_slow {
+                0
+            } else {
+                columns::ZONE_BLOCK_ROWS
+            });
 
-            let fc_block_no_nulls = |fc: &columns::MmapFixedCol, bi: usize, blk_len: usize| -> bool {
-                match fc.zones() {
-                    columns::FixedZoneMap::Int(blks) => {
-                        blks.get(bi).is_some_and(|b| b.non_null as usize == blk_len)
+            let fc_block_no_nulls =
+                |fc: &columns::MmapFixedCol, bi: usize, blk_len: usize| -> bool {
+                    match fc.zones() {
+                        columns::FixedZoneMap::Int(blks) => {
+                            blks.get(bi).is_some_and(|b| b.non_null as usize == blk_len)
+                        }
+                        columns::FixedZoneMap::Float(blks) => {
+                            blks.get(bi).is_some_and(|b| b.non_null as usize == blk_len)
+                        }
+                        columns::FixedZoneMap::None => false,
                     }
-                    columns::FixedZoneMap::Float(blks) => {
-                        blks.get(bi).is_some_and(|b| b.non_null as usize == blk_len)
-                    }
-                    columns::FixedZoneMap::None => false,
-                }
-            };
+                };
 
             let mut start = 0usize;
             while start < n {
@@ -5173,8 +5249,8 @@ impl DiskEngine {
                 let blk_len = end - start;
                 let bi = start / columns::ZONE_BLOCK_ROWS;
                 if !zone_prune.skips(bi) {
-                    let all_pred_match =
-                        !has_slow && (matches!(compiled, SegPred::Const(true)) || zone_prune.all(bi));
+                    let all_pred_match = !has_slow
+                        && (matches!(compiled, SegPred::Const(true)) || zone_prune.all(bi));
                     if has_slow {
                         for idx in start..end {
                             let rid = idx as u32;
@@ -5223,8 +5299,11 @@ impl DiskEngine {
                                             in_slow,
                                             block,
                                         } => {
-                                            let decoded =
-                                                if *in_slow { slow.cell(field, rid) } else { None };
+                                            let decoded = if *in_slow {
+                                                slow.cell(field, rid)
+                                            } else {
+                                                None
+                                            };
                                             let cell = if let Some(c) = decoded {
                                                 c
                                             } else if let Some(p) = *pos {
@@ -5333,21 +5412,26 @@ impl DiskEngine {
                                                     vals.reserve(blk_len);
                                                     unsafe {
                                                         std::ptr::copy_nonoverlapping(
-                                                            fc.values_bytes().as_ptr().add(start * 8)
+                                                            fc.values_bytes()
+                                                                .as_ptr()
+                                                                .add(start * 8)
                                                                 as *const f64,
                                                             vals.as_mut_ptr().add(vals.len()),
                                                             blk_len,
                                                         );
                                                         vals.set_len(vals.len() + blk_len);
                                                     }
-                                                    *valid = crate::batch::Validity::from_raw_parts(
-                                                        Vec::new(),
-                                                        prev_len + blk_len,
-                                                        0,
-                                                    )?;
+                                                    *valid =
+                                                        crate::batch::Validity::from_raw_parts(
+                                                            Vec::new(),
+                                                            prev_len + blk_len,
+                                                            0,
+                                                        )?;
                                                     continue;
                                                 }
-                                                vals.extend(sel_rids.iter().map(|&rid| fc.read_f64(rid)));
+                                                vals.extend(
+                                                    sel_rids.iter().map(|&rid| fc.read_f64(rid)),
+                                                );
                                                 *valid = crate::batch::Validity::from_raw_parts(
                                                     Vec::new(),
                                                     prev_len + hit_cnt,
@@ -5355,8 +5439,8 @@ impl DiskEngine {
                                                 )?;
                                             } else {
                                                 for &rid in &sel_rids {
-                                                    let v =
-                                                        (!fc.is_null(rid)).then(|| fc.read_f64(rid));
+                                                    let v = (!fc.is_null(rid))
+                                                        .then(|| fc.read_f64(rid));
                                                     batch.cols[col_i].push_float_opt(v);
                                                 }
                                             }
@@ -5374,21 +5458,26 @@ impl DiskEngine {
                                                     vals.reserve(blk_len);
                                                     unsafe {
                                                         std::ptr::copy_nonoverlapping(
-                                                            fc.values_bytes().as_ptr().add(start * 8)
+                                                            fc.values_bytes()
+                                                                .as_ptr()
+                                                                .add(start * 8)
                                                                 as *const i64,
                                                             vals.as_mut_ptr().add(vals.len()),
                                                             blk_len,
                                                         );
                                                         vals.set_len(vals.len() + blk_len);
                                                     }
-                                                    *valid = crate::batch::Validity::from_raw_parts(
-                                                        Vec::new(),
-                                                        prev_len + blk_len,
-                                                        0,
-                                                    )?;
+                                                    *valid =
+                                                        crate::batch::Validity::from_raw_parts(
+                                                            Vec::new(),
+                                                            prev_len + blk_len,
+                                                            0,
+                                                        )?;
                                                     continue;
                                                 }
-                                                vals.extend(sel_rids.iter().map(|&rid| fc.read_i64(rid)));
+                                                vals.extend(
+                                                    sel_rids.iter().map(|&rid| fc.read_i64(rid)),
+                                                );
                                                 *valid = crate::batch::Validity::from_raw_parts(
                                                     Vec::new(),
                                                     prev_len + hit_cnt,
@@ -5396,8 +5485,8 @@ impl DiskEngine {
                                                 )?;
                                             } else {
                                                 for &rid in &sel_rids {
-                                                    let v =
-                                                        (!fc.is_null(rid)).then(|| fc.read_i64(rid));
+                                                    let v = (!fc.is_null(rid))
+                                                        .then(|| fc.read_i64(rid));
                                                     batch.cols[col_i].push_int_opt(v);
                                                 }
                                             }
@@ -5415,7 +5504,8 @@ impl DiskEngine {
                                                         );
                                                     } else {
                                                         for &rid in &sel_rids {
-                                                            batch.cols[col_i].push(dc.get_cell(rid));
+                                                            batch.cols[col_i]
+                                                                .push(dc.get_cell(rid));
                                                         }
                                                     }
                                                 }
@@ -5510,7 +5600,12 @@ impl DiskEngine {
 
     /// True when `pred` can be answered through a secondary or primary-key index; such
     /// predicates are better served by [`Self::query_filter`] than by a column scan.
-    pub(crate) fn has_index_pushdown(&self, table: &str, pred: &crate::ast::Pred, now_ms: i64) -> bool {
+    pub(crate) fn has_index_pushdown(
+        &self,
+        table: &str,
+        pred: &crate::ast::Pred,
+        now_ms: i64,
+    ) -> bool {
         self.extract_index_pushdown(table, pred, now_ms).is_some()
     }
 
@@ -5555,10 +5650,17 @@ impl DiskEngine {
         now_ms: i64,
         mut emit: impl FnMut(&[&str], &mut SmallVec<[Cell; 8]>) -> bool,
     ) -> Result<(), Error> {
-        self.scan_filter_core(table, pred, pred_cols, Some(out_cols), now_ms, |hit| match hit {
-            ScanHit::Cells(cols, cells) => emit(cols, cells),
-            ScanHit::Row(_) => true,
-        })
+        self.scan_filter_core(
+            table,
+            pred,
+            pred_cols,
+            Some(out_cols),
+            now_ms,
+            |hit| match hit {
+                ScanHit::Cells(cols, cells) => emit(cols, cells),
+                ScanHit::Row(_) => true,
+            },
+        )
     }
 
     /// Core of the filtered scans: the predicate is decided from its own columns first
@@ -5639,7 +5741,8 @@ impl DiskEngine {
                     Some(p) => ZonePrune::compile(seg, p, now_ms),
                     None => ZonePrune::Never,
                 };
-                let mut out_blocks: Vec<SegBlockCache<'_>> = vec![SegBlockCache::default(); out_pos.len()];
+                let mut out_blocks: Vec<SegBlockCache<'_>> =
+                    vec![SegBlockCache::default(); out_pos.len()];
                 let has_slow = compiled.has_slow();
                 let mut start = 0usize;
                 while start < n {
@@ -5739,8 +5842,7 @@ impl DiskEngine {
                 None => row.clone(),
             }
         };
-        let segs: &[Arc<DiskSegment>] =
-            self.segments.get(table).map(Vec::as_slice).unwrap_or(&[]);
+        let segs: &[Arc<DiskSegment>] = self.segments.get(table).map(Vec::as_slice).unwrap_or(&[]);
         // Leaf column names of the predicate; `None` when it touches a nested field.
         let pred_cols: Option<Vec<&str>> = pred.and_then(|p| {
             let mut pfields = Vec::new();
@@ -5823,7 +5925,11 @@ impl DiskEngine {
                         if !crate::eval::eval_pred(p, &full, now_ms) {
                             continue;
                         }
-                        if fields.is_some() { project(&full) } else { full }
+                        if fields.is_some() {
+                            project(&full)
+                        } else {
+                            full
+                        }
                     }
                     (None, None) => continue,
                 };
@@ -5890,11 +5996,17 @@ impl DiskEngine {
                 let dict: Option<(&columns::MmapDictCol, Vec<bool>)> = match &seg.cols[pos].1 {
                     MmapCol::Dict(dc) => Some((
                         dc,
-                        dc.strings.iter().map(|s| keys.contains(s.as_ref())).collect(),
+                        dc.strings
+                            .iter()
+                            .map(|s| keys.contains(s.as_ref()))
+                            .collect(),
                     )),
                     _ => None,
                 };
-                if dict.as_ref().is_some_and(|(_, allowed)| !allowed.iter().any(|&a| a)) {
+                if dict
+                    .as_ref()
+                    .is_some_and(|(_, allowed)| !allowed.iter().any(|&a| a))
+                {
                     continue;
                 }
                 let mut block = SegBlockCache::default();
@@ -6134,8 +6246,9 @@ impl DiskEngine {
                                     + u64::from(lanes[3][ci]))
                                     as i64;
                                 if c > 0 {
-                                    *dict_cells.entry(dc.get_cell_by_code(ci as u16)).or_insert(0) +=
-                                        c;
+                                    *dict_cells
+                                        .entry(dc.get_cell_by_code(ci as u16))
+                                        .or_insert(0) += c;
                                 }
                             }
                         } else {
@@ -6169,8 +6282,9 @@ impl DiskEngine {
                             nulls += null_c;
                             for (ci, c) in counts.into_iter().enumerate() {
                                 if c > 0 {
-                                    *dict_cells.entry(dc.get_cell_by_code(ci as u16)).or_insert(0) +=
-                                        c as i64;
+                                    *dict_cells
+                                        .entry(dc.get_cell_by_code(ci as u16))
+                                        .or_insert(0) += c as i64;
                                 }
                             }
                         }
@@ -6349,8 +6463,12 @@ impl DiskEngine {
                                 continue;
                             }
                             seg_live += 1;
-                            let s1 = seg.borrow_col_str_cached(p1, rid, &mut lb1)?.map(str::to_string);
-                            let s2 = seg.borrow_col_str_cached(p2, rid, &mut lb2)?.map(str::to_string);
+                            let s1 = seg
+                                .borrow_col_str_cached(p1, rid, &mut lb1)?
+                                .map(str::to_string);
+                            let s2 = seg
+                                .borrow_col_str_cached(p2, rid, &mut lb2)?
+                                .map(str::to_string);
                             *seg_map.entry((s1, s2)).or_insert(0) += 1;
                         }
                     }
@@ -6463,9 +6581,15 @@ impl DiskEngine {
                                 continue;
                             }
                             total_live += 1;
-                            let s1 = seg.borrow_col_str_cached(p1, rid, &mut lb1)?.map(str::to_string);
-                            let s2 = seg.borrow_col_str_cached(p2, rid, &mut lb2)?.map(str::to_string);
-                            let s3 = seg.borrow_col_str_cached(p3, rid, &mut lb3)?.map(str::to_string);
+                            let s1 = seg
+                                .borrow_col_str_cached(p1, rid, &mut lb1)?
+                                .map(str::to_string);
+                            let s2 = seg
+                                .borrow_col_str_cached(p2, rid, &mut lb2)?
+                                .map(str::to_string);
+                            let s3 = seg
+                                .borrow_col_str_cached(p3, rid, &mut lb3)?
+                                .map(str::to_string);
                             *global_map.entry((s1, s2, s3)).or_insert(0) += 1;
                         }
                     }
@@ -6601,7 +6725,9 @@ impl DiskEngine {
         allow_fk: impl Fn(&str) -> bool,
     ) -> Result<Option<Vec<u64>>, Error> {
         let segs = self.table_segments(table);
-        let mt_live = self.active_memtable_rows(table).map_or(0, MemTable::live_count);
+        let mt_live = self
+            .active_memtable_rows(table)
+            .map_or(0, MemTable::live_count);
         let seg_live: usize = segs
             .iter()
             .map(|s| {
@@ -6818,9 +6944,7 @@ impl DiskEngine {
             None
         };
         if let Some(qhash) = cache_key
-            && let Some(cached) = self
-                .hot_cache
-                .get_vec_query(self.query_cache_gen(), qhash)
+            && let Some(cached) = self.hot_cache.get_vec_query(self.query_cache_gen(), qhash)
         {
             return Ok(cached.to_vec());
         }
@@ -7276,11 +7400,8 @@ impl DiskEngine {
             out.push((w.score, row));
         }
         if let Some(qhash) = cache_key {
-            self.hot_cache.put_vec_query(
-                self.query_cache_gen(),
-                qhash,
-                Arc::from(out.as_slice()),
-            );
+            self.hot_cache
+                .put_vec_query(self.query_cache_gen(), qhash, Arc::from(out.as_slice()));
         }
         Ok(out)
     }
@@ -7323,7 +7444,12 @@ impl DiskEngine {
             for seg in segs {
                 self.tombstones.words_by_seg.remove(&seg.meta.seg_id);
                 self.tombstones.dead_counts.remove(&seg.meta.seg_id);
-                safe_remove_seg_dir(&self.dir, seg.meta.seg_id, self.fence_exclusive_held.load(std::sync::atomic::Ordering::Acquire));
+                safe_remove_seg_dir(
+                    &self.dir,
+                    seg.meta.seg_id,
+                    self.fence_exclusive_held
+                        .load(std::sync::atomic::Ordering::Acquire),
+                );
             }
         }
         self.manifest.segments.retain(|m| m.table != table);
@@ -7652,7 +7778,9 @@ impl DiskEngine {
                     for (f, set) in &terms.text_sets {
                         match seg.col(f) {
                             None => continue 'segments_proj,
-                            Some(MmapCol::Dict(dc)) if !set.allowed_codes(dc).iter().any(|&a| a) => {
+                            Some(MmapCol::Dict(dc))
+                                if !set.allowed_codes(dc).iter().any(|&a| a) =>
+                            {
                                 continue 'segments_proj;
                             }
                             Some(_) => {}
@@ -7670,8 +7798,7 @@ impl DiskEngine {
                         let bi = start / columns::ZONE_BLOCK_ROWS;
                         if !zone_prune.skips(bi) {
                             let all_match = !has_slow
-                                && (matches!(compiled, SegPred::Const(true))
-                                    || zone_prune.all(bi));
+                                && (matches!(compiled, SegPred::Const(true)) || zone_prune.all(bi));
                             for idx in start..end {
                                 let rid = idx as u32;
                                 if let Some(words) = tomb_words

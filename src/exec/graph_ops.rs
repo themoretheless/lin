@@ -251,11 +251,40 @@ impl Db {
         goal: &str,
         max_depth: usize,
     ) -> Option<Vec<Arc<str>>> {
+        if self.require_read_col("docs").is_err() {
+            return None;
+        }
         let (edge_rel, reverse) = match self.catalog.rel(rel).and_then(|r| r.reverse_of.as_deref())
         {
             Some(of) => (of, true),
             _ => (rel, false),
         };
+        if self.has_active_graph_rls("docs") {
+            let now = super::now_ms();
+            let allow_node = |k: &str| self.vertex_passes_rls("docs", k, now);
+            let allow_edge = |_: &str, _: &str| true;
+            return shortest_unweighted_path(
+                &self.store,
+                edge_rel,
+                start,
+                goal,
+                reverse,
+                GraphPathBudget {
+                    max_depth,
+                    ..GraphPathBudget::default()
+                },
+                &allow_node,
+                &allow_edge,
+            )
+            .ok()
+            .flatten()
+            .map(|exp| {
+                exp.path
+                    .into_iter()
+                    .filter_map(|c| c.text().map(Arc::<str>::from))
+                    .collect()
+            });
+        }
         self.store
             .csr_graph_ref()
             .bidirectional_shortest_path(edge_rel, start, goal, reverse, max_depth)
@@ -335,7 +364,11 @@ impl Db {
                 return Ok(Vec::new());
             }
             let rls_active = self.has_active_graph_rls(primary);
-            let rls_now = if rls_active { crate::store::now_ms() } else { 0 };
+            let rls_now = if rls_active {
+                crate::store::now_ms()
+            } else {
+                0
+            };
             let depth = depth.clamp(1, 3);
             for _ in 0..depth {
                 next.clear();
@@ -418,15 +451,18 @@ impl Db {
 
         let mut reached_vids: SmallVec<[Vid; 32]> = SmallVec::new();
         let rls_active = self.has_active_graph_rls(primary);
-        let rls_now = if rls_active { crate::store::now_ms() } else { 0 };
+        let rls_now = if rls_active {
+            crate::store::now_ms()
+        } else {
+            0
+        };
         let depth = depth.clamp(1, 3);
         for _ in 0..depth {
             next.clear();
             for &u in &frontier {
                 for &v in gv.neighbors(rid, u, reverse) {
                     if seen.insert(v) {
-                        if rls_active
-                            && !self.vertex_passes_rls(primary, gv.vertex_str(v), rls_now)
+                        if rls_active && !self.vertex_passes_rls(primary, gv.vertex_str(v), rls_now)
                         {
                             continue;
                         }
@@ -468,7 +504,7 @@ impl Db {
     }
 
     #[inline]
-    fn has_active_graph_rls(&self, primary: &str) -> bool {
+    pub(crate) fn has_active_graph_rls(&self, primary: &str) -> bool {
         self.catalog
             .collection("docs")
             .and_then(|c| c.filter.as_ref())
@@ -482,7 +518,7 @@ impl Db {
                     .is_some())
     }
 
-    fn vertex_passes_rls(&self, primary: &str, key: &str, now: i64) -> bool {
+    pub(crate) fn vertex_passes_rls(&self, primary: &str, key: &str, now: i64) -> bool {
         if self.store.is_disk_backed("docs") {
             if let Some(r) = self
                 .store
@@ -1122,6 +1158,12 @@ impl Db {
             Some(of) => (of, true),
             _ => (rel, false),
         };
+        self.require_read_col("docs")?;
+        let active_rls = self.has_active_graph_rls("docs");
+        let now = if active_rls { super::now_ms() } else { 0 };
+        let combined_allow = |k: &str| -> bool {
+            allow_node(k) && (!active_rls || self.vertex_passes_rls("docs", k, now))
+        };
         shortest_unweighted_path(
             &self.store,
             edge_rel,
@@ -1129,7 +1171,7 @@ impl Db {
             goal,
             reverse,
             budget,
-            allow_node,
+            &combined_allow,
             allow_edge,
         )
     }
@@ -1149,6 +1191,12 @@ impl Db {
             Some(of) => (of, true),
             _ => (rel, false),
         };
+        self.require_read_col("docs")?;
+        let active_rls = self.has_active_graph_rls("docs");
+        let now = if active_rls { super::now_ms() } else { 0 };
+        let combined_allow = |k: &str| -> bool {
+            allow_node(k) && (!active_rls || self.vertex_passes_rls("docs", k, now))
+        };
         shortest_weighted_path(
             &self.store,
             edge_rel,
@@ -1156,7 +1204,7 @@ impl Db {
             goal,
             reverse,
             budget,
-            allow_node,
+            &combined_allow,
             edge_weight,
         )
     }

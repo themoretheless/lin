@@ -89,7 +89,11 @@ impl<H: McpHandler + 'static> CodeModeHandler<H> {
         ctx: &RequestContext,
         opts: &ExecuteOptions,
     ) -> Result<ExecuteReport, String> {
-        execute_code(self.inner.clone(), self.stash.clone(), ctx, opts)
+        let active_stash = ctx
+            .session_stash()
+            .cloned()
+            .unwrap_or_else(|| self.stash.clone());
+        execute_code(self.inner.clone(), active_stash, ctx, opts)
     }
 }
 
@@ -206,7 +210,9 @@ impl<H: McpHandler + 'static> McpHandler for CodeModeHandler<H> {
             ),
             arguments: vec![PromptArgument {
                 name: "goal".to_owned(),
-                description: Some("Database query, migration, search, or diagnostic objective".to_owned()),
+                description: Some(
+                    "Database query, migration, search, or diagnostic objective".to_owned(),
+                ),
                 required: false,
             }],
         }];
@@ -366,7 +372,11 @@ fn score_tool(tool: &ToolDef, domain: &str, tokens: &[String]) -> i32 {
     let desc_lc = tool.description.to_ascii_lowercase();
     let title_lc = tool.title.as_deref().unwrap_or("").to_ascii_lowercase();
     let mut prop_haystack = String::new();
-    if let Some(props) = tool.input_schema.get("properties").and_then(Value::as_object) {
+    if let Some(props) = tool
+        .input_schema
+        .get("properties")
+        .and_then(Value::as_object)
+    {
         for k in props.keys() {
             prop_haystack.push(' ');
             prop_haystack.push_str(&k.to_ascii_lowercase());

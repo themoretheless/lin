@@ -38,6 +38,10 @@ def _ensure_native_lib() -> Path:
     if built.is_file():
         return built
 
+    if shutil.which("cargo") is None:
+        raise RuntimeError(
+            "Rust toolchain (`cargo`) is required to build `lin-py` from source when `LIN_FFI_LIB_PATH` is not set"
+        )
     subprocess.run(
         ["cargo", "build", "--locked", "--release", "--manifest-path", str(ffi_dir / "Cargo.toml")],
         check=True,
@@ -66,7 +70,9 @@ def prepare_metadata_for_build_wheel(
         out,
         project_dir=_PROJECT_DIR,
         lib_path=None,
-        platform_tag="any",
+        python_tag="py3",
+        abi_tag="none",
+        platform_tag=wheel_builder.default_host_platform_tag(),
     )
     dist_info_name = ""
     import zipfile

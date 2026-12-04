@@ -35,6 +35,7 @@ ALLOWED_LICENSE_TOKENS = {
     "MPL-2.0",
     "CDLA-Permissive-2.0",
     "OpenSSL",
+    "Unlicense",
 }
 
 
@@ -58,12 +59,10 @@ def license_is_allowed(expr: str | None, pkg_name: str, source: str | None) -> b
         return True
     if not expr:
         return False
-    normalized = expr.replace("(", " ").replace(")", " ")
+    normalized = expr.replace("(", " ").replace(")", " ").replace("/", " OR ")
     for alt in normalized.split(" OR "):
         parts = [p.strip() for p in alt.split(" AND ") if p.strip()]
-        if parts and all(
-            any(tok in p for tok in ALLOWED_LICENSE_TOKENS) for p in parts
-        ):
+        if parts and all(p in ALLOWED_LICENSE_TOKENS for p in parts):
             return True
     return False
 

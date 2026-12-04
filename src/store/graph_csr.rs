@@ -1069,6 +1069,12 @@ impl DiskGraphSegment {
         if sum_edges != total_edges {
             return Err(Error::corrupt("cold graph total_edges header mismatch"));
         }
+        // Reject crafted overlapping CSR target slices claiming more total edges than fit in `mmap`.
+        if total_edges.saturating_mul(8) > payload_end {
+            return Err(Error::corrupt(
+                "cold graph total_edges exceeds physical file capacity",
+            ));
+        }
 
         Ok(Self {
             path: path_ref.to_path_buf(),
@@ -1096,6 +1102,29 @@ impl DiskGraphSegment {
     #[inline]
     pub fn num_vertices(&self) -> usize {
         self.num_vertices
+    }
+
+    /// Verify in `O(E log V)` that every edge in `edges` is present in this cold CSR segment.
+    pub fn matches_edges(&self, edges: &[super::Edge]) -> bool {
+        if edges.len() != self.total_edges {
+            return false;
+        }
+        for e in edges {
+            let Some(rid) = self.lookup_rel(&e.rel) else {
+                return false;
+            };
+            let (Some(u), Some(v)) = (self.lookup_vid(&e.from), self.lookup_vid(&e.to)) else {
+                return false;
+            };
+            if self
+                .neighbors_vids(rid, u, false)
+                .binary_search(&v)
+                .is_err()
+            {
+                return false;
+            }
+        }
+        true
     }
 
     #[inline]

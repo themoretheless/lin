@@ -36,7 +36,9 @@ impl OnnxEmbedder {
     pub fn try_new(model: EmbeddingModel, embed_id: impl Into<String>) -> Result<Self, Error> {
         let id = embed_id.into();
         let dim = Self::model_dim(&model)?;
-        if let Some(declared) = id.rsplit_once('/').and_then(|(_, d)| d.parse::<usize>().ok())
+        if let Some(declared) = id
+            .rsplit_once('/')
+            .and_then(|(_, d)| d.parse::<usize>().ok())
             && declared != dim
         {
             return Err(Error::runtime(format!(
@@ -79,7 +81,9 @@ impl OnnxEmbedder {
             return Err(Error::corrupt("onnx embed: no embedding vector returned"));
         };
         if v.is_empty() {
-            return Err(Error::corrupt("onnx embed: empty embedding vector returned"));
+            return Err(Error::corrupt(
+                "onnx embed: empty embedding vector returned",
+            ));
         }
         if v.len() != self.dim {
             return Err(Error::corrupt(format!(
@@ -113,7 +117,9 @@ impl OnnxEmbedder {
         let mut out = Vec::with_capacity(batches.len());
         for v in batches {
             if v.is_empty() {
-                return Err(Error::corrupt("onnx embed: empty embedding vector returned"));
+                return Err(Error::corrupt(
+                    "onnx embed: empty embedding vector returned",
+                ));
             }
             if v.len() != self.dim {
                 return Err(Error::corrupt(format!(
@@ -149,6 +155,10 @@ impl Embedder for OnnxEmbedder {
         true
     }
 
+    fn network_provider(&self) -> Option<&str> {
+        Some("onnx-hub")
+    }
+
     fn embed(&self, text: &str) -> Arc<[f32]> {
         self.try_embed_strict(text)
             .unwrap_or_else(|_| Arc::clone(&self.zero_vec))
@@ -158,56 +168,17 @@ impl Embedder for OnnxEmbedder {
         if texts.is_empty() {
             return Vec::new();
         }
-        let mut guard = match self.inner.lock() {
-            Ok(g) => g,
-            Err(_) => return vec![Arc::clone(&self.zero_vec); texts.len()],
-        };
-        match guard.embed(texts, None) {
-            Ok(batches) => batches
-                .into_iter()
-                .map(|v| {
-                    if v.is_empty() {
-                        Arc::clone(&self.zero_vec)
-                    } else {
-                        normalize_onnx_dim(v, self.dim)
-                    }
-                })
-                .collect(),
-            Err(_) => vec![Arc::clone(&self.zero_vec); texts.len()],
-        }
+        self.try_embed_batch_strict(texts)
+            .unwrap_or_else(|_| vec![Arc::clone(&self.zero_vec); texts.len()])
     }
 
     fn embed_batch_owned(&self, texts: &[&str]) -> Vec<Vec<f32>> {
         if texts.is_empty() {
             return Vec::new();
         }
-        let mut guard = match self.inner.lock() {
-            Ok(g) => g,
-            Err(_) => return (0..texts.len()).map(|_| vec![0f32; self.dim]).collect(),
-        };
-        match guard.embed(texts, None) {
-            Ok(mut batches) => {
-                for v in &mut batches {
-                    if v.len() != self.dim {
-                        v.resize(self.dim, 0.0);
-                    }
-                }
-                batches
-            }
+        match self.try_embed_batch_strict(texts) {
+            Ok(batches) => batches.into_iter().map(|v| v.as_ref().to_vec()).collect(),
             Err(_) => (0..texts.len()).map(|_| vec![0f32; self.dim]).collect(),
         }
     }
 }
-
-#[inline]
-fn normalize_onnx_dim(v: Vec<f32>, dim: usize) -> Arc<[f32]> {
-    if v.len() == dim {
-        Arc::from(v)
-    } else {
-        let mut out = vec![0f32; dim];
-        let n = v.len().min(dim);
-        out[..n].copy_from_slice(&v[..n]);
-        Arc::from(out)
-    }
-}
-

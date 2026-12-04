@@ -48,6 +48,19 @@ fn static_lib_filename(stem: &str) -> String {
     }
 }
 
+fn python_bin() -> &'static str {
+    for cand in ["python3", "python"] {
+        if Command::new(cand)
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            return cand;
+        }
+    }
+    "python3"
+}
+
 /// Build `bindings/lin-ffi` once across tests in this binary so C and Python tests share
 /// the compiled `cdylib` and `staticlib` without racing on the same target directory.
 fn ensure_lin_ffi_built() -> PathBuf {
@@ -178,7 +191,10 @@ fn lin_1950_c_ffi_header_cc_program_and_dist_packaging() {
     .into_iter()
     .map(String::from)
     .collect();
-    assert_eq!(rust_syms, expected_c_syms, "C FFI exported symbols mismatch");
+    assert_eq!(
+        rust_syms, expected_c_syms,
+        "C FFI exported symbols mismatch"
+    );
     for sym in &expected_c_syms {
         assert!(
             header_src.contains(&format!("{sym}(")),
@@ -186,13 +202,16 @@ fn lin_1950_c_ffi_header_cc_program_and_dist_packaging() {
         );
     }
 
-    // Compile and run a real C99 client program against `include/lin.h` and `liblin_ffi`
-    let tmp = unique_temp_dir("lin-c-ffi-qual");
-    let c_src_path = tmp.join("smoke_client.c");
-    let c_bin_path = tmp.join("smoke_client");
-    let db_path = tmp.join("durable_c_db");
+    // Compile and run a real C99 client program against `include/lin.h` and `liblin_ffi` on Unix
+    // toolchains where `cc` and `package-c-dist.sh` (`tar`/POSIX rpath) are guaranteed.
+    #[cfg(unix)]
+    {
+        let tmp = unique_temp_dir("lin-c-ffi-qual");
+        let c_src_path = tmp.join("smoke_client.c");
+        let c_bin_path = tmp.join("smoke_client");
+        let db_path = tmp.join("durable_c_db");
 
-    let c_program = r#"
+        let c_program = r#"
 #include "lin.h"
 #include <assert.h>
 #include <stdio.h>
@@ -259,86 +278,102 @@ int main(int argc, char **argv) {
     return 0;
 }
 "#;
-    fs::write(&c_src_path, c_program).expect("write smoke_client.c");
+        fs::write(&c_src_path, c_program).expect("write smoke_client.c");
 
-    let mut cc_cmd = Command::new("cc");
-    cc_cmd
-        .args(["-std=c99", "-Wall", "-Wextra", "-Werror"])
-        .arg("-I")
-        .arg(ffi_dir.join("include"))
-        .arg(&c_src_path)
-        .arg("-L")
-        .arg(&lib_dir)
-        .arg("-llin_ffi");
-    if cfg!(target_os = "macos") {
-        cc_cmd.arg(format!("-Wl,-rpath,{}", lib_dir.display()));
-    } else if cfg!(target_os = "linux") {
-        cc_cmd.arg(format!("-Wl,-rpath,{}", lib_dir.display()));
+        let mut cc_cmd = Command::new("cc");
+        cc_cmd
+            .args(["-std=c99", "-Wall", "-Wextra", "-Werror"])
+            .arg("-I")
+            .arg(ffi_dir.join("include"))
+            .arg(&c_src_path)
+            .arg("-L")
+            .arg(&lib_dir)
+            .arg("-llin_ffi");
+        if cfg!(target_os = "macos") || cfg!(target_os = "linux") {
+            cc_cmd.arg(format!("-Wl,-rpath,{}", lib_dir.display()));
+        }
+        cc_cmd.arg("-o").arg(&c_bin_path);
+
+        let cc_out = cc_cmd.output().expect("invoke cc compiler");
+        assert!(
+            cc_out.status.success(),
+            "cc compilation failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&cc_out.stdout),
+            String::from_utf8_lossy(&cc_out.stderr)
+        );
+
+        let run_out = Command::new(&c_bin_path)
+            .arg(&db_path)
+            .output()
+            .expect("run compiled C99 smoke_client");
+        assert!(
+            run_out.status.success(),
+            "smoke_client failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&run_out.stdout),
+            String::from_utf8_lossy(&run_out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&run_out.stdout).contains("C_FFI_SMOKE_OK"),
+            "unexpected C smoke output"
+        );
+
+        // Run `package-c-dist.sh` and verify packaged tarball + SHA256SUMS + lin.pc
+        let dist_out_dir = tmp.join("c-dist");
+        let pkg_out = Command::new("bash")
+            .arg(ffi_dir.join("package-c-dist.sh"))
+            .arg("--out-dir")
+            .arg(&dist_out_dir)
+            .arg("--lib-dir")
+            .arg(&lib_dir)
+            .output()
+            .expect("run package-c-dist.sh");
+        assert!(
+            pkg_out.status.success(),
+            "package-c-dist.sh failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&pkg_out.stdout),
+            String::from_utf8_lossy(&pkg_out.stderr)
+        );
+        let tarball = PathBuf::from(String::from_utf8_lossy(&pkg_out.stdout).trim());
+        assert!(
+            tarball.is_file(),
+            "dist tarball missing: {}",
+            tarball.display()
+        );
+
+        let tar_list = Command::new("tar")
+            .args(["-tzf"])
+            .arg(&tarball)
+            .output()
+            .expect("list tarball entries");
+        assert!(tar_list.status.success());
+        let listing = String::from_utf8_lossy(&tar_list.stdout);
+        assert!(
+            listing.contains("/include/lin.h"),
+            "tarball missing include/lin.h: {listing}"
+        );
+        assert!(
+            listing.contains("/lib/pkgconfig/lin.pc"),
+            "tarball missing lin.pc: {listing}"
+        );
+        assert!(
+            listing.contains("/SHA256SUMS"),
+            "tarball missing SHA256SUMS: {listing}"
+        );
+        assert!(
+            listing.contains(&shared_lib_filename("lin_ffi")),
+            "tarball missing shared lib: {listing}"
+        );
+        assert!(
+            listing.contains(&static_lib_filename("lin_ffi")),
+            "tarball missing static lib: {listing}"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
-    cc_cmd.arg("-o").arg(&c_bin_path);
-
-    let cc_out = cc_cmd.output().expect("invoke cc compiler");
-    assert!(
-        cc_out.status.success(),
-        "cc compilation failed:\nstdout={}\nstderr={}",
-        String::from_utf8_lossy(&cc_out.stdout),
-        String::from_utf8_lossy(&cc_out.stderr)
-    );
-
-    let run_out = Command::new(&c_bin_path)
-        .arg(&db_path)
-        .output()
-        .expect("run compiled C99 smoke_client");
-    assert!(
-        run_out.status.success(),
-        "smoke_client failed:\nstdout={}\nstderr={}",
-        String::from_utf8_lossy(&run_out.stdout),
-        String::from_utf8_lossy(&run_out.stderr)
-    );
-    assert!(
-        String::from_utf8_lossy(&run_out.stdout).contains("C_FFI_SMOKE_OK"),
-        "unexpected C smoke output"
-    );
-
-    // Run `package-c-dist.sh` and verify packaged tarball + SHA256SUMS + lin.pc
-    let dist_out_dir = tmp.join("c-dist");
-    let pkg_out = Command::new("bash")
-        .arg(ffi_dir.join("package-c-dist.sh"))
-        .arg("--out-dir")
-        .arg(&dist_out_dir)
-        .arg("--lib-dir")
-        .arg(&lib_dir)
-        .output()
-        .expect("run package-c-dist.sh");
-    assert!(
-        pkg_out.status.success(),
-        "package-c-dist.sh failed:\nstdout={}\nstderr={}",
-        String::from_utf8_lossy(&pkg_out.stdout),
-        String::from_utf8_lossy(&pkg_out.stderr)
-    );
-    let tarball = PathBuf::from(String::from_utf8_lossy(&pkg_out.stdout).trim());
-    assert!(tarball.is_file(), "dist tarball missing: {}", tarball.display());
-
-    let tar_list = Command::new("tar")
-        .args(["-tzf"])
-        .arg(&tarball)
-        .output()
-        .expect("list tarball entries");
-    assert!(tar_list.status.success());
-    let listing = String::from_utf8_lossy(&tar_list.stdout);
-    assert!(listing.contains("/include/lin.h"), "tarball missing include/lin.h: {listing}");
-    assert!(listing.contains("/lib/pkgconfig/lin.pc"), "tarball missing lin.pc: {listing}");
-    assert!(listing.contains("/SHA256SUMS"), "tarball missing SHA256SUMS: {listing}");
-    assert!(
-        listing.contains(&shared_lib_filename("lin_ffi")),
-        "tarball missing shared lib: {listing}"
-    );
-    assert!(
-        listing.contains(&static_lib_filename("lin_ffi")),
-        "tarball missing static lib: {listing}"
-    );
-
-    let _ = fs::remove_dir_all(&tmp);
+    #[cfg(not(unix))]
+    {
+        let _ = &lib_dir;
+    }
 }
 
 #[test]
@@ -348,8 +383,10 @@ fn lin_1949_python_ctypes_suite_and_pep427_wheel_packaging() {
     let lib_dir = ensure_lin_ffi_built();
     let cdylib_path = lib_dir.join(shared_lib_filename("lin_ffi"));
 
+    let py = python_bin();
+
     // 1. Run full Python unittest suite against compiled liblin_ffi
-    let unit_out = Command::new("python3")
+    let unit_out = Command::new(py)
         .args(["-m", "unittest", "discover", "-s"])
         .arg(py_dir.join("tests"))
         .arg("-v")
@@ -365,7 +402,7 @@ fn lin_1949_python_ctypes_suite_and_pep427_wheel_packaging() {
 
     // 2. Build and verify a native-bundled PEP 427 `.whl` artifact via `build-wheel.py`
     let tmp = unique_temp_dir("lin-py-wheel-qual");
-    let whl_out = Command::new("python3")
+    let whl_out = Command::new(py)
         .arg(py_dir.join("build-wheel.py"))
         .arg("--out-dir")
         .arg(&tmp)
@@ -406,7 +443,7 @@ with lin_py.LinDb.open_memory() as db:
     assert rows == [{"label": "bundled", "v": 77}], f"unexpected rows: {rows}"
 print("WHEEL_SELF_CONTAINED_OK")
 "#;
-    let isolated_out = Command::new("python3")
+    let isolated_out = Command::new(py)
         .arg("-c")
         .arg(unzip_script)
         .arg(&wheel_file)
@@ -434,8 +471,7 @@ fn lin_1951_wasm_package_split_symbol_parity_and_binary_verification() {
     // 1. Verify TypeScript `.d.ts` and `package.json` symbol parity against `src/lib.rs`
     let rust_src =
         fs::read_to_string(wasm_dir.join("src/lib.rs")).expect("read lin-wasm/src/lib.rs");
-    let dts_src =
-        fs::read_to_string(wasm_dir.join("lin_wasm.d.ts")).expect("read lin_wasm.d.ts");
+    let dts_src = fs::read_to_string(wasm_dir.join("lin_wasm.d.ts")).expect("read lin_wasm.d.ts");
     let pkg_raw = fs::read_to_string(wasm_dir.join("package.json")).expect("read package.json");
     let pkg_json: serde_json::Value = serde_json::from_str(&pkg_raw).expect("parse package.json");
 
@@ -452,7 +488,10 @@ fn lin_1951_wasm_package_split_symbol_parity_and_binary_verification() {
     .into_iter()
     .map(String::from)
     .collect();
-    assert_eq!(rust_syms, expected_wasm_syms, "WASM exported symbols mismatch");
+    assert_eq!(
+        rust_syms, expected_wasm_syms,
+        "WASM exported symbols mismatch"
+    );
 
     let pkg_exports: BTreeSet<String> = pkg_json["linWasmAbi"]["exports"]
         .as_array()
@@ -460,7 +499,10 @@ fn lin_1951_wasm_package_split_symbol_parity_and_binary_verification() {
         .iter()
         .map(|v| v.as_str().expect("string export").to_string())
         .collect();
-    assert_eq!(pkg_exports, expected_wasm_syms, "package.json exports mismatch");
+    assert_eq!(
+        pkg_exports, expected_wasm_syms,
+        "package.json exports mismatch"
+    );
 
     for sym in &expected_wasm_syms {
         assert!(
@@ -513,8 +555,8 @@ fn lin_1951_wasm_package_split_symbol_parity_and_binary_verification() {
             String::from_utf8_lossy(&wasm_build.stderr)
         );
 
-        let wasm_bin_path = Path::new(&wasm_dir)
-            .join("target/wasm32-unknown-unknown/release/lin_wasm.wasm");
+        let wasm_bin_path =
+            Path::new(&wasm_dir).join("target/wasm32-unknown-unknown/release/lin_wasm.wasm");
         let wasm_bytes = fs::read(&wasm_bin_path).expect("read compiled lin_wasm.wasm");
         let binary_exports = parse_wasm_exported_functions(&wasm_bytes);
         assert!(

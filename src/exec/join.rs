@@ -63,7 +63,7 @@ fn cmp_f64_sort(a: f64, b: f64) -> std::cmp::Ordering {
 #[inline]
 fn cmp_col_rows(col: &Column, r1: usize, r2: usize) -> std::cmp::Ordering {
     match col.physical_text() {
-                    Column::TaggedText(_) => unreachable!(),
+        Column::TaggedText(_) => unreachable!(),
         Column::Nulls { .. } => std::cmp::Ordering::Equal,
         Column::Int { vals, valid } | Column::Time { vals, valid } => {
             if valid.null_count() == 0 {
@@ -655,59 +655,62 @@ impl Db {
         bindings: &BTreeMap<String, Vec<Row>>,
         now: i64,
     ) -> Option<Vec<Row>> {
-        if let Some(rows) = self.try_orders_single_window_soa(q, bindings, |fields, as_field, flat, out| {
-            let n = flat.len();
-            let orders_id = &self.store.orders_id;
-            if fields.len() == 2
-                && let (Some(f0), Some(f1)) = (fields[0].leaf(), fields[1].leaf())
-                && ((f0 == "id" && f1 == as_field) || (f1 == "id" && f0 == as_field))
-            {
-                let shape = Row::shape_of(&[f0, f1]);
-                let swap = shape.names()[0].as_str() != "id";
-                let mut rows = if n >= 1024 {
-                    crate::store::take_general_rows().unwrap_or_else(|| Vec::with_capacity(n))
-                } else {
-                    Vec::with_capacity(n)
-                };
-                if rows.capacity() < n {
-                    rows.reserve(n - rows.len());
-                }
-                let reuse_len = rows.len().min(n);
-                match out {
-                    OrdersWinOut::Floats(vals) => {
-                        for i in 0..reuse_len {
-                            let c_id = Cell::from_arc_str(&orders_id[flat[i] as usize]);
-                            let c_win = Cell::Float(vals[i]);
-                            let (a, b) = if swap { (c_win, c_id) } else { (c_id, c_win) };
-                            rows[i].set_pair_with_shape(&shape, a, b);
+        if let Some(rows) =
+            self.try_orders_single_window_soa(q, bindings, |fields, as_field, flat, out| {
+                let n = flat.len();
+                let orders_id = &self.store.orders_id;
+                if fields.len() == 2
+                    && let (Some(f0), Some(f1)) = (fields[0].leaf(), fields[1].leaf())
+                    && ((f0 == "id" && f1 == as_field) || (f1 == "id" && f0 == as_field))
+                {
+                    let shape = Row::shape_of(&[f0, f1]);
+                    let swap = shape.names()[0].as_str() != "id";
+                    let mut rows = if n >= 1024 {
+                        crate::store::take_general_rows().unwrap_or_else(|| Vec::with_capacity(n))
+                    } else {
+                        Vec::with_capacity(n)
+                    };
+                    if rows.capacity() < n {
+                        rows.reserve(n - rows.len());
+                    }
+                    let reuse_len = rows.len().min(n);
+                    match out {
+                        OrdersWinOut::Floats(vals) => {
+                            for i in 0..reuse_len {
+                                let c_id = Cell::from_arc_str(&orders_id[flat[i] as usize]);
+                                let c_win = Cell::Float(vals[i]);
+                                let (a, b) = if swap { (c_win, c_id) } else { (c_id, c_win) };
+                                rows[i].set_pair_with_shape(&shape, a, b);
+                            }
+                            for i in reuse_len..n {
+                                let c_id = Cell::from_arc_str(&orders_id[flat[i] as usize]);
+                                let c_win = Cell::Float(vals[i]);
+                                let (a, b) = if swap { (c_win, c_id) } else { (c_id, c_win) };
+                                rows.push(Row::from_parts(Arc::clone(&shape), [a, b]));
+                            }
                         }
-                        for i in reuse_len..n {
-                            let c_id = Cell::from_arc_str(&orders_id[flat[i] as usize]);
-                            let c_win = Cell::Float(vals[i]);
-                            let (a, b) = if swap { (c_win, c_id) } else { (c_id, c_win) };
-                            rows.push(Row::from_parts(Arc::clone(&shape), [a, b]));
+                        OrdersWinOut::Ints(vals) => {
+                            for i in 0..reuse_len {
+                                let c_id = Cell::from_arc_str(&orders_id[flat[i] as usize]);
+                                let c_win = Cell::Int(vals[i]);
+                                let (a, b) = if swap { (c_win, c_id) } else { (c_id, c_win) };
+                                rows[i].set_pair_with_shape(&shape, a, b);
+                            }
+                            for i in reuse_len..n {
+                                let c_id = Cell::from_arc_str(&orders_id[flat[i] as usize]);
+                                let c_win = Cell::Int(vals[i]);
+                                let (a, b) = if swap { (c_win, c_id) } else { (c_id, c_win) };
+                                rows.push(Row::from_parts(Arc::clone(&shape), [a, b]));
+                            }
                         }
                     }
-                    OrdersWinOut::Ints(vals) => {
-                        for i in 0..reuse_len {
-                            let c_id = Cell::from_arc_str(&orders_id[flat[i] as usize]);
-                            let c_win = Cell::Int(vals[i]);
-                            let (a, b) = if swap { (c_win, c_id) } else { (c_id, c_win) };
-                            rows[i].set_pair_with_shape(&shape, a, b);
-                        }
-                        for i in reuse_len..n {
-                            let c_id = Cell::from_arc_str(&orders_id[flat[i] as usize]);
-                            let c_win = Cell::Int(vals[i]);
-                            let (a, b) = if swap { (c_win, c_id) } else { (c_id, c_win) };
-                            rows.push(Row::from_parts(Arc::clone(&shape), [a, b]));
-                        }
-                    }
+                    rows.truncate(n);
+                    return rows;
                 }
-                rows.truncate(n);
-                return rows;
-            }
-            self.build_orders_window_batch(fields, as_field, flat, out).into_rows()
-        }) {
+                self.build_orders_window_batch(fields, as_field, flat, out)
+                    .into_rows()
+            })
+        {
             return Some(rows);
         }
         if let Some(rows) = self.try_window_sparse_rows(q, bindings, now) {
@@ -728,10 +731,7 @@ impl Db {
         let orders_uid = &self.store.orders_user_id;
         let orders_total = &self.store.orders_total;
         let mut out_opt = Some(out);
-        let mut win_refs = fields
-            .iter()
-            .filter(|f| f.leaf() == Some(as_field))
-            .count();
+        let mut win_refs = fields.iter().filter(|f| f.leaf() == Some(as_field)).count();
         let mut out_cols = Vec::with_capacity(fields.len());
         for f in fields {
             match f.leaf().unwrap_or("") {
@@ -794,7 +794,9 @@ impl Db {
         let Source::Collection(name) = &q.source else {
             return None;
         };
-        if name != "orders" || bindings.get("orders").is_some() || self.store.is_disk_backed("orders")
+        if name != "orders"
+            || bindings.get("orders").is_some()
+            || self.store.is_disk_backed("orders")
         {
             return None;
         }
@@ -811,7 +813,10 @@ impl Db {
                     window_step = Some(step)
                 }
                 Step::Project(f)
-                    if window_step.is_some() && fields.is_none() && skip_n == 0 && take.is_none() =>
+                    if window_step.is_some()
+                        && fields.is_none()
+                        && skip_n == 0
+                        && take.is_none() =>
                 {
                     fields = Some(f.as_slice())
                 }
@@ -1016,9 +1021,11 @@ impl Db {
         bindings: &BTreeMap<String, Vec<Row>>,
         now: i64,
     ) -> Option<RecordBatch> {
-        if let Some(batch) = self.try_orders_single_window_soa(q, bindings, |fields, as_field, flat, out| {
-            self.build_orders_window_batch(fields, as_field, flat, out)
-        }) {
+        if let Some(batch) =
+            self.try_orders_single_window_soa(q, bindings, |fields, as_field, flat, out| {
+                self.build_orders_window_batch(fields, as_field, flat, out)
+            })
+        {
             return Some(batch);
         }
         let Source::Collection(name) = &q.source else {
@@ -1230,7 +1237,11 @@ impl Db {
             else {
                 return None;
             };
-            for f in by.iter().chain(field.iter()).chain(order.iter().map(|o| &o.field)) {
+            for f in by
+                .iter()
+                .chain(field.iter())
+                .chain(order.iter().map(|o| &o.field))
+            {
                 want(f, &win_names, &mut base)?;
             }
             if win_names.contains(&as_field.as_str()) {
@@ -1251,10 +1262,22 @@ impl Db {
         if let Some(gs) = group_step {
             let (by_f, val_f) = match gs {
                 Step::Count { by: Some(by) } => (by, None),
-                Step::Sum { field, by: Some(by) }
-                | Step::Min { field, by: Some(by) }
-                | Step::Max { field, by: Some(by) }
-                | Step::Avg { field, by: Some(by) } => (by, Some(field)),
+                Step::Sum {
+                    field,
+                    by: Some(by),
+                }
+                | Step::Min {
+                    field,
+                    by: Some(by),
+                }
+                | Step::Max {
+                    field,
+                    by: Some(by),
+                }
+                | Step::Avg {
+                    field,
+                    by: Some(by),
+                } => (by, Some(field)),
                 _ => return None,
             };
             let by_leaf = by_f.leaf()?;
@@ -1275,7 +1298,10 @@ impl Db {
                 }
             }
         }
-        if base.iter().any(|b| b.leaf().is_some_and(|l| win_names.contains(&l))) {
+        if base
+            .iter()
+            .any(|b| b.leaf().is_some_and(|l| win_names.contains(&l)))
+        {
             return None;
         }
 
@@ -1292,332 +1318,340 @@ impl Db {
             ignore_filter: q.ignore_filter,
         };
 
-#[inline]
-fn mapped_row(seq_rows: Option<&[u32]>, pos: u32) -> usize {
-    match seq_rows {
-        Some(s) => s[pos as usize] as usize,
-        None => pos as usize,
-    }
-}
+        #[inline]
+        fn mapped_row(seq_rows: Option<&[u32]>, pos: u32) -> usize {
+            match seq_rows {
+                Some(s) => s[pos as usize] as usize,
+                None => pos as usize,
+            }
+        }
 
-fn sort_part_by_col(part: &mut [u32], col: &Column, desc: bool, seq_rows: Option<&[u32]>) {
-    match col {
-        Column::Nulls { .. } => {}
-        Column::Int { vals, valid } | Column::Time { vals, valid } if valid.null_count() == 0 => {
-            if desc {
-                sort_indices_cmp(part, |a, b| {
-                    vals[mapped_row(seq_rows, b)].cmp(&vals[mapped_row(seq_rows, a)])
-                });
-            } else {
-                sort_indices_cmp(part, |a, b| {
-                    vals[mapped_row(seq_rows, a)].cmp(&vals[mapped_row(seq_rows, b)])
-                });
-            }
-        }
-        Column::Float { vals, valid } if valid.null_count() == 0 => {
-            if desc {
-                sort_indices_cmp(part, |a, b| {
-                    cmp_f64_sort(vals[mapped_row(seq_rows, b)], vals[mapped_row(seq_rows, a)])
-                });
-            } else {
-                sort_indices_cmp(part, |a, b| {
-                    cmp_f64_sort(vals[mapped_row(seq_rows, a)], vals[mapped_row(seq_rows, b)])
-                });
-            }
-        }
-        Column::Dict {
-            values,
-            codes,
-            valid,
-        } if valid.null_count() == 0 => {
-            let mut order: Vec<u32> = (0..values.len() as u32).collect();
-            order.sort_unstable_by(|&a, &b| values[a as usize].cmp(&values[b as usize]));
-            let mut rank = vec![0u32; values.len()];
-            for (r, &code) in order.iter().enumerate() {
-                rank[code as usize] = r as u32;
-            }
-            if desc {
-                sort_indices_cmp(part, |a, b| {
-                    rank[codes[mapped_row(seq_rows, b)] as usize]
-                        .cmp(&rank[codes[mapped_row(seq_rows, a)] as usize])
-                });
-            } else {
-                sort_indices_cmp(part, |a, b| {
-                    rank[codes[mapped_row(seq_rows, a)] as usize]
-                        .cmp(&rank[codes[mapped_row(seq_rows, b)] as usize])
-                });
-            }
-        }
-        Column::Text { valid, .. } if valid.null_count() == 0 => {
-            if desc {
-                sort_indices_cmp(part, |a, b| {
-                    col.text_at(mapped_row(seq_rows, b))
-                        .cmp(&col.text_at(mapped_row(seq_rows, a)))
-                });
-            } else {
-                sort_indices_cmp(part, |a, b| {
-                    col.text_at(mapped_row(seq_rows, a))
-                        .cmp(&col.text_at(mapped_row(seq_rows, b)))
-                });
-            }
-        }
-        Column::Cells(cells) => {
-            #[inline(always)]
-            fn cmp_cell_fast(a: &Cell, b: &Cell) -> std::cmp::Ordering {
-                match (a.text(), b.text()) {
-                    (Some(sa), Some(sb)) => sa.cmp(sb),
-                    _ => super::eval::cmp_sort(a, b),
-                }
-            }
-            match (seq_rows, desc) {
-                (None, false) => sort_indices_cmp(part, |a, b| {
-                    cmp_cell_fast(&cells[a as usize], &cells[b as usize])
-                }),
-                (None, true) => sort_indices_cmp(part, |a, b| {
-                    cmp_cell_fast(&cells[b as usize], &cells[a as usize])
-                }),
-                (Some(sr), false) => sort_indices_cmp(part, |a, b| {
-                    cmp_cell_fast(
-                        &cells[sr[a as usize] as usize],
-                        &cells[sr[b as usize] as usize],
-                    )
-                }),
-                (Some(sr), true) => sort_indices_cmp(part, |a, b| {
-                    cmp_cell_fast(
-                        &cells[sr[b as usize] as usize],
-                        &cells[sr[a as usize] as usize],
-                    )
-                }),
-            }
-        }
-        _ => {
-            if desc {
-                sort_indices_cmp(part, |a, b| {
-                    cmp_col_rows(col, mapped_row(seq_rows, b), mapped_row(seq_rows, a))
-                });
-            } else {
-                sort_indices_cmp(part, |a, b| {
-                    cmp_col_rows(col, mapped_row(seq_rows, a), mapped_row(seq_rows, b))
-                });
-            }
-        }
-    }
-}
-
-fn sort_part(
-    part: &mut [u32],
-    cols: &[Column],
-    order_cols: &[(usize, bool)],
-    seq_rows: Option<&[u32]>,
-) {
-    if part.len() <= 1 || order_cols.is_empty() {
-        return;
-    }
-    if let [(c, desc)] = *order_cols {
-        sort_part_by_col(part, &cols[c], desc, seq_rows);
-        return;
-    }
-    // Stable, like the row sort.
-    part.sort_by(|&a, &b| {
-        let ra = mapped_row(seq_rows, a);
-        let rb = mapped_row(seq_rows, b);
-        for &(c, desc) in order_cols {
-            let ord = cmp_col_rows(&cols[c], ra, rb);
-            let ord = if desc { ord.reverse() } else { ord };
-            if ord != std::cmp::Ordering::Equal {
-                return ord;
-            }
-        }
-        std::cmp::Ordering::Equal
-    });
-}
-
-fn partition_into(
-    cols: &[Column],
-    by_cols: &[usize],
-    seq_rows: Option<&[u32]>,
-    n: usize,
-    bounds: &mut Vec<u32>,
-    flat: &mut Vec<u32>,
-) {
-    if by_cols.is_empty() {
-        flat.extend(0..n as u32);
-        bounds.extend([0, n as u32]);
-        return;
-    }
-    if n == 0 {
-        bounds.push(0);
-        return;
-    }
-    if let [c] = *by_cols
-        && matches!(&cols[c], Column::Nulls { .. })
-    {
-        flat.extend(0..n as u32);
-        bounds.extend([0, n as u32]);
-        return;
-    }
-
-    let mut slots: Vec<u32> = Vec::with_capacity(n);
-    let mut counts: Vec<u32> = Vec::new();
-    let mut assign = |slot: u32, counts: &mut Vec<u32>| {
-        if slot as usize == counts.len() {
-            counts.push(0);
-        }
-        counts[slot as usize] += 1;
-        slots.push(slot);
-    };
-    let map_hint = (n / 8).clamp(16, 4096);
-
-    if let [c] = *by_cols {
-        match &cols[c] {
-            Column::Cells(cells) => {
-                if cells.iter().all(|c| c.text().is_some()) {
-                    let mut slot_of: FxHashMap<&str, u32> =
-                        FxHashMap::with_capacity_and_hasher(map_hint, Default::default());
-                    for pos in 0..n {
-                        let r = mapped_row(seq_rows, pos as u32);
-                        let next = slot_of.len() as u32;
-                        let slot = *slot_of.entry(cells[r].text().unwrap()).or_insert(next);
-                        assign(slot, &mut counts);
-                    }
-                } else {
-                    let mut slot_of: FxHashMap<&Cell, u32> =
-                        FxHashMap::with_capacity_and_hasher(map_hint, Default::default());
-                    for pos in 0..n {
-                        let r = mapped_row(seq_rows, pos as u32);
-                        let next = slot_of.len() as u32;
-                        let slot = *slot_of.entry(&cells[r]).or_insert(next);
-                        assign(slot, &mut counts);
-                    }
-                }
-            }
-            Column::Int { vals, valid } | Column::Time { vals, valid } => {
-                if valid.null_count() == 0 {
-                    let mut slot_of: FxHashMap<i64, u32> =
-                        FxHashMap::with_capacity_and_hasher(map_hint, Default::default());
-                    for pos in 0..n {
-                        let r = mapped_row(seq_rows, pos as u32);
-                        let next = slot_of.len() as u32;
-                        let slot = *slot_of.entry(vals[r]).or_insert(next);
-                        assign(slot, &mut counts);
-                    }
-                } else {
-                    let mut slot_of: FxHashMap<Option<i64>, u32> =
-                        FxHashMap::with_capacity_and_hasher(map_hint, Default::default());
-                    for pos in 0..n {
-                        let idx = mapped_row(seq_rows, pos as u32);
-                        let key = valid.is_valid(idx).then_some(vals[idx]);
-                        let next = slot_of.len() as u32;
-                        let slot = *slot_of.entry(key).or_insert(next);
-                        assign(slot, &mut counts);
-                    }
-                }
-            }
-            Column::Bool { vals, valid } => {
-                let mut map = [u32::MAX; 3];
-                for pos in 0..n {
-                    let idx = mapped_row(seq_rows, pos as u32);
-                    let bucket = if !valid.is_valid(idx) {
-                        0
-                    } else if vals[idx] {
-                        2
+        fn sort_part_by_col(part: &mut [u32], col: &Column, desc: bool, seq_rows: Option<&[u32]>) {
+            match col {
+                Column::Nulls { .. } => {}
+                Column::Int { vals, valid } | Column::Time { vals, valid }
+                    if valid.null_count() == 0 =>
+                {
+                    if desc {
+                        sort_indices_cmp(part, |a, b| {
+                            vals[mapped_row(seq_rows, b)].cmp(&vals[mapped_row(seq_rows, a)])
+                        });
                     } else {
-                        1
-                    };
-                    if map[bucket] == u32::MAX {
-                        map[bucket] = counts.len() as u32;
+                        sort_indices_cmp(part, |a, b| {
+                            vals[mapped_row(seq_rows, a)].cmp(&vals[mapped_row(seq_rows, b)])
+                        });
                     }
-                    assign(map[bucket], &mut counts);
                 }
-            }
-            Column::Dict {
-                values,
-                codes,
-                valid,
-            } => {
-                let mut map = vec![u32::MAX; values.len() + 1];
-                let null_bucket = values.len();
-                for pos in 0..n {
-                    let idx = mapped_row(seq_rows, pos as u32);
-                    let bucket = if valid.is_valid(idx) {
-                        codes[idx] as usize
+                Column::Float { vals, valid } if valid.null_count() == 0 => {
+                    if desc {
+                        sort_indices_cmp(part, |a, b| {
+                            cmp_f64_sort(
+                                vals[mapped_row(seq_rows, b)],
+                                vals[mapped_row(seq_rows, a)],
+                            )
+                        });
                     } else {
-                        null_bucket
-                    };
-                    if map[bucket] == u32::MAX {
-                        map[bucket] = counts.len() as u32;
+                        sort_indices_cmp(part, |a, b| {
+                            cmp_f64_sort(
+                                vals[mapped_row(seq_rows, a)],
+                                vals[mapped_row(seq_rows, b)],
+                            )
+                        });
                     }
-                    assign(map[bucket], &mut counts);
                 }
-            }
-            col @ Column::Text { valid, .. } if valid.null_count() == 0 => {
-                let mut slot_of: FxHashMap<&str, u32> =
-                    FxHashMap::with_capacity_and_hasher(map_hint, Default::default());
-                for pos in 0..n {
-                    let r = mapped_row(seq_rows, pos as u32);
-                    let next = slot_of.len() as u32;
-                    let slot = *slot_of.entry(col.text_at(r).unwrap_or("")).or_insert(next);
-                    assign(slot, &mut counts);
+                Column::Dict {
+                    values,
+                    codes,
+                    valid,
+                } if valid.null_count() == 0 => {
+                    let mut order: Vec<u32> = (0..values.len() as u32).collect();
+                    order.sort_unstable_by(|&a, &b| values[a as usize].cmp(&values[b as usize]));
+                    let mut rank = vec![0u32; values.len()];
+                    for (r, &code) in order.iter().enumerate() {
+                        rank[code as usize] = r as u32;
+                    }
+                    if desc {
+                        sort_indices_cmp(part, |a, b| {
+                            rank[codes[mapped_row(seq_rows, b)] as usize]
+                                .cmp(&rank[codes[mapped_row(seq_rows, a)] as usize])
+                        });
+                    } else {
+                        sort_indices_cmp(part, |a, b| {
+                            rank[codes[mapped_row(seq_rows, a)] as usize]
+                                .cmp(&rank[codes[mapped_row(seq_rows, b)] as usize])
+                        });
+                    }
                 }
-            }
-            col => {
-                let mut slot_of: FxHashMap<Cell, u32> =
-                    FxHashMap::with_capacity_and_hasher(map_hint, Default::default());
-                for pos in 0..n {
-                    let r = mapped_row(seq_rows, pos as u32);
-                    let next = slot_of.len() as u32;
-                    let slot = *slot_of.entry(col.get(r)).or_insert(next);
-                    assign(slot, &mut counts);
+                Column::Text { valid, .. } if valid.null_count() == 0 => {
+                    if desc {
+                        sort_indices_cmp(part, |a, b| {
+                            col.text_at(mapped_row(seq_rows, b))
+                                .cmp(&col.text_at(mapped_row(seq_rows, a)))
+                        });
+                    } else {
+                        sort_indices_cmp(part, |a, b| {
+                            col.text_at(mapped_row(seq_rows, a))
+                                .cmp(&col.text_at(mapped_row(seq_rows, b)))
+                        });
+                    }
+                }
+                Column::Cells(cells) => {
+                    #[inline(always)]
+                    fn cmp_cell_fast(a: &Cell, b: &Cell) -> std::cmp::Ordering {
+                        match (a.text(), b.text()) {
+                            (Some(sa), Some(sb)) => sa.cmp(sb),
+                            _ => super::eval::cmp_sort(a, b),
+                        }
+                    }
+                    match (seq_rows, desc) {
+                        (None, false) => sort_indices_cmp(part, |a, b| {
+                            cmp_cell_fast(&cells[a as usize], &cells[b as usize])
+                        }),
+                        (None, true) => sort_indices_cmp(part, |a, b| {
+                            cmp_cell_fast(&cells[b as usize], &cells[a as usize])
+                        }),
+                        (Some(sr), false) => sort_indices_cmp(part, |a, b| {
+                            cmp_cell_fast(
+                                &cells[sr[a as usize] as usize],
+                                &cells[sr[b as usize] as usize],
+                            )
+                        }),
+                        (Some(sr), true) => sort_indices_cmp(part, |a, b| {
+                            cmp_cell_fast(
+                                &cells[sr[b as usize] as usize],
+                                &cells[sr[a as usize] as usize],
+                            )
+                        }),
+                    }
+                }
+                _ => {
+                    if desc {
+                        sort_indices_cmp(part, |a, b| {
+                            cmp_col_rows(col, mapped_row(seq_rows, b), mapped_row(seq_rows, a))
+                        });
+                    } else {
+                        sort_indices_cmp(part, |a, b| {
+                            cmp_col_rows(col, mapped_row(seq_rows, a), mapped_row(seq_rows, b))
+                        });
+                    }
                 }
             }
         }
-    } else if by_cols
-        .iter()
-        .all(|&c| matches!(&cols[c], Column::Cells(_)))
-    {
-        let mut slot_of: FxHashMap<smallvec::SmallVec<[&Cell; 2]>, u32> =
-            FxHashMap::with_capacity_and_hasher(map_hint, Default::default());
-        for pos in 0..n {
-            let idx = mapped_row(seq_rows, pos as u32);
-            let key: smallvec::SmallVec<[&Cell; 2]> = by_cols
+
+        fn sort_part(
+            part: &mut [u32],
+            cols: &[Column],
+            order_cols: &[(usize, bool)],
+            seq_rows: Option<&[u32]>,
+        ) {
+            if part.len() <= 1 || order_cols.is_empty() {
+                return;
+            }
+            if let [(c, desc)] = *order_cols {
+                sort_part_by_col(part, &cols[c], desc, seq_rows);
+                return;
+            }
+            // Stable, like the row sort.
+            part.sort_by(|&a, &b| {
+                let ra = mapped_row(seq_rows, a);
+                let rb = mapped_row(seq_rows, b);
+                for &(c, desc) in order_cols {
+                    let ord = cmp_col_rows(&cols[c], ra, rb);
+                    let ord = if desc { ord.reverse() } else { ord };
+                    if ord != std::cmp::Ordering::Equal {
+                        return ord;
+                    }
+                }
+                std::cmp::Ordering::Equal
+            });
+        }
+
+        fn partition_into(
+            cols: &[Column],
+            by_cols: &[usize],
+            seq_rows: Option<&[u32]>,
+            n: usize,
+            bounds: &mut Vec<u32>,
+            flat: &mut Vec<u32>,
+        ) {
+            if by_cols.is_empty() {
+                flat.extend(0..n as u32);
+                bounds.extend([0, n as u32]);
+                return;
+            }
+            if n == 0 {
+                bounds.push(0);
+                return;
+            }
+            if let [c] = *by_cols
+                && matches!(&cols[c], Column::Nulls { .. })
+            {
+                flat.extend(0..n as u32);
+                bounds.extend([0, n as u32]);
+                return;
+            }
+
+            let mut slots: Vec<u32> = Vec::with_capacity(n);
+            let mut counts: Vec<u32> = Vec::new();
+            let mut assign = |slot: u32, counts: &mut Vec<u32>| {
+                if slot as usize == counts.len() {
+                    counts.push(0);
+                }
+                counts[slot as usize] += 1;
+                slots.push(slot);
+            };
+            let map_hint = (n / 8).clamp(16, 4096);
+
+            if let [c] = *by_cols {
+                match &cols[c] {
+                    Column::Cells(cells) => {
+                        if cells.iter().all(|c| c.text().is_some()) {
+                            let mut slot_of: FxHashMap<&str, u32> =
+                                FxHashMap::with_capacity_and_hasher(map_hint, Default::default());
+                            for pos in 0..n {
+                                let r = mapped_row(seq_rows, pos as u32);
+                                let next = slot_of.len() as u32;
+                                let slot = *slot_of.entry(cells[r].text().unwrap()).or_insert(next);
+                                assign(slot, &mut counts);
+                            }
+                        } else {
+                            let mut slot_of: FxHashMap<&Cell, u32> =
+                                FxHashMap::with_capacity_and_hasher(map_hint, Default::default());
+                            for pos in 0..n {
+                                let r = mapped_row(seq_rows, pos as u32);
+                                let next = slot_of.len() as u32;
+                                let slot = *slot_of.entry(&cells[r]).or_insert(next);
+                                assign(slot, &mut counts);
+                            }
+                        }
+                    }
+                    Column::Int { vals, valid } | Column::Time { vals, valid } => {
+                        if valid.null_count() == 0 {
+                            let mut slot_of: FxHashMap<i64, u32> =
+                                FxHashMap::with_capacity_and_hasher(map_hint, Default::default());
+                            for pos in 0..n {
+                                let r = mapped_row(seq_rows, pos as u32);
+                                let next = slot_of.len() as u32;
+                                let slot = *slot_of.entry(vals[r]).or_insert(next);
+                                assign(slot, &mut counts);
+                            }
+                        } else {
+                            let mut slot_of: FxHashMap<Option<i64>, u32> =
+                                FxHashMap::with_capacity_and_hasher(map_hint, Default::default());
+                            for pos in 0..n {
+                                let idx = mapped_row(seq_rows, pos as u32);
+                                let key = valid.is_valid(idx).then_some(vals[idx]);
+                                let next = slot_of.len() as u32;
+                                let slot = *slot_of.entry(key).or_insert(next);
+                                assign(slot, &mut counts);
+                            }
+                        }
+                    }
+                    Column::Bool { vals, valid } => {
+                        let mut map = [u32::MAX; 3];
+                        for pos in 0..n {
+                            let idx = mapped_row(seq_rows, pos as u32);
+                            let bucket = if !valid.is_valid(idx) {
+                                0
+                            } else if vals[idx] {
+                                2
+                            } else {
+                                1
+                            };
+                            if map[bucket] == u32::MAX {
+                                map[bucket] = counts.len() as u32;
+                            }
+                            assign(map[bucket], &mut counts);
+                        }
+                    }
+                    Column::Dict {
+                        values,
+                        codes,
+                        valid,
+                    } => {
+                        let mut map = vec![u32::MAX; values.len() + 1];
+                        let null_bucket = values.len();
+                        for pos in 0..n {
+                            let idx = mapped_row(seq_rows, pos as u32);
+                            let bucket = if valid.is_valid(idx) {
+                                codes[idx] as usize
+                            } else {
+                                null_bucket
+                            };
+                            if map[bucket] == u32::MAX {
+                                map[bucket] = counts.len() as u32;
+                            }
+                            assign(map[bucket], &mut counts);
+                        }
+                    }
+                    col @ Column::Text { valid, .. } if valid.null_count() == 0 => {
+                        let mut slot_of: FxHashMap<&str, u32> =
+                            FxHashMap::with_capacity_and_hasher(map_hint, Default::default());
+                        for pos in 0..n {
+                            let r = mapped_row(seq_rows, pos as u32);
+                            let next = slot_of.len() as u32;
+                            let slot = *slot_of.entry(col.text_at(r).unwrap_or("")).or_insert(next);
+                            assign(slot, &mut counts);
+                        }
+                    }
+                    col => {
+                        let mut slot_of: FxHashMap<Cell, u32> =
+                            FxHashMap::with_capacity_and_hasher(map_hint, Default::default());
+                        for pos in 0..n {
+                            let r = mapped_row(seq_rows, pos as u32);
+                            let next = slot_of.len() as u32;
+                            let slot = *slot_of.entry(col.get(r)).or_insert(next);
+                            assign(slot, &mut counts);
+                        }
+                    }
+                }
+            } else if by_cols
                 .iter()
-                .map(|&c| match &cols[c] {
-                    Column::Cells(cv) => &cv[idx],
-                    _ => unreachable!(),
-                })
-                .collect();
-            let next = slot_of.len() as u32;
-            let slot = *slot_of.entry(key).or_insert(next);
-            assign(slot, &mut counts);
-        }
-    } else {
-        let mut slot_of: FxHashMap<smallvec::SmallVec<[Cell; 2]>, u32> =
-            FxHashMap::with_capacity_and_hasher(map_hint, Default::default());
-        for pos in 0..n {
-            let idx = mapped_row(seq_rows, pos as u32);
-            let key: smallvec::SmallVec<[Cell; 2]> =
-                by_cols.iter().map(|&c| cols[c].get(idx)).collect();
-            let next = slot_of.len() as u32;
-            let slot = *slot_of.entry(key).or_insert(next);
-            assign(slot, &mut counts);
-        }
-    }
+                .all(|&c| matches!(&cols[c], Column::Cells(_)))
+            {
+                let mut slot_of: FxHashMap<smallvec::SmallVec<[&Cell; 2]>, u32> =
+                    FxHashMap::with_capacity_and_hasher(map_hint, Default::default());
+                for pos in 0..n {
+                    let idx = mapped_row(seq_rows, pos as u32);
+                    let key: smallvec::SmallVec<[&Cell; 2]> = by_cols
+                        .iter()
+                        .map(|&c| match &cols[c] {
+                            Column::Cells(cv) => &cv[idx],
+                            _ => unreachable!(),
+                        })
+                        .collect();
+                    let next = slot_of.len() as u32;
+                    let slot = *slot_of.entry(key).or_insert(next);
+                    assign(slot, &mut counts);
+                }
+            } else {
+                let mut slot_of: FxHashMap<smallvec::SmallVec<[Cell; 2]>, u32> =
+                    FxHashMap::with_capacity_and_hasher(map_hint, Default::default());
+                for pos in 0..n {
+                    let idx = mapped_row(seq_rows, pos as u32);
+                    let key: smallvec::SmallVec<[Cell; 2]> =
+                        by_cols.iter().map(|&c| cols[c].get(idx)).collect();
+                    let next = slot_of.len() as u32;
+                    let slot = *slot_of.entry(key).or_insert(next);
+                    assign(slot, &mut counts);
+                }
+            }
 
-    bounds.reserve(counts.len() + 1);
-    let mut acc = 0u32;
-    for &c in &counts {
-        bounds.push(acc);
-        acc += c;
-    }
-    bounds.push(acc);
-    let mut next_at: Vec<u32> = bounds[..counts.len()].to_vec();
-    flat.resize(n, 0);
-    for (pos, &slot) in slots.iter().enumerate() {
-        let at = &mut next_at[slot as usize];
-        flat[*at as usize] = pos as u32;
-        *at += 1;
-    }
-}
+            bounds.reserve(counts.len() + 1);
+            let mut acc = 0u32;
+            for &c in &counts {
+                bounds.push(acc);
+                acc += c;
+            }
+            bounds.push(acc);
+            let mut next_at: Vec<u32> = bounds[..counts.len()].to_vec();
+            flat.resize(n, 0);
+            for (pos, &slot) in slots.iter().enumerate() {
+                let at = &mut next_at[slot as usize];
+                flat[*at as usize] = pos as u32;
+                *at += 1;
+            }
+        }
 
         let batch = self.try_filter_project_batch(&base_q, bindings, now)?;
         let mut n = batch.n();
@@ -1655,7 +1689,14 @@ fn partition_into(
 
             let mut bounds: Vec<u32> = Vec::new();
             let mut flat: Vec<u32> = Vec::with_capacity(n);
-            partition_into(&cols, &by_cols, seq_rows.as_deref(), n, &mut bounds, &mut flat);
+            partition_into(
+                &cols,
+                &by_cols,
+                seq_rows.as_deref(),
+                n,
+                &mut bounds,
+                &mut flat,
+            );
 
             let has_order = !order_cols.is_empty();
             let win_col = if matches!(func, WindowFunction::RowNumber)
@@ -1817,14 +1858,18 @@ fn partition_into(
                     if let Some(wi) = win_names.iter().position(|w| *w == leaf) {
                         Some(PfSrc::Win(wi))
                     } else {
-                        base.iter().position(|b| b.leaf() == Some(leaf)).map(PfSrc::Base)
+                        base.iter()
+                            .position(|b| b.leaf() == Some(leaf))
+                            .map(PfSrc::Base)
                     }
                 })
                 .collect::<Option<_>>()?;
             let pf_shape = Row::shape_of(&pf_uniq);
             let mut scratch = crate::store::acquire_row();
-            let mut slots: Vec<super::eval::PredSlots<'_>> =
-                post_filters.iter().map(|p| super::eval::PredSlots::new(p)).collect();
+            let mut slots: Vec<super::eval::PredSlots<'_>> = post_filters
+                .iter()
+                .map(|p| super::eval::PredSlots::new(p))
+                .collect();
             let mut keep: Vec<u32> = Vec::with_capacity(n);
             for pos in 0..n {
                 let raw_pos = mapped_row(seq_rows.as_deref(), pos as u32);
@@ -2084,7 +2129,16 @@ fn partition_into(
                     }
                     let mut entries: Vec<(Cell, f64)> = map
                         .into_iter()
-                        .map(|(k, (s, cnt))| (k, if cnt == 0 { 0.0 } else { s.value() / cnt as f64 }))
+                        .map(|(k, (s, cnt))| {
+                            (
+                                k,
+                                if cnt == 0 {
+                                    0.0
+                                } else {
+                                    s.value() / cnt as f64
+                                },
+                            )
+                        })
                         .collect();
                     entries.sort_unstable_by(|(a, _), (b, _)| super::eval::cmp_sort(a, b));
                     let mut kcol_out = Column::with_capacity(entries.len());
@@ -2267,8 +2321,8 @@ fn partition_into(
                 }
                 OutCol::Base(c) => {
                     base_rem[c] -= 1;
-                    let moved = (base_rem[c] == 0)
-                        .then(|| std::mem::replace(&mut cols[c], Column::new()));
+                    let moved =
+                        (base_rem[c] == 0).then(|| std::mem::replace(&mut cols[c], Column::new()));
                     match (moved, seq_rows.as_deref()) {
                         (Some(col), Some(seq)) => out_cols.push(col.gather_unique_owned(seq)),
                         (Some(col), None) => out_cols.push(col),
@@ -2285,7 +2339,9 @@ fn partition_into(
         };
         finish_batch(&mut result, skip_n, Some(take));
         if unprojected && result.n() == 0 {
-            return Some(RecordBatch::empty(Arc::<[String]>::from(Vec::<String>::new())));
+            return Some(RecordBatch::empty(Arc::<[String]>::from(
+                Vec::<String>::new(),
+            )));
         }
         Some(result)
     }
@@ -2354,7 +2410,9 @@ fn partition_into(
                         without.push(f.leaf()?);
                     }
                 }
-                Step::Sort { field, desc } if !windows.is_empty() && skip_n == 0 && take.is_none() => {
+                Step::Sort { field, desc }
+                    if !windows.is_empty() && skip_n == 0 && take.is_none() =>
+                {
                     sorts.push((field, *desc));
                 }
                 Step::Skip { n } if !windows.is_empty() && take.is_none() => {
@@ -2369,7 +2427,9 @@ fn partition_into(
         }
         let by_id = self.store.by_id.get(name)?;
         if by_id.len() != col_rows.len()
-            || col_rows.iter().any(|r| r.get("id").and_then(Cell::text).is_none())
+            || col_rows
+                .iter()
+                .any(|r| r.get("id").and_then(Cell::text).is_none())
         {
             return None;
         }
@@ -2946,8 +3006,7 @@ fn partition_into(
                                 } => {
                                     let null_bucket = values.len();
                                     let mut seen = vec![false; values.len() + 1];
-                                    let mut bests: Vec<Option<Cell>> =
-                                        vec![None; values.len() + 1];
+                                    let mut bests: Vec<Option<Cell>> = vec![None; values.len() + 1];
                                     for i in 0..codes.len() {
                                         let b = if valid.is_valid(i) {
                                             codes[i] as usize
@@ -3027,9 +3086,8 @@ fn partition_into(
                             if within_quota {
                                 let mut entries: Vec<(Cell, Option<Cell>)> =
                                     map.into_iter().collect();
-                                entries.sort_unstable_by(|(a, _), (b, _)| {
-                                    super::eval::cmp_sort(a, b)
-                                });
+                                entries
+                                    .sort_unstable_by(|(a, _), (b, _)| super::eval::cmp_sort(a, b));
                                 return Ok(Some(super::agg::pair_entries_to_rows(
                                     &bk,
                                     &fk,
@@ -3187,8 +3245,8 @@ fn partition_into(
                                             } else {
                                                 Cell::Null
                                             };
-                                            state_bytes = state_bytes
-                                                .saturating_add(key_cost(&kcell) + 64);
+                                            state_bytes =
+                                                state_bytes.saturating_add(key_cost(&kcell) + 64);
                                             if state_bytes > max_bytes {
                                                 within_quota = false;
                                                 break;
@@ -3202,14 +3260,13 @@ fn partition_into(
                                             if let Some(acc) = map.get_mut(kref) {
                                                 acc.add_cell(Some(&v));
                                             } else {
-                                                state_bytes = state_bytes
-                                                    .saturating_add(key_cost(kref) + 64);
+                                                state_bytes =
+                                                    state_bytes.saturating_add(key_cost(kref) + 64);
                                                 if state_bytes > max_bytes {
                                                     within_quota = false;
                                                     break;
                                                 }
-                                                let mut acc =
-                                                    crate::exact_sum::ExactSum::default();
+                                                let mut acc = crate::exact_sum::ExactSum::default();
                                                 acc.add_cell(Some(&v));
                                                 map.insert(kref.clone_for_borrow(), acc);
                                             }
@@ -3222,14 +3279,13 @@ fn partition_into(
                                             if let Some(acc) = map.get_mut(&k) {
                                                 acc.add_cell(Some(&v));
                                             } else {
-                                                state_bytes = state_bytes
-                                                    .saturating_add(key_cost(&k) + 64);
+                                                state_bytes =
+                                                    state_bytes.saturating_add(key_cost(&k) + 64);
                                                 if state_bytes > max_bytes {
                                                     within_quota = false;
                                                     break;
                                                 }
-                                                let mut acc =
-                                                    crate::exact_sum::ExactSum::default();
+                                                let mut acc = crate::exact_sum::ExactSum::default();
                                                 acc.add_cell(Some(&v));
                                                 map.insert(k, acc);
                                             }
@@ -3243,15 +3299,12 @@ fn partition_into(
                                     let mut part: FxHashMap<Cell, crate::exact_sum::ExactSum> =
                                         FxHashMap::default();
                                     if let Column::Cells(kcells) = kcol {
-                                        for (i, kref) in
-                                            kcells[start..end].iter().enumerate()
-                                        {
+                                        for (i, kref) in kcells[start..end].iter().enumerate() {
                                             let v = vcol.get(start + i);
                                             if let Some(acc) = part.get_mut(kref) {
                                                 acc.add_cell(Some(&v));
                                             } else {
-                                                let mut acc =
-                                                    crate::exact_sum::ExactSum::default();
+                                                let mut acc = crate::exact_sum::ExactSum::default();
                                                 acc.add_cell(Some(&v));
                                                 part.insert(kref.clone_for_borrow(), acc);
                                             }
@@ -3267,8 +3320,8 @@ fn partition_into(
                                         match map.get_mut(&k) {
                                             Some(acc) => acc.merge(v),
                                             None => {
-                                                state_bytes = state_bytes
-                                                    .saturating_add(key_cost(&k) + 64);
+                                                state_bytes =
+                                                    state_bytes.saturating_add(key_cost(&k) + 64);
                                                 if state_bytes > max_bytes {
                                                     within_quota = false;
                                                     break 'sum_chunks;
@@ -3294,10 +3347,11 @@ fn partition_into(
                                     } => {
                                         let null_bucket = values.len();
                                         let mut seen = vec![false; values.len() + 1];
-                                        let mut accs = vec![
-                                            (crate::exact_sum::ExactSum::default(), 0usize);
-                                            values.len() + 1
-                                        ];
+                                        let mut accs =
+                                            vec![
+                                                (crate::exact_sum::ExactSum::default(), 0usize);
+                                                values.len() + 1
+                                            ];
                                         for i in 0..codes.len() {
                                             let b = if valid.is_valid(i) {
                                                 codes[i] as usize
@@ -3319,8 +3373,8 @@ fn partition_into(
                                             } else {
                                                 Cell::Null
                                             };
-                                            state_bytes = state_bytes
-                                                .saturating_add(key_cost(&kcell) + 64);
+                                            state_bytes =
+                                                state_bytes.saturating_add(key_cost(&kcell) + 64);
                                             if state_bytes > max_bytes {
                                                 within_quota = false;
                                                 break;
@@ -3337,16 +3391,14 @@ fn partition_into(
                                                     acc.1 += 1;
                                                 }
                                             } else {
-                                                state_bytes = state_bytes
-                                                    .saturating_add(key_cost(kref) + 64);
+                                                state_bytes =
+                                                    state_bytes.saturating_add(key_cost(kref) + 64);
                                                 if state_bytes > max_bytes {
                                                     within_quota = false;
                                                     break;
                                                 }
-                                                let mut acc = (
-                                                    crate::exact_sum::ExactSum::default(),
-                                                    0usize,
-                                                );
+                                                let mut acc =
+                                                    (crate::exact_sum::ExactSum::default(), 0usize);
                                                 if let Some(v) = vf_opt {
                                                     acc.0.add_f64(v);
                                                     acc.1 = 1;
@@ -3365,16 +3417,14 @@ fn partition_into(
                                                     acc.1 += 1;
                                                 }
                                             } else {
-                                                state_bytes = state_bytes
-                                                    .saturating_add(key_cost(&k) + 64);
+                                                state_bytes =
+                                                    state_bytes.saturating_add(key_cost(&k) + 64);
                                                 if state_bytes > max_bytes {
                                                     within_quota = false;
                                                     break;
                                                 }
-                                                let mut acc = (
-                                                    crate::exact_sum::ExactSum::default(),
-                                                    0usize,
-                                                );
+                                                let mut acc =
+                                                    (crate::exact_sum::ExactSum::default(), 0usize);
                                                 if let Some(v) = vf_opt {
                                                     acc.0.add_f64(v);
                                                     acc.1 = 1;
@@ -3393,9 +3443,7 @@ fn partition_into(
                                         (crate::exact_sum::ExactSum, usize),
                                     > = FxHashMap::default();
                                     if let Column::Cells(kcells) = kcol {
-                                        for (i, kref) in
-                                            kcells[start..end].iter().enumerate()
-                                        {
+                                        for (i, kref) in kcells[start..end].iter().enumerate() {
                                             let vf_opt = vcol.get(start + i).as_f64();
                                             if let Some(acc) = part.get_mut(kref) {
                                                 if let Some(v) = vf_opt {
@@ -3403,10 +3451,8 @@ fn partition_into(
                                                     acc.1 += 1;
                                                 }
                                             } else {
-                                                let mut acc = (
-                                                    crate::exact_sum::ExactSum::default(),
-                                                    0usize,
-                                                );
+                                                let mut acc =
+                                                    (crate::exact_sum::ExactSum::default(), 0usize);
                                                 if let Some(v) = vf_opt {
                                                     acc.0.add_f64(v);
                                                     acc.1 = 1;
@@ -3432,8 +3478,8 @@ fn partition_into(
                                                 acc.1 += v.1;
                                             }
                                             None => {
-                                                state_bytes = state_bytes
-                                                    .saturating_add(key_cost(&k) + 64);
+                                                state_bytes =
+                                                    state_bytes.saturating_add(key_cost(&k) + 64);
                                                 if state_bytes > max_bytes {
                                                     within_quota = false;
                                                     break 'chunks;
@@ -3621,10 +3667,20 @@ fn partition_into(
                 } else if let Some(idxs) = self.mirror_select(name, pred, now) {
                     (JoinLeftSource::Idxs(idxs), false)
                 } else {
-                    (JoinLeftSource::Scan { len: col_rows.len() }, true)
+                    (
+                        JoinLeftSource::Scan {
+                            len: col_rows.len(),
+                        },
+                        true,
+                    )
                 }
             } else {
-                (JoinLeftSource::Scan { len: col_rows.len() }, false)
+                (
+                    JoinLeftSource::Scan {
+                        len: col_rows.len(),
+                    },
+                    false,
+                )
             }
         };
 
@@ -3637,9 +3693,7 @@ fn partition_into(
         } else {
             raw_left_len
         };
-        if !need_filter
-            && let Some(mirror) = self.get_or_build_mirror(name)
-        {
+        if !need_filter && let Some(mirror) = self.get_or_build_mirror(name) {
             let prefix_idxs: Option<Vec<usize>> = match (&source, max_needed) {
                 (JoinLeftSource::Scan { len }, Some(lim)) if lim < *len && lim <= 4096 => {
                     Some((0..lim).collect())
@@ -3664,7 +3718,9 @@ fn partition_into(
             && self.store.orders_user_id.len() == raw_left_len
             && self.store.orders_total.len() == raw_left_len
             && self.store.orders_total_tag.len() == raw_left_len
-            && names.iter().all(|f| matches!(f.as_str(), "id" | "user_id" | "total"))
+            && names
+                .iter()
+                .all(|f| matches!(f.as_str(), "id" | "user_id" | "total"))
             && (!names.iter().any(|f| f == "id")
                 || self.store.orders_id.iter().all(|s| !s.is_empty()))
             && (!names.iter().any(|f| f == "user_id")
@@ -3676,7 +3732,11 @@ fn partition_into(
             for f in &names {
                 match f.as_str() {
                     "id" => cols.push(Column::Cells(
-                        self.store.orders_id.iter().map(Cell::from_arc_str).collect(),
+                        self.store
+                            .orders_id
+                            .iter()
+                            .map(Cell::from_arc_str)
+                            .collect(),
                     )),
                     "user_id" => cols.push(Column::Cells(
                         self.store
@@ -3696,11 +3756,19 @@ fn partition_into(
         }
 
         let mut pending_group = None;
-        if name == "docs" && !need_filter && left_len >= 32_768
-            && names.as_slice() == ["id", "title"] && skip_n == 0
+        if name == "docs"
+            && !need_filter
+            && left_len >= 32_768
+            && names.as_slice() == ["id", "title"]
+            && skip_n == 0
             && explicit_take == Some(None)
-            && !self.store.is_disk_backed(name) && !self.store.has_deferred_doc_ops()
-            && let Some(crate::ast::Pred::Cmp { field, op: crate::ast::CmpOp::Eq, .. }) = filter
+            && !self.store.is_disk_backed(name)
+            && !self.store.has_deferred_doc_ops()
+            && let Some(crate::ast::Pred::Cmp {
+                field,
+                op: crate::ast::CmpOp::Eq,
+                ..
+            }) = filter
             && field.leaf() == Some("wing")
             && let JoinLeftSource::Idxs(indices) = &source
             && let Some((codes, _)) = self.store.docs_wing.as_indices()
@@ -3708,8 +3776,12 @@ fn partition_into(
             && let Some(&code) = indices.first().and_then(|&i| codes.get(i))
         {
             let epoch = self.store.collections.epoch();
-            let cache = self.docs_projection.read().unwrap_or_else(|e| e.into_inner());
-            if let Some(group) = cache.as_ref()
+            let cache = self
+                .docs_projection
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(group) = cache
+                .as_ref()
                 .filter(|m| m.epoch == epoch)
                 .and_then(|m| m.groups.get(&code))
                 .filter(|g| g.positions == *indices)
@@ -3719,19 +3791,28 @@ fn partition_into(
             pending_group = Some((epoch, code));
         }
 
-        if name == "docs" && !need_filter && (4096..32_768).contains(&left_len)
+        if name == "docs"
+            && !need_filter
+            && (4096..32_768).contains(&left_len)
             && names.as_slice() == ["id", "title"]
             && let JoinLeftSource::Idxs(indices) = &source
         {
             let selected = &indices[..left_len];
             let project = |field: &str| {
                 let mut slot = crate::store::row::FieldSlot::new(field);
-                Column::project_text(selected.iter().map(|&i| col_rows.get(i).and_then(|row| slot.get(row))))
+                Column::project_text(
+                    selected
+                        .iter()
+                        .map(|&i| col_rows.get(i).and_then(|row| slot.get(row))),
+                )
             };
             let ids = project("id");
             let titles = project("title");
             if let (Some(ids), Some(titles)) = (ids, titles) {
-                let mut batch = RecordBatch { names: names_arc, cols: vec![ids, titles] };
+                let mut batch = RecordBatch {
+                    names: names_arc,
+                    cols: vec![ids, titles],
+                };
                 finish_batch(&mut batch, skip_n, explicit_take);
                 return Some(batch);
             }
@@ -3780,9 +3861,13 @@ fn partition_into(
                                     let mut ids = Column::tagged_text(capacity);
                                     let mut titles = Column::tagged_text(capacity);
                                     let packed = indices[c_start..c_end].iter().all(|&index| {
-                                        let Some(row) = col_rows.get(index) else { return false };
+                                        let Some(row) = col_rows.get(index) else {
+                                            return false;
+                                        };
                                         ids.push_tagged_text(first_slot.get(row)).is_some()
-                                            && titles.push_tagged_text(second_slot.get(row)).is_some()
+                                            && titles
+                                                .push_tagged_text(second_slot.get(row))
+                                                .is_some()
                                     });
                                     if packed {
                                         return RecordBatch {
@@ -3794,16 +3879,32 @@ fn partition_into(
                                 let mut first_cells = Vec::with_capacity(capacity);
                                 let mut second_cells = Vec::with_capacity(capacity);
                                 for &index in &indices[c_start..c_end] {
-                                    let Some(row) = col_rows.get(index) else { continue };
-                                    first_cells.push(first_slot.get(row).map(Cell::clone_for_borrow).unwrap_or(Cell::Null));
-                                    second_cells.push(second_slot.get(row).map(Cell::clone_for_borrow).unwrap_or(Cell::Null));
+                                    let Some(row) = col_rows.get(index) else {
+                                        continue;
+                                    };
+                                    first_cells.push(
+                                        first_slot
+                                            .get(row)
+                                            .map(Cell::clone_for_borrow)
+                                            .unwrap_or(Cell::Null),
+                                    );
+                                    second_cells.push(
+                                        second_slot
+                                            .get(row)
+                                            .map(Cell::clone_for_borrow)
+                                            .unwrap_or(Cell::Null),
+                                    );
                                 }
                                 return RecordBatch {
                                     names: names_arc_clone,
-                                    cols: vec![Column::Cells(first_cells), Column::Cells(second_cells)],
+                                    cols: vec![
+                                        Column::Cells(first_cells),
+                                        Column::Cells(second_cells),
+                                    ],
                                 };
                             }
-                            let mut local_batch = RecordBatch::with_capacity(names_arc_clone, capacity);
+                            let mut local_batch =
+                                RecordBatch::with_capacity(names_arc_clone, capacity);
                             let mut slots = filter.map(super::eval::PredSlots::new);
                             let mut proj_slots: Vec<crate::store::row::FieldSlot<'_>> = names_ref
                                 .iter()
@@ -3837,7 +3938,11 @@ fn partition_into(
                             handles.push(scope.spawn(build_chunk));
                         }
                     }
-                    handles.into_iter().map(|h| h.join().unwrap()).chain(caller_batch).collect()
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().unwrap())
+                        .chain(caller_batch)
+                        .collect()
                 });
                 let mut batch = RecordBatch::empty(names_arc);
                 let total_rows: usize = thread_batches.iter().map(|b| b.n()).sum();
@@ -3853,11 +3958,23 @@ fn partition_into(
                     && let JoinLeftSource::Idxs(positions) = source
                     && batch.n() == positions.len()
                 {
-                    let mut cache = self.docs_projection.write().unwrap_or_else(|e| e.into_inner());
+                    let mut cache = self
+                        .docs_projection
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner());
                     if cache.as_ref().is_none_or(|m| m.epoch != epoch) {
-                        *cache = Some(DocsProjection { epoch, groups: Default::default() });
+                        *cache = Some(DocsProjection {
+                            epoch,
+                            groups: Default::default(),
+                        });
                     }
-                    cache.as_mut().unwrap().groups.insert(code, WingGroup { positions, batch: batch.clone() });
+                    cache.as_mut().unwrap().groups.insert(
+                        code,
+                        WingGroup {
+                            positions,
+                            batch: batch.clone(),
+                        },
+                    );
                 }
                 finish_batch(&mut batch, skip_n, explicit_take);
                 return Some(batch);
@@ -3874,11 +3991,26 @@ fn partition_into(
             let mut first_col = Column::with_capacity(selected.len());
             let mut second_col = Column::with_capacity(selected.len());
             for &index in selected {
-                let Some(row) = col_rows.get(index) else { return None };
-                first_col.push(first_slot.get(row).map(Cell::clone_for_borrow).unwrap_or(Cell::Null));
-                second_col.push(second_slot.get(row).map(Cell::clone_for_borrow).unwrap_or(Cell::Null));
+                let Some(row) = col_rows.get(index) else {
+                    return None;
+                };
+                first_col.push(
+                    first_slot
+                        .get(row)
+                        .map(Cell::clone_for_borrow)
+                        .unwrap_or(Cell::Null),
+                );
+                second_col.push(
+                    second_slot
+                        .get(row)
+                        .map(Cell::clone_for_borrow)
+                        .unwrap_or(Cell::Null),
+                );
             }
-            let mut batch = RecordBatch { names: names_arc, cols: vec![first_col, second_col] };
+            let mut batch = RecordBatch {
+                names: names_arc,
+                cols: vec![first_col, second_col],
+            };
             finish_batch(&mut batch, 0, explicit_take);
             return Some(batch);
         }
@@ -4322,69 +4454,68 @@ fn partition_into(
                 let chunk_cap = max_needed.map_or(4096, |lim| lim.clamp(64, 4096));
                 let mut buffered: Vec<smallvec::SmallVec<[Cell; 8]>> =
                     Vec::with_capacity(chunk_cap);
-                let mut flush_chunk =
-                    |buf: &mut Vec<smallvec::SmallVec<[Cell; 8]>>,
-                     batch: &mut RecordBatch,
-                     rf_slots: &mut [crate::store::row::FieldSlot<'_>]|
-                     -> bool {
-                        let missing: Vec<&str> = buf
-                            .iter()
-                            .filter_map(|cells| cells[0].text())
-                            .filter(|k| !memo.contains_key(*k))
-                            .collect();
-                        if !missing.is_empty() {
-                            let fetched = match eng.get_many_projected_by_id(
-                                right_col,
-                                missing.iter().copied(),
-                                &right_refs,
-                            ) {
-                                Ok(m) => m,
-                                Err(_) => return false,
-                            };
-                            for k in missing {
-                                if !memo.contains_key(k) {
-                                    let val = fetched.get(k).map(|r| {
-                                        rf_slots
-                                            .iter_mut()
-                                            .map(|s| {
-                                                s.get(r)
-                                                    .map(Cell::clone_for_borrow)
-                                                    .unwrap_or(Cell::Null)
-                                            })
-                                            .collect()
-                                    });
-                                    memo.insert(k.to_string(), val);
-                                }
+                let mut flush_chunk = |buf: &mut Vec<smallvec::SmallVec<[Cell; 8]>>,
+                                       batch: &mut RecordBatch,
+                                       rf_slots: &mut [crate::store::row::FieldSlot<'_>]|
+                 -> bool {
+                    let missing: Vec<&str> = buf
+                        .iter()
+                        .filter_map(|cells| cells[0].text())
+                        .filter(|k| !memo.contains_key(*k))
+                        .collect();
+                    if !missing.is_empty() {
+                        let fetched = match eng.get_many_projected_by_id(
+                            right_col,
+                            missing.iter().copied(),
+                            &right_refs,
+                        ) {
+                            Ok(m) => m,
+                            Err(_) => return false,
+                        };
+                        for k in missing {
+                            if !memo.contains_key(k) {
+                                let val = fetched.get(k).map(|r| {
+                                    rf_slots
+                                        .iter_mut()
+                                        .map(|s| {
+                                            s.get(r)
+                                                .map(Cell::clone_for_borrow)
+                                                .unwrap_or(Cell::Null)
+                                        })
+                                        .collect()
+                                });
+                                memo.insert(k.to_string(), val);
                             }
                         }
-                        for mut cells in buf.drain(..) {
-                            let right_cells = cells[0]
-                                .text()
-                                .and_then(|k| memo.get(k).and_then(|v| v.as_deref()));
-                            if right_cells.is_none() && !left_join {
-                                continue;
-                            }
-                            for (col_i, slot) in slots.iter().enumerate() {
-                                let cell = match slot {
-                                    Ok(i) => {
-                                        if can_take_left {
-                                            std::mem::replace(&mut cells[*i], Cell::Null)
-                                        } else {
-                                            cells[*i].clone_for_borrow()
-                                        }
+                    }
+                    for mut cells in buf.drain(..) {
+                        let right_cells = cells[0]
+                            .text()
+                            .and_then(|k| memo.get(k).and_then(|v| v.as_deref()));
+                        if right_cells.is_none() && !left_join {
+                            continue;
+                        }
+                        for (col_i, slot) in slots.iter().enumerate() {
+                            let cell = match slot {
+                                Ok(i) => {
+                                    if can_take_left {
+                                        std::mem::replace(&mut cells[*i], Cell::Null)
+                                    } else {
+                                        cells[*i].clone_for_borrow()
                                     }
-                                    Err(idx) => right_cells
-                                        .and_then(|r| r.get(*idx).map(Cell::clone_for_borrow))
-                                        .unwrap_or(Cell::Null),
-                                };
-                                batch.cols[col_i].push(cell);
-                            }
-                            if max_needed.is_some_and(|lim| batch.n() >= lim) {
-                                break;
-                            }
+                                }
+                                Err(idx) => right_cells
+                                    .and_then(|r| r.get(*idx).map(Cell::clone_for_borrow))
+                                    .unwrap_or(Cell::Null),
+                            };
+                            batch.cols[col_i].push(cell);
                         }
-                        true
-                    };
+                        if max_needed.is_some_and(|lim| batch.n() >= lim) {
+                            break;
+                        }
+                    }
+                    true
+                };
                 let streamed = eng
                     .scan_cells(left_name, filter, &cols, now, |_, cells| {
                         buffered.push(cells.drain(..).collect());
@@ -4606,9 +4737,7 @@ fn partition_into(
                                 rf_slots
                                     .iter_mut()
                                     .map(|s| {
-                                        s.get(r)
-                                            .map(Cell::clone_for_borrow)
-                                            .unwrap_or(Cell::Null)
+                                        s.get(r).map(Cell::clone_for_borrow).unwrap_or(Cell::Null)
                                     })
                                     .collect()
                             }),
@@ -4710,8 +4839,7 @@ fn partition_into(
         };
 
         let use_parallel = left_len >= super::agg::PAR_AGG_MIN_ROWS
-            && max_needed
-                .is_none_or(|lim| lim >= 4096 || total_gt.is_some() || need_row_filter);
+            && max_needed.is_none_or(|lim| lim >= 4096 || total_gt.is_some() || need_row_filter);
 
         if use_parallel {
             let threads = std::thread::available_parallelism()
@@ -4758,8 +4886,7 @@ fn partition_into(
                                         _ => WorkerTotalCol::Cells(Vec::with_capacity(cap)),
                                     };
                                     let mut slots = filter.map(super::eval::PredSlots::new);
-                                    let mut total_slot =
-                                        crate::store::row::FieldSlot::new("total");
+                                    let mut total_slot = crate::store::row::FieldSlot::new("total");
                                     for pos in c_start..c_end {
                                         let idx = match source_ref {
                                             JoinLeftSource::Idxs(idxs) => idxs[pos],
@@ -5669,7 +5796,9 @@ fn partition_into(
                 let l_rows = self.store.collection(left_name);
                 let r_rows = self.store.collection(right_col);
                 if l_rows.is_empty() {
-                    return Some(RecordBatch::empty(Arc::<[String]>::from(Vec::<String>::new())));
+                    return Some(RecordBatch::empty(Arc::<[String]>::from(
+                        Vec::<String>::new(),
+                    )));
                 }
                 let ls = l_rows[0].shape_arc()?;
                 if !l_rows
@@ -5723,7 +5852,9 @@ fn partition_into(
             } else {
                 let l_rows = self.store.collection(left_name);
                 if l_rows.is_empty() {
-                    return Some(RecordBatch::empty(Arc::<[String]>::from(Vec::<String>::new())));
+                    return Some(RecordBatch::empty(Arc::<[String]>::from(
+                        Vec::<String>::new(),
+                    )));
                 }
                 let ls = l_rows[0].shape_arc()?;
                 if !l_rows
@@ -5867,10 +5998,7 @@ fn partition_into(
                                         cols.push(batch.cols[p].clone());
                                     }
                                 }
-                                None => cols.push(Column::Nulls {
-                                    n: row_n,
-                                    cap: 0,
-                                }),
+                                None => cols.push(Column::Nulls { n: row_n, cap: 0 }),
                             }
                         }
                         batch = RecordBatch {
@@ -5926,11 +6054,7 @@ fn partition_into(
                         if let Some(col_idx) = batch.names.iter().position(|n| n == &key_name) {
                             batch = batch.sort_by_col(col_idx, *desc, look_skip, eff_take);
                         } else {
-                            finish_batch(
-                                &mut batch,
-                                look_skip,
-                                Some(eff_take.map(|t| t as i64)),
-                            );
+                            finish_batch(&mut batch, look_skip, Some(eff_take.map(|t| t as i64)));
                         }
                         break;
                     }
@@ -5965,7 +6089,9 @@ fn partition_into(
 
         if !active_projection {
             if batch.is_empty() {
-                return Some(RecordBatch::empty(Arc::<[String]>::from(Vec::<String>::new())));
+                return Some(RecordBatch::empty(Arc::<[String]>::from(
+                    Vec::<String>::new(),
+                )));
             }
             let is_sorted_unique = batch
                 .names
@@ -6001,7 +6127,10 @@ pub(crate) fn order_total_cell(
         Some(0) => Cell::Int(totals[idx] as i64),
         Some(1) => Cell::Float(totals[idx]),
         _ => match rows.get(idx) {
-            Some(row) => slot.get(row).map(Cell::clone_for_borrow).unwrap_or(Cell::Null),
+            Some(row) => slot
+                .get(row)
+                .map(Cell::clone_for_borrow)
+                .unwrap_or(Cell::Null),
             None => Cell::Float(totals[idx]),
         },
     }
@@ -6041,11 +6170,7 @@ pub(crate) fn sort_positions_top_k(keys: &[Cell], desc: bool, top_k: Option<usiz
     if top_k == Some(0) {
         return Vec::new();
     }
-    let mut decorated: Vec<(&Cell, usize)> = keys
-        .iter()
-        .enumerate()
-        .map(|(i, k)| (k, i))
-        .collect();
+    let mut decorated: Vec<(&Cell, usize)> = keys.iter().enumerate().map(|(i, k)| (k, i)).collect();
     let cmp_keys = |a: &(&Cell, usize), b: &(&Cell, usize)| {
         let ord = cmp_sort(a.0, b.0);
         let ord = if desc { ord.reverse() } else { ord };
@@ -6225,7 +6350,9 @@ fn cmp_normalized_join_keys(a: &NormalizedJoinKey, b: &NormalizedJoinKey) -> std
     }
 }
 
-fn summarize_hot_keys(counts: impl Iterator<Item = (NormalizedJoinKey, usize)>) -> Vec<(String, usize)> {
+fn summarize_hot_keys(
+    counts: impl Iterator<Item = (NormalizedJoinKey, usize)>,
+) -> Vec<(String, usize)> {
     let mut hot: Vec<(String, usize)> = counts
         .filter(|(_, c)| *c > 1)
         .map(|(k, c)| (k.display_label(), c))
@@ -6345,7 +6472,9 @@ pub fn merge_join_sorted_rows(
     let mut prev_l_idx: Option<usize> = None;
     for (idx, row) in left.iter().enumerate() {
         if (idx & 63) == 0 && is_cancelled() {
-            return Err(Error::canceled("sort-merge join cancelled while scanning left keys"));
+            return Err(Error::canceled(
+                "sort-merge join cancelled while scanning left keys",
+            ));
         }
         let k = l_slot.get(row).and_then(normalize_join_key);
         if let (Some(pi), Some(cur)) = (prev_l_idx, k.as_ref())
@@ -6366,7 +6495,9 @@ pub fn merge_join_sorted_rows(
     let mut prev_r_idx: Option<usize> = None;
     for (idx, row) in right.iter().enumerate() {
         if (idx & 63) == 0 && is_cancelled() {
-            return Err(Error::canceled("sort-merge join cancelled while scanning right keys"));
+            return Err(Error::canceled(
+                "sort-merge join cancelled while scanning right keys",
+            ));
         }
         let k = r_slot.get(row).and_then(normalize_join_key);
         if let (Some(pi), Some(cur)) = (prev_r_idx, k.as_ref())
@@ -6393,7 +6524,9 @@ pub fn merge_join_sorted_rows(
     let mut ri = 0usize;
     while li < left.len() && ri < right.len() {
         if is_cancelled() {
-            return Err(Error::canceled("sort-merge join cancelled during merge phase"));
+            return Err(Error::canceled(
+                "sort-merge join cancelled during merge phase",
+            ));
         }
         let Some(ref lk) = l_keys[li] else {
             li += 1;
@@ -6501,7 +6634,9 @@ fn build_semi_anti_key_counts(
 
     for (r_idx, r_row) in right.iter().enumerate() {
         if (r_idx & 63) == 0 && is_cancelled() {
-            return Err(Error::canceled(format!("{op_label} cancelled during build phase")));
+            return Err(Error::canceled(format!(
+                "{op_label} cancelled during build phase"
+            )));
         }
         let Some(key) = r_slot.get(r_row).and_then(normalize_join_key) else {
             continue;
@@ -6653,13 +6788,25 @@ mod sort_positions_tests {
                     })
                     .collect();
                 for desc in [false, true] {
-                    for top_k in [None, Some(0), Some(1), Some(3), Some(n / 2 + 1), Some(n + 5)] {
+                    for top_k in [
+                        None,
+                        Some(0),
+                        Some(1),
+                        Some(3),
+                        Some(n / 2 + 1),
+                        Some(n + 5),
+                    ] {
                         let mut rows: Vec<Row> = keys
                             .iter()
                             .enumerate()
                             .map(|(i, k)| Row::from([("k", k.clone()), ("i", Cell::Int(i as i64))]))
                             .collect();
-                        super::super::eval::sort_rows_top_k(&mut rows, &Field::name("k"), desc, top_k);
+                        super::super::eval::sort_rows_top_k(
+                            &mut rows,
+                            &Field::name("k"),
+                            desc,
+                            top_k,
+                        );
                         let want: Vec<usize> = rows
                             .iter()
                             .map(|r| match r.get("i") {

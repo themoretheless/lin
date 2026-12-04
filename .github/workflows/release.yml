@@ -41,9 +41,11 @@ jobs:
           package-name: lin
 
       - name: Require workspace and binding crate versions match
+        env:
+          EXPECTED_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
-          expected="${{ inputs.version }}"
+          expected="${EXPECTED_VERSION}"
           metadata="$(cargo metadata --format-version 1 --no-deps --locked --manifest-path Cargo.toml)"
           for pkg in lin lin-derive lin-peer-worker; do
             got="$(jq -r --arg pkg "$pkg" '[.packages[] | select(.name == $pkg)][0].version // empty' <<<"$metadata")"
@@ -92,9 +94,10 @@ jobs:
       - name: Attach verified release artifacts
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.package.outputs.tag }}
         run: |
           set -euo pipefail
-          gh release upload "${{ steps.package.outputs.tag }}" \
+          gh release upload "${RELEASE_TAG}" \
             target/release-dist/*.tar.gz \
             target/release-dist/*.whl \
             target/release-dist/sbom.cdx.json \
@@ -114,10 +117,12 @@ jobs:
           fetch-depth: 0
 
       - name: Point release at this commit
+        env:
+          RELEASE_FROM_TAG: ${{ needs.release.outputs.tag }}
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout -B release "${GITHUB_SHA}"
           git push origin release --force
-          echo "release -> ${GITHUB_SHA} (from ${{ needs.release.outputs.tag }})"
+          echo "release -> ${GITHUB_SHA} (from ${RELEASE_FROM_TAG})"

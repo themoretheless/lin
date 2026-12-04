@@ -128,7 +128,9 @@ impl WasmVal {
             WasmVal::Null => JsonValue::Null,
             WasmVal::Bool(b) => JsonValue::Bool(*b),
             WasmVal::Int(n) => JsonValue::Number(JsonNumber::from(*n)),
-            WasmVal::Float(x) => JsonNumber::from_f64(*x).map_or(JsonValue::Null, JsonValue::Number),
+            WasmVal::Float(x) => {
+                JsonNumber::from_f64(*x).map_or(JsonValue::Null, JsonValue::Number)
+            }
             WasmVal::Text(s) => JsonValue::String(s.clone()),
         }
     }
@@ -341,7 +343,10 @@ pub enum PipeStep {
     Filter(Pred),
     Project(Vec<String>),
     Without(Vec<String>),
-    Sort { field: String, desc: bool },
+    Sort {
+        field: String,
+        desc: bool,
+    },
     Skip(usize),
     Take(usize),
     Agg {
@@ -701,9 +706,9 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, WasmError> {
                 }
                 let num_str = &src[start..i];
                 if is_float {
-                    let f = num_str.parse::<f64>().map_err(|e| {
-                        WasmError::Parse(format!("invalid float `{num_str}`: {e}"))
-                    })?;
+                    let f = num_str
+                        .parse::<f64>()
+                        .map_err(|e| WasmError::Parse(format!("invalid float `{num_str}`: {e}")))?;
                     out.push(Tok::Float(f));
                 } else {
                     let n = num_str.parse::<i64>().map_err(|e| {
@@ -809,9 +814,7 @@ impl Parser {
                 self.expect_tok(&Tok::Colon, "field declaration")?;
                 let tname = self.expect_ident("field type")?;
                 let col_ty = ColType::from_name(&tname).ok_or_else(|| {
-                    WasmError::Check(format!(
-                        "unknown column type `{tname}` for field `{fname}`"
-                    ))
+                    WasmError::Check(format!("unknown column type `{tname}` for field `{fname}`"))
                 })?;
                 fields.push((fname, col_ty));
                 if self.peek() == Some(&Tok::Comma) {
@@ -1201,9 +1204,10 @@ fn check_val_compat(field: &str, col_ty: ColType, val: &WasmVal) -> Result<(), W
 fn check_pred(pred: &Pred, fields: &BTreeMap<String, ColType>) -> Result<(), WasmError> {
     match pred {
         Pred::Cmp { field, op, val } => {
-            let col_ty = fields.get(field).copied().ok_or_else(|| {
-                WasmError::Check(format!("unknown field `{field}` in predicate"))
-            })?;
+            let col_ty = fields
+                .get(field)
+                .copied()
+                .ok_or_else(|| WasmError::Check(format!("unknown field `{field}` in predicate")))?;
             match op {
                 CmpOp::Has | CmpOp::HasCi | CmpOp::Contains => {
                     if !col_ty.is_textish() || !matches!(val, WasmVal::Text(_)) {
@@ -1214,8 +1218,8 @@ fn check_pred(pred: &Pred, fields: &BTreeMap<String, ColType>) -> Result<(), Was
                     }
                 }
                 CmpOp::Gt | CmpOp::Ge | CmpOp::Lt | CmpOp::Le => {
-                    let valid_numeric = col_ty.is_numeric()
-                        && matches!(val, WasmVal::Int(_) | WasmVal::Float(_));
+                    let valid_numeric =
+                        col_ty.is_numeric() && matches!(val, WasmVal::Int(_) | WasmVal::Float(_));
                     let valid_text = col_ty.is_textish() && matches!(val, WasmVal::Text(_));
                     if !(valid_numeric || valid_text) {
                         return Err(WasmError::Check(format!(
@@ -1339,6 +1343,33 @@ impl WasmDb {
 
     pub fn eval(&mut self, src: &str) -> Result<EvalEnvelope, WasmError> {
         let stmts = parse_program(src)?;
+        if stmts.iter().all(|s| matches!(s, StmtAst::Query(_))) {
+            let mut last_rows: Vec<WasmRow> = Vec::new();
+            let mut last_explain: Option<String> = None;
+            for stmt in &stmts {
+                let StmtAst::Query(q) = stmt else {
+                    unreachable!();
+                };
+                self.validate_and_run_query(q, &mut last_rows, &mut last_explain)?;
+            }
+            let json_rows = last_rows
+                .iter()
+                .map(|r| {
+                    let mut map = JsonMap::with_capacity(r.len());
+                    for (k, v) in r {
+                        map.insert(k.clone(), v.to_json());
+                    }
+                    JsonValue::Object(map)
+                })
+                .collect();
+            return Ok(EvalEnvelope {
+                ok: true,
+                r#gen: self.r#gen,
+                affected: 0,
+                rows: json_rows,
+                explain: last_explain,
+            });
+        }
         let mut staged = self.clone();
         let mut total_affected = 0usize;
         let mut last_rows: Vec<WasmRow> = Vec::new();
@@ -1600,85 +1631,7 @@ impl WasmDb {
                     last_explain = None;
                 }
                 StmtAst::Query(q) => {
-                    let schema = staged.catalog.get(&q.collection).cloned().ok_or_else(|| {
-                        WasmError::Check(format!("unknown collection `{}`", q.collection))
-                    })?;
-                    let mut scope_fields = schema.fields.clone();
-                    for step in &q.steps {
-                        match step {
-                            PipeStep::Filter(p) => check_pred(p, &scope_fields)?,
-                            PipeStep::Project(cols) => {
-                                let mut next_scope = BTreeMap::new();
-                                for c in cols {
-                                    let ty = scope_fields.get(c).copied().ok_or_else(|| {
-                                        WasmError::Check(format!(
-                                            "unknown projected field `{c}`"
-                                        ))
-                                    })?;
-                                    next_scope.insert(c.clone(), ty);
-                                }
-                                scope_fields = next_scope;
-                            }
-                            PipeStep::Without(cols) => {
-                                for c in cols {
-                                    scope_fields.remove(c);
-                                }
-                            }
-                            PipeStep::Sort { field, .. } => {
-                                if !scope_fields.contains_key(field) {
-                                    return Err(WasmError::Check(format!(
-                                        "unknown sort field `{field}`"
-                                    )));
-                                }
-                            }
-                            PipeStep::Skip(_) | PipeStep::Take(_) => {}
-                            PipeStep::Agg { kind, field, by } => {
-                                if let Some(f) = field {
-                                    let ty = scope_fields.get(f).copied().ok_or_else(|| {
-                                        WasmError::Check(format!(
-                                            "unknown aggregate field `{f}`"
-                                        ))
-                                    })?;
-                                    if matches!(kind, AggKind::Sum | AggKind::Avg)
-                                        && !ty.is_numeric()
-                                    {
-                                        return Err(WasmError::Check(format!(
-                                            "`{}` requires numeric field, got `{f}` ({})",
-                                            kind.as_str(),
-                                            ty.as_str()
-                                        )));
-                                    }
-                                }
-                                let mut next_scope = BTreeMap::new();
-                                if let Some(b) = by {
-                                    let bty = scope_fields.get(b).copied().ok_or_else(|| {
-                                        WasmError::Check(format!(
-                                            "unknown group-by field `{b}`"
-                                        ))
-                                    })?;
-                                    next_scope.insert(b.clone(), bty);
-                                }
-                                let out_ty = match kind {
-                                    AggKind::Count => ColType::I64,
-                                    AggKind::Avg => ColType::F64,
-                                    AggKind::Sum | AggKind::Min | AggKind::Max => field
-                                        .as_ref()
-                                        .and_then(|f| scope_fields.get(f).copied())
-                                        .unwrap_or(ColType::F64),
-                                };
-                                next_scope.insert(kind.as_str().to_string(), out_ty);
-                                scope_fields = next_scope;
-                            }
-                        }
-                    }
-
-                    if q.explain {
-                        last_rows.clear();
-                        last_explain = Some(format_logical_plan(q));
-                    } else {
-                        last_explain = None;
-                        last_rows = eval_query(q, staged.tables.get(&q.collection).unwrap())?;
-                    }
+                    staged.validate_and_run_query(q, &mut last_rows, &mut last_explain)?;
                 }
             }
         }
@@ -1707,6 +1660,85 @@ impl WasmDb {
             rows: json_rows,
             explain: last_explain,
         })
+    }
+
+    fn validate_and_run_query(
+        &self,
+        q: &QueryAst,
+        last_rows: &mut Vec<WasmRow>,
+        last_explain: &mut Option<String>,
+    ) -> Result<(), WasmError> {
+        let schema =
+            self.catalog.get(&q.collection).cloned().ok_or_else(|| {
+                WasmError::Check(format!("unknown collection `{}`", q.collection))
+            })?;
+        let mut scope_fields = schema.fields.clone();
+        for step in &q.steps {
+            match step {
+                PipeStep::Filter(p) => check_pred(p, &scope_fields)?,
+                PipeStep::Project(cols) => {
+                    let mut next_scope = BTreeMap::new();
+                    for c in cols {
+                        let ty = scope_fields.get(c).copied().ok_or_else(|| {
+                            WasmError::Check(format!("unknown projected field `{c}`"))
+                        })?;
+                        next_scope.insert(c.clone(), ty);
+                    }
+                    scope_fields = next_scope;
+                }
+                PipeStep::Without(cols) => {
+                    for c in cols {
+                        scope_fields.remove(c);
+                    }
+                }
+                PipeStep::Sort { field, .. } => {
+                    if !scope_fields.contains_key(field) {
+                        return Err(WasmError::Check(format!("unknown sort field `{field}`")));
+                    }
+                }
+                PipeStep::Skip(_) | PipeStep::Take(_) => {}
+                PipeStep::Agg { kind, field, by } => {
+                    if let Some(f) = field {
+                        let ty = scope_fields.get(f).copied().ok_or_else(|| {
+                            WasmError::Check(format!("unknown aggregate field `{f}`"))
+                        })?;
+                        if matches!(kind, AggKind::Sum | AggKind::Avg) && !ty.is_numeric() {
+                            return Err(WasmError::Check(format!(
+                                "`{}` requires numeric field, got `{f}` ({})",
+                                kind.as_str(),
+                                ty.as_str()
+                            )));
+                        }
+                    }
+                    let mut next_scope = BTreeMap::new();
+                    if let Some(b) = by {
+                        let bty = scope_fields.get(b).copied().ok_or_else(|| {
+                            WasmError::Check(format!("unknown group-by field `{b}`"))
+                        })?;
+                        next_scope.insert(b.clone(), bty);
+                    }
+                    let out_ty = match kind {
+                        AggKind::Count => ColType::I64,
+                        AggKind::Avg => ColType::F64,
+                        AggKind::Sum | AggKind::Min | AggKind::Max => field
+                            .as_ref()
+                            .and_then(|f| scope_fields.get(f).copied())
+                            .unwrap_or(ColType::F64),
+                    };
+                    next_scope.insert(kind.as_str().to_string(), out_ty);
+                    scope_fields = next_scope;
+                }
+            }
+        }
+
+        if q.explain {
+            last_rows.clear();
+            *last_explain = Some(format_logical_plan(q));
+        } else {
+            *last_explain = None;
+            *last_rows = eval_query(q, self.tables.get(&q.collection).unwrap())?;
+        }
+        Ok(())
     }
 }
 
@@ -1835,14 +1867,20 @@ fn eval_agg(
         for (_, (kv, grp_rows)) in groups {
             let mut row = WasmRow::new();
             row.insert(group_key.to_string(), kv);
-            row.insert(kind.as_str().to_string(), compute_group_agg(&grp_rows, kind, field));
+            row.insert(
+                kind.as_str().to_string(),
+                compute_group_agg(&grp_rows, kind, field),
+            );
             out.push(row);
         }
         Ok(out)
     } else {
         let refs: Vec<&WasmRow> = rows.iter().collect();
         let mut row = WasmRow::new();
-        row.insert(kind.as_str().to_string(), compute_group_agg(&refs, kind, field));
+        row.insert(
+            kind.as_str().to_string(),
+            compute_group_agg(&refs, kind, field),
+        );
         Ok(vec![row])
     }
 }
@@ -2086,10 +2124,11 @@ pub extern "C" fn lin_wasm_eval_json(
     out_len: *mut usize,
 ) -> i32 {
     catch_unwind(AssertUnwindSafe(|| {
-        if out_ptr.is_null() || out_len.is_null() {
+        if out_ptr.is_null() || out_len.is_null() || !out_ptr.is_aligned() || !out_len.is_aligned()
+        {
             return set_guest_err(
                 LIN_WASM_ERR_NULL_POINTER,
-                "null output pointer passed to `lin_wasm_eval_json`",
+                "null or misaligned output pointer passed to `lin_wasm_eval_json`",
             );
         }
         unsafe {
@@ -2142,10 +2181,11 @@ pub extern "C" fn lin_wasm_format_query(
     out_len: *mut usize,
 ) -> i32 {
     catch_unwind(AssertUnwindSafe(|| {
-        if out_ptr.is_null() || out_len.is_null() {
+        if out_ptr.is_null() || out_len.is_null() || !out_ptr.is_aligned() || !out_len.is_aligned()
+        {
             return set_guest_err(
                 LIN_WASM_ERR_NULL_POINTER,
-                "null output pointer passed to `lin_wasm_format_query`",
+                "null or misaligned output pointer passed to `lin_wasm_format_query`",
             );
         }
         unsafe {
@@ -2182,7 +2222,8 @@ pub extern "C" fn lin_wasm_format_query(
 #[unsafe(no_mangle)]
 pub extern "C" fn lin_wasm_last_error(out_ptr: *mut *mut u8, out_len: *mut usize) -> i32 {
     catch_unwind(AssertUnwindSafe(|| {
-        if out_ptr.is_null() || out_len.is_null() {
+        if out_ptr.is_null() || out_len.is_null() || !out_ptr.is_aligned() || !out_len.is_aligned()
+        {
             return LIN_WASM_ERR_NULL_POINTER;
         }
         let (code, msg) = GUEST_STATE.with(|cell| {
@@ -2263,11 +2304,8 @@ mod tests {
         assert_eq!(ins["affected"], 2);
         assert_eq!(ins["gen"], 2);
 
-        let res = call_guest_eval(
-            db,
-            "tasks | done == false and prio >= 5 | { title, prio }",
-        )
-        .unwrap();
+        let res =
+            call_guest_eval(db, "tasks | done == false and prio >= 5 | { title, prio }").unwrap();
         assert_eq!(res["rows"].as_array().unwrap().len(), 1);
         assert_eq!(res["rows"][0]["title"], "ship wasm");
         assert_eq!(res["rows"][0]["prio"], 10);
@@ -2297,7 +2335,8 @@ mod tests {
         lin_wasm_dealloc(fmt_ptr, fmt_len);
 
         // Static schema & update-without-CAS errors
-        let (code, msg) = call_guest_eval(db, r#"update tasks[prio == 10] { done: true }"#).unwrap_err();
+        let (code, msg) =
+            call_guest_eval(db, r#"update tasks[prio == 10] { done: true }"#).unwrap_err();
         assert_eq!(code, LIN_WASM_ERR_CHECK);
         assert!(msg.contains("cas"));
 
@@ -2327,7 +2366,8 @@ mod tests {
         // The same source string must decode to the same value on both paths.
         let src = r#"title ~ "\d+\w*""#;
         let lin::Pred::Contains {
-            needle: core_needle, ..
+            needle: core_needle,
+            ..
         } = lin::parse_pred(src).unwrap()
         else {
             panic!("core did not parse `~` as contains");
@@ -2386,9 +2426,7 @@ insert nums [
         .unwrap();
 
         // Exact i64 vs f64 comparison (9007199254740993 > 9007199254740992.0)
-        let gt = db
-            .eval("nums | n > 9007199254740992.0 | { id }")
-            .unwrap();
+        let gt = db.eval("nums | n > 9007199254740992.0 | { id }").unwrap();
         assert_eq!(gt.rows.len(), 1);
         assert_eq!(gt.rows[0]["id"], "r1");
 
@@ -2445,13 +2483,21 @@ insert nums [
         assert_eq!(lt.rows[0]["id"], "a");
 
         // `h:` CAS prefix on body-hashed `docs`
-        let doc_ins = db.eval(r#"insert docs { id: "d1", title: "T", body: "hello body" }"#).unwrap();
+        let doc_ins = db
+            .eval(r#"insert docs { id: "d1", title: "T", body: "hello body" }"#)
+            .unwrap();
         assert_eq!(doc_ins.affected, 1);
         let doc_row = db.eval(r#"docs | id == "d1" | { id, hash }"#).unwrap();
         assert!(doc_row.rows[0]["hash"].as_str().unwrap().starts_with("h:"));
 
         // Empty update/delete returns an error matching core engine
-        assert!(db.eval(r#"update items[label == "missing"] cas each { note: "x" }"#).is_err());
-        assert!(db.eval(r#"delete items[label == "missing"] cas each"#).is_err());
+        assert!(
+            db.eval(r#"update items[label == "missing"] cas each { note: "x" }"#)
+                .is_err()
+        );
+        assert!(
+            db.eval(r#"delete items[label == "missing"] cas each"#)
+                .is_err()
+        );
     }
 }

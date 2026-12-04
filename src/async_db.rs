@@ -130,13 +130,10 @@ impl DeadlineTimer {
         guard.0 += 1;
         let seq = guard.0;
         if guard.1.len() > 2048 {
-            let drained: Vec<_> = guard.1.drain().filter(| e| !e.0.tx.is_closed()).collect();
+            let drained: Vec<_> = guard.1.drain().filter(|e| !e.0.tx.is_closed()).collect();
             guard.1.extend(drained);
         }
-        let notify = guard
-            .1
-            .peek()
-            .is_none_or(|top| deadline < top.0.deadline);
+        let notify = guard.1.peek().is_none_or(|top| deadline < top.0.deadline);
         guard.1.push(Reverse(TimerEntry { deadline, seq, tx }));
         if notify {
             self.cv.notify_one();
@@ -283,7 +280,9 @@ impl AsyncControl {
             && Instant::now() >= dl
         {
             self.cancelled_by_timeout.fetch_add(1, Ordering::Relaxed);
-            return Err(Error::deadline_exceeded("async query timeout exceeded before start"));
+            return Err(Error::deadline_exceeded(
+                "async query timeout exceeded before start",
+            ));
         }
 
         // Fast path: uncontended semaphore slot available immediately.
@@ -321,7 +320,8 @@ impl AsyncControl {
                     Either::Right((_, _)) => {
                         qres.timed_out = true;
                         let waited = wait_start.elapsed().as_nanos() as u64;
-                        self.total_queue_wait_ns.fetch_add(waited, Ordering::Relaxed);
+                        self.total_queue_wait_ns
+                            .fetch_add(waited, Ordering::Relaxed);
                         self.cancelled_by_timeout.fetch_add(1, Ordering::Relaxed);
                         return Err(Error::deadline_exceeded(
                             "async query timed out while waiting for execution slot",
@@ -545,8 +545,8 @@ impl AsyncDb {
                 let tmr = pin!(rx);
                 match select(fut, tmr).await {
                     Either::Left((join_res, _)) => {
-                        let out = join_res
-                            .map_err(|e| Error::runtime(format!("async join: {e}")))?;
+                        let out =
+                            join_res.map_err(|e| Error::runtime(format!("async join: {e}")))?;
                         slot.settle_completed();
                         out
                     }
@@ -624,16 +624,19 @@ impl AsyncDb {
     async fn snapshot(&self) -> ReadDb {
         match self.snapshot_checked().await {
             Ok(rdb) => rdb,
-            Err(_) => self.inner.lock().await.reader(),
+            Err(_) => {
+                let mut g = self.inner.lock().await;
+                if self.sync_group.needs_recovery() {
+                    let _ = recover_wal_after_sync_failure(&mut g, &self.sync_group);
+                }
+                g.reader()
+            }
         }
     }
 
     /// Attach or remove a pluggable [`crate::persist::FaultFs`] I/O fault shim on the underlying writer.
     #[allow(dead_code)]
-    pub(crate) async fn set_fault_fs(
-        &self,
-        fault_fs: Option<Arc<crate::persist::FaultFs>>,
-    ) {
+    pub(crate) async fn set_fault_fs(&self, fault_fs: Option<Arc<crate::persist::FaultFs>>) {
         let mut g = self.inner.lock().await;
         let cur_bytes = g.persist.as_ref().map_or(0, |p| p.log_bytes);
         self.sync_group.set_durable_log_bytes(cur_bytes);
@@ -770,7 +773,8 @@ impl AsyncDb {
                 .run_blocking_gated(0, move |_| read.run_prepared(&prepared))
                 .await;
         }
-        self.run_write_op(move |db| db.run_prepared(&prepared)).await
+        self.run_write_op(move |db| db.run_prepared(&prepared))
+            .await
     }
 
     pub async fn execute_prepared(&self, prepared: Prepared) -> Result<Done, Error> {
@@ -793,15 +797,19 @@ impl AsyncDb {
             let read = self.snapshot_checked().await?;
             return self
                 .run_blocking_gated(0, move |_| {
-                    let pairs: Vec<(&str, Cell)> =
-                        params.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+                    let pairs: Vec<(&str, Cell)> = params
+                        .iter()
+                        .map(|(k, v)| (k.as_str(), v.clone()))
+                        .collect();
                     prepared.run_read_with(&read, &pairs)
                 })
                 .await;
         }
         self.run_write_op(move |db| {
-            let pairs: Vec<(&str, Cell)> =
-                params.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+            let pairs: Vec<(&str, Cell)> = params
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.clone()))
+                .collect();
             prepared.run_with(db, &pairs)
         })
         .await
@@ -844,7 +852,9 @@ impl AsyncDb {
         self.run_blocking_gated(0, move |cancelled| {
             let mut g = db.blocking_lock();
             if cancelled.load(Ordering::Acquire) {
-                return Err(Error::canceled("async checkpoint cancelled before execution"));
+                return Err(Error::canceled(
+                    "async checkpoint cancelled before execution",
+                ));
             }
             sync_group.wait_idle();
             if sync_group.needs_recovery() {
@@ -880,25 +890,44 @@ impl AsyncDb {
 
     pub async fn export_wal_since(&self, since: u64) -> Result<Vec<u8>, Error> {
         let db = Arc::clone(&self.inner);
-        spawn_blocking(move || {
+        self.run_blocking_gated(0, move |cancelled| {
             let g = db.blocking_lock();
+            if cancelled.load(Ordering::Acquire) {
+                return Err(Error::canceled("async export_wal_since cancelled"));
+            }
             g.export_wal_since(since)
         })
         .await
-        .map_err(|e| Error::runtime(format!("async join: {e}")))?
     }
 
     pub async fn apply_wal(&self, frames: Vec<u8>) -> Result<usize, Error> {
         let db = Arc::clone(&self.inner);
+        let sync_group = Arc::clone(&self.sync_group);
         let write_epoch = Arc::clone(&self.write_epoch);
-        spawn_blocking(move || {
+        let cached_reader = Arc::clone(&self.cached_reader);
+        let input_bytes = frames.len();
+        self.run_blocking_gated(input_bytes, move |cancelled| {
             let mut g = db.blocking_lock();
+            if cancelled.load(Ordering::Acquire) {
+                return Err(Error::canceled(
+                    "async apply_wal cancelled before execution",
+                ));
+            }
+            sync_group.wait_idle();
+            if sync_group.needs_recovery() {
+                recover_wal_after_sync_failure(&mut g, &sync_group)?;
+            }
             let res = g.apply_wal(&frames);
+            if let Some(p) = g.persist.as_ref() {
+                sync_group.set_durable_log_bytes(p.log_bytes);
+            }
             write_epoch.fetch_add(1, Ordering::Release);
+            if let Ok(mut wg) = cached_reader.write() {
+                *wg = None;
+            }
             res
         })
         .await
-        .map_err(|e| Error::runtime(format!("async join: {e}")))?
     }
 
     pub async fn to_vec(&self, q: Queryable) -> Result<Vec<Row>, Error> {
@@ -1042,7 +1071,10 @@ impl AsyncDb {
 
     pub async fn reader(&self) -> AsyncReadDb {
         let read = self.snapshot().await;
-        AsyncReadDb::new(read)
+        AsyncReadDb {
+            inner: read,
+            control: Some(Arc::clone(&self.control)),
+        }
     }
 }
 
@@ -1050,23 +1082,109 @@ impl AsyncDb {
 #[derive(Clone)]
 pub struct AsyncReadDb {
     inner: ReadDb,
+    control: Option<Arc<AsyncControl>>,
 }
 
 impl AsyncReadDb {
     pub fn new(db: ReadDb) -> Self {
-        Self { inner: db }
+        Self {
+            inner: db,
+            control: None,
+        }
     }
 
     pub fn inner(&self) -> &ReadDb {
         &self.inner
     }
 
+    async fn run_blocking_gated<T, F>(&self, input_bytes: usize, work: F) -> Result<T, Error>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> Result<T, Error> + Send + 'static,
+    {
+        let Some(ref ctrl) = self.control else {
+            return spawn_blocking(work)
+                .await
+                .map_err(|e| Error::runtime(format!("async join: {e}")))?;
+        };
+        let deadline = ctrl.limits.timeout.map(|d| Instant::now() + d);
+        let (mut slot, _) = ctrl.acquire_slot(input_bytes, deadline).await?;
+        let worker_slot = slot.into_worker_guard();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancel_worker = Arc::clone(&cancelled);
+        let jh = spawn_blocking(move || {
+            let _worker_slot = worker_slot;
+            if cancel_worker.load(Ordering::Acquire) {
+                return Err(Error::canceled("async operation cancelled before start"));
+            }
+            work()
+        });
+        match deadline {
+            None => {
+                let res = jh
+                    .await
+                    .map_err(|e| Error::runtime(format!("async join: {e}")))?;
+                slot.settle_completed();
+                res
+            }
+            Some(dl) => {
+                if Instant::now() >= dl {
+                    cancelled.store(true, Ordering::Release);
+                    slot.settle_timeout();
+                    return Err(Error::deadline_exceeded("async query execution timed out"));
+                }
+                let rx = DeadlineTimer::global().arm(dl);
+                let fut = pin!(jh);
+                let tmr = pin!(rx);
+                match select(fut, tmr).await {
+                    Either::Left((join_res, _)) => {
+                        let out =
+                            join_res.map_err(|e| Error::runtime(format!("async join: {e}")))?;
+                        slot.settle_completed();
+                        out
+                    }
+                    Either::Right((_, _)) => {
+                        cancelled.store(true, Ordering::Release);
+                        slot.settle_timeout();
+                        Err(Error::deadline_exceeded("async query execution timed out"))
+                    }
+                }
+            }
+        }
+    }
+
+    async fn start_stream(&self, input_bytes: usize, job: CursorJob) -> RowChunkStream {
+        let Some(ref ctrl) = self.control else {
+            return spawn_bounded_cursor(
+                self.inner.clone(),
+                job,
+                None,
+                AsyncExecutionLimits::default().max_stream_buffered_rows,
+                None,
+            );
+        };
+        let deadline = ctrl.limits.timeout.map(|d| Instant::now() + d);
+        match ctrl.acquire_slot(input_bytes, deadline).await {
+            Err(err) => {
+                let (tx, rx) = mpsc::channel::<Vec<Result<Row, Error>>>(1);
+                let _ = tx.try_send(vec![Err(err)]);
+                Box::pin(ReceiverStream::new(rx)) as RowChunkStream
+            }
+            Ok((slot, queue_wait_ns)) => spawn_bounded_cursor(
+                self.inner.clone(),
+                job,
+                Some((slot, queue_wait_ns, deadline)),
+                ctrl.limits.max_stream_buffered_rows,
+                None,
+            ),
+        }
+    }
+
     pub async fn run(&self, src: impl Into<String>) -> Result<Handle, Error> {
         let src = src.into();
+        let len = src.len();
         let db = self.inner.clone();
-        spawn_blocking(move || db.run(&src))
-            .await
-            .map_err(|e| Error::runtime(format!("async join: {e}")))?
+        self.run_blocking_gated(len, move || db.run(&src)).await
     }
 
     /// Execute multiple read queries concurrently across worker threads on this snapshot.
@@ -1079,25 +1197,23 @@ impl AsyncReadDb {
         if queries.is_empty() {
             return Ok(Vec::new());
         }
+        let bytes: usize = queries.iter().map(String::len).sum();
         let db = self.inner.clone();
-        spawn_blocking(move || db.run_parallel(queries))
+        self.run_blocking_gated(bytes, move || db.run_parallel(queries))
             .await
-            .map_err(|e| Error::runtime(format!("async join: {e}")))?
     }
 
     pub async fn prepare(&self, src: impl Into<String>) -> Result<Prepared, Error> {
         let src = src.into();
+        let len = src.len();
         let db = self.inner.clone();
-        spawn_blocking(move || db.prepare(&src))
-            .await
-            .map_err(|e| Error::runtime(format!("async join: {e}")))?
+        self.run_blocking_gated(len, move || db.prepare(&src)).await
     }
 
     pub async fn run_prepared(&self, prepared: Prepared) -> Result<Handle, Error> {
         let db = self.inner.clone();
-        spawn_blocking(move || db.run_prepared(&prepared))
+        self.run_blocking_gated(0, move || db.run_prepared(&prepared))
             .await
-            .map_err(|e| Error::runtime(format!("async join: {e}")))?
     }
 
     pub async fn run_with(
@@ -1106,28 +1222,28 @@ impl AsyncReadDb {
         params: Vec<(String, Cell)>,
     ) -> Result<Handle, Error> {
         let db = self.inner.clone();
-        spawn_blocking(move || {
-            let pairs: Vec<(&str, Cell)> =
-                params.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+        self.run_blocking_gated(0, move || {
+            let pairs: Vec<(&str, Cell)> = params
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.clone()))
+                .collect();
             prepared.run_read_with(&db, &pairs)
         })
         .await
-        .map_err(|e| Error::runtime(format!("async join: {e}")))?
     }
 
     pub async fn run_batch(&self, src: impl Into<String>) -> Result<RecordBatch, Error> {
         let src = src.into();
+        let len = src.len();
         let db = self.inner.clone();
-        spawn_blocking(move || db.run_batch(&src))
+        self.run_blocking_gated(len, move || db.run_batch(&src))
             .await
-            .map_err(|e| Error::runtime(format!("async join: {e}")))?
     }
 
     pub async fn run_prepared_batch(&self, prepared: Prepared) -> Result<RecordBatch, Error> {
         let db = self.inner.clone();
-        spawn_blocking(move || db.run_prepared_batch(&prepared))
+        self.run_blocking_gated(0, move || db.run_prepared_batch(&prepared))
             .await
-            .map_err(|e| Error::runtime(format!("async join: {e}")))?
     }
 
     pub async fn scalar(&self, src: impl Into<String>) -> Result<Cell, Error> {
@@ -1135,10 +1251,10 @@ impl AsyncReadDb {
     }
 
     pub async fn run_stmt(&self, stmt: Stmt) -> Result<Handle, Error> {
+        let bytes = stmt.estimate_bytes();
         let db = self.inner.clone();
-        spawn_blocking(move || db.run_stmt(stmt))
+        self.run_blocking_gated(bytes, move || db.run_stmt(stmt))
             .await
-            .map_err(|e| Error::runtime(format!("async join: {e}")))?
     }
 
     pub async fn to_vec(&self, q: Queryable) -> Result<Vec<Row>, Error> {
@@ -1152,43 +1268,65 @@ impl AsyncReadDb {
     ) -> Result<Vec<T>, Error> {
         q.ensure()?;
         let stmt = q.stmt();
+        let bytes = stmt.estimate_bytes();
         let db = self.inner.clone();
-        spawn_blocking(move || {
+        self.run_blocking_gated(bytes, move || {
             let rows = db.run_stmt(stmt)?.into_rows();
             row::map_rows(&rows)
         })
         .await
-        .map_err(|e| Error::runtime(format!("async join: {e}")))?
     }
 
     pub async fn stream(
         &self,
         src: impl Into<String>,
     ) -> impl Stream<Item = Result<Row, Error>> + Send {
-        spawn_cursor_or_run(self.inner.clone(), CursorJob::Src(src.into()))
+        use futures_util::StreamExt;
+        let src = src.into();
+        let len = src.len();
+        self.start_stream(len, CursorJob::Src(src))
+            .await
+            .flat_map(futures_util::stream::iter)
     }
 
     pub async fn stream_stmt(&self, stmt: Stmt) -> impl Stream<Item = Result<Row, Error>> + Send {
-        spawn_cursor_or_run(self.inner.clone(), CursorJob::Stmt(stmt))
+        use futures_util::StreamExt;
+        let bytes = stmt.estimate_bytes();
+        self.start_stream(bytes, CursorJob::Stmt(stmt))
+            .await
+            .flat_map(futures_util::stream::iter)
     }
 
     pub async fn stream_query(
         &self,
         q: Queryable,
     ) -> impl Stream<Item = Result<Row, Error>> + Send {
+        use futures_util::StreamExt;
         let checked = q.ensure().map(|()| q.into_query());
-        spawn_cursor_or_run(self.inner.clone(), CursorJob::Query(checked))
+        let bytes = match &checked {
+            Ok(qq) => qq.estimate_bytes(),
+            Err(_) => 0,
+        };
+        self.start_stream(bytes, CursorJob::Query(checked))
+            .await
+            .flat_map(futures_util::stream::iter)
     }
 
     pub async fn stream_typed<T: FromRow + Send + 'static>(
         &self,
         q: Queryable,
     ) -> impl Stream<Item = Result<T, Error>> + Send {
+        use futures_util::StreamExt;
         let checked = q.ensure().map(|()| q.into_query());
-        typed_map_stream(spawn_cursor_or_run(
-            self.inner.clone(),
-            CursorJob::Query(checked),
-        ))
+        let bytes = match &checked {
+            Ok(qq) => qq.estimate_bytes(),
+            Err(_) => 0,
+        };
+        typed_map_stream(
+            self.start_stream(bytes, CursorJob::Query(checked))
+                .await
+                .flat_map(futures_util::stream::iter),
+        )
     }
 }
 
@@ -1284,21 +1422,6 @@ fn next_stream_chunk_size(cur: usize) -> usize {
     } else {
         STREAM_MAX_CHUNK
     }
-}
-
-fn spawn_cursor_or_run(
-    read: ReadDb,
-    job: CursorJob,
-) -> impl Stream<Item = Result<Row, Error>> + Send {
-    use futures_util::StreamExt;
-    spawn_bounded_cursor(
-        read,
-        job,
-        None,
-        AsyncExecutionLimits::default().max_stream_buffered_rows,
-        None,
-    )
-    .flat_map(futures_util::stream::iter)
 }
 
 struct StreamProducerState {

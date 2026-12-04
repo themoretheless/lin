@@ -78,17 +78,24 @@ impl MmapTextCol {
         // A short file would otherwise read as missing values for the rows past its end.
         let rows = row_count as usize;
         if row_loc.len() < rows.saturating_mul(16) {
-            return Err(io_err(format!("corrupt cold column {col_name}: row index shorter than {rows} rows")));
+            return Err(io_err(format!(
+                "corrupt cold column {col_name}: row index shorter than {rows} rows"
+            )));
         }
         if rows > 0 && (block_offsets.len() < 8 || block_offsets.len() % 8 != 0) {
-            return Err(io_err(format!("corrupt cold column {col_name}: bad block offsets")));
+            return Err(io_err(format!(
+                "corrupt cold column {col_name}: bad block offsets"
+            )));
         }
         if let Some(last) = block_offsets.len().checked_sub(8)
             && block_offsets.len() >= 8
         {
-            let end = u64::from_le_bytes(block_offsets[last..last + 8].try_into().unwrap_or([0; 8]));
+            let end =
+                u64::from_le_bytes(block_offsets[last..last + 8].try_into().unwrap_or([0; 8]));
             if end > blocks_data.len() as u64 {
-                return Err(io_err(format!("corrupt cold column {col_name}: block data shorter than its offsets")));
+                return Err(io_err(format!(
+                    "corrupt cold column {col_name}: block data shorter than its offsets"
+                )));
             }
         }
         let block_count = if block_offsets.len() >= 8 {
@@ -100,7 +107,8 @@ impl MmapTextCol {
         // must exist (a truncated offsets file would otherwise read as missing values).
         for row in (0..rows).rev() {
             let base = row * 16;
-            let flags = u32::from_le_bytes(row_loc[base + 12..base + 16].try_into().unwrap_or([1; 4]));
+            let flags =
+                u32::from_le_bytes(row_loc[base + 12..base + 16].try_into().unwrap_or([1; 4]));
             if flags != 0 {
                 continue;
             }
@@ -218,9 +226,21 @@ impl MmapTextCol {
         }
     }
 
+    /// Soundness check for caller-supplied `last_block: &Option<(u32, Arc<[u8]>)>`:
+    /// only trust `utf8_state[block_idx]` without re-scanning when `arc` is pointer-identical
+    /// to the `Arc<[u8]>` currently cached in this column's shard for `block_idx`!
     #[inline]
-    pub(super) fn block_is_utf8_cached(&self, block_idx: u32, bytes: &[u8]) -> bool {
-        self.is_block_utf8_ok(block_idx, bytes)
+    pub(super) fn cached_arc_utf8_ok(&self, block_idx: u32, arc: &Arc<[u8]>) -> bool {
+        let shard_idx = (block_idx as usize) & (BLOCK_CACHE_SHARDS - 1);
+        let slot_idx = ((block_idx as usize) >> 4) & (BLOCK_CACHE_SLOTS_PER_SHARD - 1);
+        if let Ok(guard) = self.cache_shards[shard_idx].lock()
+            && let Some(Some(entry)) = guard.get(slot_idx)
+            && entry.block_idx == block_idx
+            && Arc::ptr_eq(&entry.data, arc)
+        {
+            return self.is_block_utf8_ok(block_idx, arc);
+        }
+        std::str::from_utf8(arc).is_ok()
     }
 
     #[inline]
@@ -251,10 +271,7 @@ impl MmapTextCol {
     }
 
     #[inline]
-    pub(crate) fn decode_block_checked(
-        &self,
-        block_idx: u32,
-    ) -> Result<(Arc<[u8]>, bool), Error> {
+    pub(crate) fn decode_block_checked(&self, block_idx: u32) -> Result<(Arc<[u8]>, bool), Error> {
         let bytes = self.decode_block(block_idx)?;
         let ok = self.is_block_utf8_ok(block_idx, &bytes);
         Ok((bytes, ok))
@@ -653,8 +670,11 @@ impl MmapDictCol {
         let doff = unsafe { MmapOptions::new().map(&doff_f) }.map_err(io_err)?;
         let ordinals = unsafe { MmapOptions::new().map(&dord_f) }.map_err(io_err)?;
         if let Some(crcs) = expected_crcs {
-            for (ext, bytes) in [("dstr", &dstr[..]), ("doff", &doff[..]), ("dord", &ordinals[..])]
-            {
+            for (ext, bytes) in [
+                ("dstr", &dstr[..]),
+                ("doff", &doff[..]),
+                ("dord", &ordinals[..]),
+            ] {
                 let fname = format!("col_{col_name}.{ext}");
                 if let Some(&(exp_len, exp_crc)) = crcs.get(&fname) {
                     let got_len = bytes.len() as u64;
@@ -668,7 +688,9 @@ impl MmapDictCol {
             }
         }
         if ordinals.len() < (row_count as usize).saturating_mul(2) {
-            return Err(io_err(format!("corrupt cold column {col_name}: codes shorter than {row_count} rows")));
+            return Err(io_err(format!(
+                "corrupt cold column {col_name}: codes shorter than {row_count} rows"
+            )));
         }
 
         let dict_len = if doff.len() >= 4 {
@@ -812,8 +834,7 @@ impl MmapDictCol {
 
     #[inline]
     fn zone_map(&self) -> &DictZoneMap {
-        self.zone_map
-            .get_or_init(|| DictZoneMap::build(self))
+        self.zone_map.get_or_init(|| DictZoneMap::build(self))
     }
 
     /// `(skips, all)`: for `col == strings[code]` within `ZONE_BLOCK_ROWS` block `bi`.
@@ -917,7 +938,11 @@ impl DictZoneMap {
             }
             has_null.push(blk_null);
             has_non_null.push(blk_non_null);
-            single_code.push(if blk_non_null && !mixed { first_code } else { None });
+            single_code.push(if blk_non_null && !mixed {
+                first_code
+            } else {
+                None
+            });
         }
 
         Self {
@@ -1122,7 +1147,8 @@ pub(super) fn build_fixed_zone_map(
     row_count: usize,
 ) -> FixedZoneMap {
     let n = row_count.min(nulls.len()).min(values.len() / 8);
-    let word = |idx: usize| -> [u8; 8] { values[idx * 8..idx * 8 + 8].try_into().unwrap_or([0; 8]) };
+    let word =
+        |idx: usize| -> [u8; 8] { values[idx * 8..idx * 8 + 8].try_into().unwrap_or([0; 8]) };
     match kind {
         DiskColKind::Int64 | DiskColKind::Time64 => {
             let mut blks = Vec::with_capacity(n.div_ceil(ZONE_BLOCK_ROWS));
@@ -1228,7 +1254,9 @@ pub(super) fn encode_zone_map(zm: &FixedZoneMap, row_count: u32) -> Option<Vec<u
 /// Inverse of [`encode_zone_map`]; `None` unless the file matches this column exactly.
 fn decode_zone_map(bytes: &[u8], kind: DiskColKind, row_count: u32) -> Option<FixedZoneMap> {
     let u32_at = |off: usize| -> Option<u32> {
-        Some(u32::from_le_bytes(bytes.get(off..off + 4)?.try_into().ok()?))
+        Some(u32::from_le_bytes(
+            bytes.get(off..off + 4)?.try_into().ok()?,
+        ))
     };
     if bytes.get(0..4)? != ZMAP_MAGIC {
         return None;
@@ -1256,8 +1284,10 @@ fn decode_zone_map(bytes: &[u8], kind: DiskColKind, row_count: u32) -> Option<Fi
     if crc.finalize() != u32_at(20)? {
         return None;
     }
-    let u64_at = |b: &[u8], off: usize| u64::from_le_bytes(b[off..off + 8].try_into().unwrap_or([0; 8]));
-    let u32_in = |b: &[u8], off: usize| u32::from_le_bytes(b[off..off + 4].try_into().unwrap_or([0; 4]));
+    let u64_at =
+        |b: &[u8], off: usize| u64::from_le_bytes(b[off..off + 8].try_into().unwrap_or([0; 8]));
+    let u32_in =
+        |b: &[u8], off: usize| u32::from_le_bytes(b[off..off + 4].try_into().unwrap_or([0; 4]));
     Some(if tag == 0 {
         FixedZoneMap::Int(
             body.chunks_exact(ZMAP_BLOCK)
@@ -1578,7 +1608,9 @@ impl MmapFixedCol {
         let rows = row_count as usize;
         let width = if kind == DiskColKind::Bool { 1 } else { 8 };
         if nulls.len() < rows || values.len() < rows.saturating_mul(width) {
-            return Err(io_err(format!("corrupt cold column {col_name}: shorter than {rows} rows")));
+            return Err(io_err(format!(
+                "corrupt cold column {col_name}: shorter than {rows} rows"
+            )));
         }
         // Memory-map `.zmap` lazily without decoding on open; `zones()` decodes on first query
         // and falls back to scanning the column if missing or invalid.
@@ -1662,7 +1694,12 @@ impl MmapFixedCol {
             {
                 return zm;
             }
-            build_fixed_zone_map(self.kind, &self.nulls, &self.values, self.row_count as usize)
+            build_fixed_zone_map(
+                self.kind,
+                &self.nulls,
+                &self.values,
+                self.row_count as usize,
+            )
         })
     }
 
@@ -1726,7 +1763,6 @@ impl MmapFixedCol {
             FixedRhs::F(r) => eval_cmp_f64(self.read_f64(rid), op, r),
         }
     }
-
 
     /// `(none, all)` for `is null` over block `bi`: whether no value, or every value, of
     /// the block is null. `(false, false)` when the column keeps no zone map.
@@ -1833,7 +1869,8 @@ impl MmapFixedCol {
                             if d_all {
                                 total += blk_len;
                             } else if let Some((dc, target_code)) = opt_dict {
-                                if let Some(ord_slice) = dc.ordinals_bytes().get(start * 2..end * 2) {
+                                if let Some(ord_slice) = dc.ordinals_bytes().get(start * 2..end * 2)
+                                {
                                     let mut blk_hits = 0usize;
                                     for pair in ord_slice.chunks_exact(2) {
                                         let c = u16::from_le_bytes([pair[0], pair[1]]);
@@ -1920,7 +1957,8 @@ impl MmapFixedCol {
                             if d_all {
                                 total += blk_len;
                             } else if let Some((dc, target_code)) = opt_dict {
-                                if let Some(ord_slice) = dc.ordinals_bytes().get(start * 2..end * 2) {
+                                if let Some(ord_slice) = dc.ordinals_bytes().get(start * 2..end * 2)
+                                {
                                     let mut blk_hits = 0usize;
                                     for pair in ord_slice.chunks_exact(2) {
                                         let c = u16::from_le_bytes([pair[0], pair[1]]);
@@ -1998,9 +2036,7 @@ impl MmapFixedCol {
                 // Compensated, value by value in row order, like the in-memory `sum`, so a
                 // cold column and the same rows in memory give the same answer.
                 let mut out = crate::exact_sum::ExactSum::default();
-                if seg_all_live
-                    && let FixedZoneMap::Float(blks) = self.zones()
-                {
+                if seg_all_live && let FixedZoneMap::Float(blks) = self.zones() {
                     for (bi, blk) in blks.iter().enumerate() {
                         let start = bi * ZONE_BLOCK_ROWS;
                         if start >= n {
@@ -2034,9 +2070,7 @@ impl MmapFixedCol {
             }
             DiskColKind::Int64 => {
                 // i128 so totals through or beyond the i64 range stay exact until the end.
-                if seg_all_live
-                    && let FixedZoneMap::Int(blks) = self.zones()
-                {
+                if seg_all_live && let FixedZoneMap::Int(blks) = self.zones() {
                     let mut acc_i128: i128 = 0;
                     for (bi, blk) in blks.iter().enumerate() {
                         let start = bi * ZONE_BLOCK_ROWS;
@@ -2398,7 +2432,11 @@ pub(super) fn build_vec_ivf_file(
     #[cfg(feature = "parallel")]
     let mut assigned: Vec<(u16, u32, u32)> = {
         use rayon::prelude::*;
-        live_rids.par_iter().enumerate().map(assign_all_fn).collect()
+        live_rids
+            .par_iter()
+            .enumerate()
+            .map(assign_all_fn)
+            .collect()
     };
     #[cfg(not(feature = "parallel"))]
     let mut assigned: Vec<(u16, u32, u32)> =

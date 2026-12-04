@@ -15,6 +15,47 @@ use std::sync::Arc;
 const MAX_TOP_LEVEL_STEPS: usize = 64;
 const MAX_TOTAL_EXECUTIONS: usize = 256;
 const MAX_NESTING_DEPTH: usize = 8;
+const MAX_PIPELINE_VALUE_BYTES: usize = 8 * 1024 * 1024;
+
+fn estimate_value_bytes(val: &Value) -> usize {
+    match val {
+        Value::Null | Value::Bool(_) => 8,
+        Value::Number(_) => 16,
+        Value::String(s) => 24 + s.len(),
+        Value::Array(items) => {
+            let mut sum = 24usize;
+            for item in items {
+                sum = sum.saturating_add(estimate_value_bytes(item));
+                if sum > MAX_PIPELINE_VALUE_BYTES {
+                    return sum;
+                }
+            }
+            sum
+        }
+        Value::Object(map) => {
+            let mut sum = 32usize;
+            for (k, v) in map {
+                sum = sum
+                    .saturating_add(24 + k.len())
+                    .saturating_add(estimate_value_bytes(v));
+                if sum > MAX_PIPELINE_VALUE_BYTES {
+                    return sum;
+                }
+            }
+            sum
+        }
+    }
+}
+
+fn ensure_value_within_budget(val: &Value) -> Result<(), String> {
+    if estimate_value_bytes(val) > MAX_PIPELINE_VALUE_BYTES {
+        return Err(format!(
+            "pipeline value exceeded maximum working-set budget ({} bytes)",
+            MAX_PIPELINE_VALUE_BYTES
+        ));
+    }
+    Ok(())
+}
 
 pub(crate) fn execute_linql_script<H: McpHandler>(
     handler: Arc<H>,
@@ -66,10 +107,7 @@ pub(crate) fn execute_linql_script<H: McpHandler>(
 fn strip_linql_pragma(code: &str) -> &str {
     let mut rest = code.trim();
     loop {
-        if let Some(after) = rest
-            .strip_prefix("//")
-            .or_else(|| rest.strip_prefix("--"))
-        {
+        if let Some(after) = rest.strip_prefix("//").or_else(|| rest.strip_prefix("--")) {
             if let Some(nl) = after.find('\n') {
                 rest = after[nl + 1..].trim_start();
                 continue;
@@ -317,7 +355,19 @@ fn execute_single_step<H: McpHandler>(
             return Err("`set` step requires a `value` field".to_owned());
         };
         let resolved = resolve_value(val_tmpl, env)?;
+        ensure_value_within_budget(&resolved)?;
         env.vars.insert(var_name.to_owned(), resolved.clone());
+        let total_vars: usize = env
+            .vars
+            .iter()
+            .map(|(k, v)| 24 + k.len() + estimate_value_bytes(v))
+            .sum();
+        if total_vars > MAX_PIPELINE_VALUE_BYTES {
+            return Err(format!(
+                "pipeline variables exceeded maximum memory budget ({} bytes)",
+                MAX_PIPELINE_VALUE_BYTES
+            ));
+        }
         return Ok(("set", resolved));
     }
 
@@ -354,7 +404,8 @@ fn execute_single_step<H: McpHandler>(
         let Some(op_name) = op_val.as_str() else {
             return Err("`op` must be a string".to_owned());
         };
-        let res = execute_op(op_name, step, env)?;
+        let res = execute_op(op_name, step, env, tracker)?;
+        ensure_value_within_budget(&res)?;
         return Ok(("op", res));
     }
 
@@ -438,10 +489,11 @@ fn restore_var(vars: &mut Map<String, Value>, name: &str, prev: Option<Value>) {
     }
 }
 
-fn execute_op(
+fn execute_op<H: McpHandler>(
     op_name: &str,
     step: &Map<String, Value>,
     env: &PipelineEnv,
+    tracker: &ExecTracker<H>,
 ) -> Result<Value, String> {
     let input = match step.get("input") {
         Some(tmpl) => resolve_value(tmpl, env)?,
@@ -499,6 +551,9 @@ fn execute_op(
             let mut out = Vec::new();
             let mut sub = clone_sub_env(env);
             for (idx, item) in items.iter().enumerate() {
+                if idx & 63 == 0 {
+                    tracker.check_alive()?;
+                }
                 sub.vars.insert("item".to_owned(), item.clone());
                 sub.vars.insert("index".to_owned(), json!(idx));
                 if eval_condition(cond, item, &sub)? {
@@ -516,6 +571,9 @@ fn execute_op(
             };
             let mut sub = clone_sub_env(env);
             for (idx, item) in items.iter().enumerate() {
+                if idx & 63 == 0 {
+                    tracker.check_alive()?;
+                }
                 sub.vars.insert("item".to_owned(), item.clone());
                 sub.vars.insert("index".to_owned(), json!(idx));
                 if eval_condition(cond, item, &sub)? {
@@ -533,11 +591,23 @@ fn execute_op(
             };
             let mut out = Vec::with_capacity(items.len());
             let mut sub = clone_sub_env(env);
+            let mut acc_bytes = 24usize;
             for (idx, item) in items.iter().enumerate() {
+                if idx & 63 == 0 {
+                    tracker.check_alive()?;
+                }
                 sub.vars.insert("item".to_owned(), item.clone());
                 sub.vars.insert("index".to_owned(), json!(idx));
                 sub.last = item.clone();
-                out.push(resolve_value(select_tmpl, &sub)?);
+                let mapped = resolve_value(select_tmpl, &sub)?;
+                acc_bytes = acc_bytes.saturating_add(estimate_value_bytes(&mapped));
+                if acc_bytes > MAX_PIPELINE_VALUE_BYTES {
+                    return Err(format!(
+                        "pipeline `map` output exceeded maximum working-set budget ({} bytes)",
+                        MAX_PIPELINE_VALUE_BYTES
+                    ));
+                }
+                out.push(mapped);
             }
             Ok(Value::Array(out))
         }
@@ -611,7 +681,10 @@ fn clone_sub_env(env: &PipelineEnv) -> PipelineEnv {
     }
 }
 
-fn required_fields_list(step: &Map<String, Value>, op_name: &str) -> Result<BTreeSet<String>, String> {
+fn required_fields_list(
+    step: &Map<String, Value>,
+    op_name: &str,
+) -> Result<BTreeSet<String>, String> {
     let Some(arr) = step.get("fields").and_then(Value::as_array) else {
         return Err(format!("op `{op_name}` requires a `fields` array"));
     };
@@ -625,7 +698,11 @@ fn required_fields_list(step: &Map<String, Value>, op_name: &str) -> Result<BTre
     Ok(out)
 }
 
-fn filter_fields(map: &Map<String, Value>, fields: &BTreeSet<String>, keep: bool) -> Map<String, Value> {
+fn filter_fields(
+    map: &Map<String, Value>,
+    fields: &BTreeSet<String>,
+    keep: bool,
+) -> Map<String, Value> {
     map.iter()
         .filter(|(k, _)| fields.contains(*k) == keep)
         .map(|(k, v)| (k.clone(), v.clone()))
@@ -765,15 +842,35 @@ fn resolve_value(template: &Value, env: &PipelineEnv) -> Result<Value, String> {
         Value::String(s) => resolve_string(s, env),
         Value::Array(items) => {
             let mut out = Vec::with_capacity(items.len());
+            let mut acc_bytes = 24usize;
             for item in items {
-                out.push(resolve_value(item, env)?);
+                let resolved = resolve_value(item, env)?;
+                acc_bytes = acc_bytes.saturating_add(estimate_value_bytes(&resolved));
+                if acc_bytes > MAX_PIPELINE_VALUE_BYTES {
+                    return Err(format!(
+                        "pipeline array value exceeded maximum working-set budget ({} bytes)",
+                        MAX_PIPELINE_VALUE_BYTES
+                    ));
+                }
+                out.push(resolved);
             }
             Ok(Value::Array(out))
         }
         Value::Object(obj) => {
             let mut out = Map::with_capacity(obj.len());
+            let mut acc_bytes = 32usize;
             for (k, v) in obj {
-                out.insert(k.clone(), resolve_value(v, env)?);
+                let resolved = resolve_value(v, env)?;
+                acc_bytes = acc_bytes
+                    .saturating_add(24 + k.len())
+                    .saturating_add(estimate_value_bytes(&resolved));
+                if acc_bytes > MAX_PIPELINE_VALUE_BYTES {
+                    return Err(format!(
+                        "pipeline object value exceeded maximum working-set budget ({} bytes)",
+                        MAX_PIPELINE_VALUE_BYTES
+                    ));
+                }
+                out.insert(k.clone(), resolved);
             }
             Ok(Value::Object(out))
         }
@@ -811,7 +908,14 @@ fn resolve_string(input: &str, env: &PipelineEnv) -> Result<Value, String> {
                 return Err(format!("empty interpolation `${{}}` in `{input}`"));
             }
             let val = resolve_reference_body(expr, env)?;
-            out.push_str(&value_to_display_string(&val));
+            let piece = value_to_display_string(&val);
+            if out.len().saturating_add(piece.len()) > MAX_PIPELINE_VALUE_BYTES {
+                return Err(format!(
+                    "pipeline string interpolation exceeded maximum working-set budget ({} bytes)",
+                    MAX_PIPELINE_VALUE_BYTES
+                ));
+            }
+            out.push_str(&piece);
             rest = &after_brace[close_idx + 1..];
         } else {
             out.push('$');
@@ -863,7 +967,9 @@ fn resolve_reference_body(body: &str, env: &PipelineEnv) -> Result<Value, String
     if tail.is_empty() {
         return Ok(base_ref.clone());
     }
-    Ok(navigate_path(base_ref, tail).cloned().unwrap_or(Value::Null))
+    Ok(navigate_path(base_ref, tail)
+        .cloned()
+        .unwrap_or(Value::Null))
 }
 
 enum PathSegment<'a> {

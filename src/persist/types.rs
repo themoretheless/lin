@@ -305,7 +305,8 @@ pub struct SnapshotRef<'a> {
     #[serde(default)]
     pub cold_collections: &'a [String],
     #[serde(default, skip_serializing_if = "BTreeMapRefEmpty::is_empty_ref")]
-    pub extra_constraints: &'a std::collections::BTreeMap<String, crate::constraints::NamedConstraint>,
+    pub extra_constraints:
+        &'a std::collections::BTreeMap<String, crate::constraints::NamedConstraint>,
 }
 
 trait BTreeMapRefEmpty {
@@ -362,7 +363,8 @@ pub(super) struct SnapshotHeaderRef<'a> {
     #[serde(default)]
     pub cold_collections: &'a [String],
     #[serde(default, skip_serializing_if = "BTreeMapRefEmpty::is_empty_ref")]
-    pub extra_constraints: &'a std::collections::BTreeMap<String, crate::constraints::NamedConstraint>,
+    pub extra_constraints:
+        &'a std::collections::BTreeMap<String, crate::constraints::NamedConstraint>,
 }
 
 /// When to durability-flush the WAL.
@@ -509,10 +511,7 @@ impl OpenConfig {
         self
     }
 
-    pub const fn with_wal_archive(
-        mut self,
-        archive: super::wal_archive::WalArchiveConfig,
-    ) -> Self {
+    pub const fn with_wal_archive(mut self, archive: super::wal_archive::WalArchiveConfig) -> Self {
         self.wal_archive = Some(archive);
         self
     }
@@ -577,7 +576,10 @@ pub struct Persist {
 
 impl Persist {
     #[inline]
-    pub(crate) fn note_frames_appended(&mut self, prev_log_bytes: u64) -> Result<(), crate::error::Error> {
+    pub(crate) fn note_frames_appended(
+        &mut self,
+        prev_log_bytes: u64,
+    ) -> Result<(), crate::error::Error> {
         let Some(mut red) = self.redundancy.take() else {
             return Ok(());
         };
@@ -594,13 +596,38 @@ impl Persist {
     }
 
     #[inline]
-    pub(crate) fn note_checkpoint_compacted(&mut self, head: &Head) -> Result<(), crate::error::Error> {
+    pub(crate) fn note_checkpoint_compacted(
+        &mut self,
+        head: &Head,
+    ) -> Result<(), crate::error::Error> {
         let Some(mut red) = self.redundancy.take() else {
+            // Even when opened without `WalRedundancyConfig`, remove any stale `log.fec`
+            // from an earlier redundant session and keep `head.bak` (if present) current!
+            let _ = std::fs::remove_file(super::wal_redundant::wal_fec_path(&self.dir));
+            let bak_path = super::wal_redundant::head_bak_path(&self.dir);
+            if bak_path.exists() {
+                let _ = super::wal_redundant::write_head_redundant(&self.dir, head);
+            }
             return Ok(());
         };
         let res = red.on_checkpoint_compacted(&self.dir, head, self.sync);
         self.redundancy = Some(red);
         res
+    }
+
+    pub(crate) fn rollback_to_offset(
+        &mut self,
+        saved_log_bytes: u64,
+        sync: SyncMode,
+    ) -> Result<(), crate::error::Error> {
+        super::wal::truncate_log_with_sync(&mut self.log, saved_log_bytes, sync)?;
+        self.log_bytes = saved_log_bytes;
+        if let Some(mut red) = self.redundancy.take() {
+            let res = red.on_wal_rolled_back(&self.dir, saved_log_bytes, sync);
+            self.redundancy = Some(red);
+            res?;
+        }
+        Ok(())
     }
 
     /// Attach or clear a [`super::fault_fs::FaultFs`] shim on an open `Persist` handle.
@@ -657,4 +684,3 @@ impl Drop for Persist {
         self.release_writer_lock();
     }
 }
-

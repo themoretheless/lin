@@ -108,9 +108,7 @@ impl<H: McpHandler> ExecTracker<H> {
         args: Value,
     ) -> Result<ExtractedCallOutcome, String> {
         self.check_alive()?;
-        if tool_name.starts_with("lin_code_")
-            || matches!(tool_name, "search" | "execute")
-        {
+        if tool_name.starts_with("lin_code_") || matches!(tool_name, "search" | "execute") {
             return Err(format!(
                 "recursive Code Mode meta-tool call `{tool_name}` is forbidden"
             ));
@@ -135,6 +133,17 @@ impl<H: McpHandler> ExecTracker<H> {
                 return Err(format!(
                     "read_only mode blocked non-readOnly tool `{tool_name}`"
                 ));
+            }
+            if tool_name == "lin_export_rows"
+                && args
+                    .as_object()
+                    .and_then(|m| m.get("path"))
+                    .is_some_and(|v| !v.is_null())
+            {
+                return Err(
+                    "read_only mode blocked filesystem `path` export in `lin_export_rows` (omit `path` for inline output)"
+                        .to_owned(),
+                );
             }
         }
         let args_obj = match args {

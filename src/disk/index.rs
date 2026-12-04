@@ -89,16 +89,33 @@ impl MmapHashIndex {
             }
         }
 
-        let mut f = BufWriter::with_capacity(128 * 1024, File::create(path).map_err(io_err)?);
-        f.write_all(b"LHT1").map_err(io_err)?;
-        f.write_all(&mask.to_le_bytes()).map_err(io_err)?;
-        f.write_all(&(key_count as u32).to_le_bytes())
-            .map_err(io_err)?;
-        f.write_all(&0u32.to_le_bytes()).map_err(io_err)?;
-        f.write_all(&buckets).map_err(io_err)?;
-        f.write_all(&payload).map_err(io_err)?;
-        f.flush().map_err(io_err)?;
-        Ok(())
+        static LHT_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let nonce = LHT_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp_path = path.with_extension(format!("lht1.{}.{nonce}.tmp", std::process::id()));
+        let write_res = (|| -> Result<(), Error> {
+            let mut f =
+                BufWriter::with_capacity(128 * 1024, File::create(&tmp_path).map_err(io_err)?);
+            f.write_all(b"LHT1").map_err(io_err)?;
+            f.write_all(&mask.to_le_bytes()).map_err(io_err)?;
+            f.write_all(&(key_count as u32).to_le_bytes())
+                .map_err(io_err)?;
+            f.write_all(&0u32.to_le_bytes()).map_err(io_err)?;
+            f.write_all(&buckets).map_err(io_err)?;
+            f.write_all(&payload).map_err(io_err)?;
+            f.flush().map_err(io_err)?;
+            let inner = f.into_inner().map_err(io_err)?;
+            crate::persist::durable_sync(&inner).map_err(crate::persist::io_err_from_os)?;
+            drop(inner);
+            fs::rename(&tmp_path, path).map_err(io_err)?;
+            if let Some(parent) = path.parent() {
+                crate::persist::sync_dir_checked(parent)?;
+            }
+            Ok(())
+        })();
+        if write_res.is_err() {
+            let _ = fs::remove_file(&tmp_path);
+        }
+        write_res
     }
 
     #[inline]
@@ -153,17 +170,32 @@ impl MmapHashIndex {
             if bh == h {
                 let rel_off =
                     u32::from_le_bytes(buckets[b_off + 8..b_off + 12].try_into().unwrap()) as usize;
-                let count_rel = (rel_off + 4 + klen_expected + 3) & !3;
+                let Some(count_rel) = rel_off
+                    .checked_add(4)
+                    .and_then(|v| v.checked_add(klen_expected))
+                    .and_then(|v| v.checked_add(3))
+                    .map(|v| v & !3)
+                else {
+                    slot = (slot + 1) & self.mask;
+                    continue;
+                };
                 if let Some(k_off) = payload_base.checked_add(rel_off)
+                    && let Some(k_hdr_end) = k_off.checked_add(4)
                     && let Some(c_off) = payload_base.checked_add(count_rel)
-                    && c_off + 4 <= bytes.len()
+                    && let Some(c_end) = c_off.checked_add(4)
+                    && k_hdr_end <= bytes.len()
+                    && c_end <= bytes.len()
                 {
                     let klen =
-                        u32::from_le_bytes(bytes[k_off..k_off + 4].try_into().unwrap()) as usize;
-                    if klen == klen_expected && &bytes[k_off + 4..k_off + 4 + klen] == key_bytes {
-                        let count = u32::from_le_bytes(bytes[c_off..c_off + 4].try_into().unwrap())
-                            as usize;
-                        let r_start = c_off + 4;
+                        u32::from_le_bytes(bytes[k_off..k_hdr_end].try_into().unwrap()) as usize;
+                    if klen == klen_expected
+                        && let Some(k_end) = k_hdr_end.checked_add(klen)
+                        && k_end <= bytes.len()
+                        && &bytes[k_hdr_end..k_end] == key_bytes
+                    {
+                        let count =
+                            u32::from_le_bytes(bytes[c_off..c_end].try_into().unwrap()) as usize;
+                        let r_start = c_end;
                         if let Some(r_end) =
                             count.checked_mul(4).and_then(|n| r_start.checked_add(n))
                             && r_end <= bytes.len()
@@ -355,7 +387,10 @@ impl MmapBm25Builder {
             let s = tok.as_str();
             let h = fnv1a_hash64(s.as_bytes());
             let bucket = self.tf_scratch.entry(h).or_default();
-            if let Some((_, tf)) = bucket.iter_mut().find(|(idx, _)| tokens[*idx].as_str() == s) {
+            if let Some((_, tf)) = bucket
+                .iter_mut()
+                .find(|(idx, _)| tokens[*idx].as_str() == s)
+            {
                 *tf += 1;
             } else {
                 bucket.push((i, 1));
@@ -550,9 +585,12 @@ impl MmapBm25Builder {
             w.write_all(&postings_blob).map_err(io_err)?;
             w.flush().map_err(io_err)?;
             let f = w.into_inner().map_err(io_err)?;
-            let _ = crate::persist::durable_sync(&f);
+            crate::persist::durable_sync(&f).map_err(crate::persist::io_err_from_os)?;
             drop(f);
             fs::rename(&tmp_path, dst_path).map_err(io_err)?;
+            if let Some(parent) = dst_path.parent() {
+                crate::persist::sync_dir_checked(parent)?;
+            }
             Ok(())
         })();
         if res.is_err() {
@@ -710,8 +748,13 @@ impl MmapBm25Index {
             if bh == h {
                 let t_idx =
                     u32::from_le_bytes(self.mmap[boff + 8..boff + 12].try_into().ok()?) as usize;
-                let eoff = self.term_entries_off + t_idx * 32;
-                if eoff + 32 <= self.mmap.len() {
+                if t_idx >= self.term_count as usize {
+                    return None;
+                }
+                let eoff = t_idx
+                    .checked_mul(32)
+                    .and_then(|n| self.term_entries_off.checked_add(n))?;
+                if eoff.checked_add(32)? <= self.mmap.len() {
                     let str_off =
                         u64::from_le_bytes(self.mmap[eoff..eoff + 8].try_into().ok()?) as usize;
                     let str_len =
@@ -890,8 +933,10 @@ impl MmapBm25Index {
                     if first {
                         doc_idx = delta;
                         first = false;
+                    } else if let Some(next_doc) = doc_idx.checked_add(delta) {
+                        doc_idx = next_doc;
                     } else {
-                        doc_idx = doc_idx.wrapping_add(delta);
+                        break;
                     }
                     if doc_idx >= self.doc_count {
                         break;
@@ -941,8 +986,10 @@ impl MmapBm25Index {
                 if first {
                     doc_idx = delta;
                     first = false;
+                } else if let Some(next_doc) = doc_idx.checked_add(delta) {
+                    doc_idx = next_doc;
                 } else {
-                    doc_idx = doc_idx.wrapping_add(delta);
+                    break;
                 }
                 if doc_idx >= self.doc_count {
                     break;
@@ -991,8 +1038,10 @@ impl MmapBm25Index {
                     if first {
                         doc_idx = delta;
                         first = false;
+                    } else if let Some(next_doc) = doc_idx.checked_add(delta) {
+                        doc_idx = next_doc;
                     } else {
-                        doc_idx = doc_idx.wrapping_add(delta);
+                        break;
                     }
                     if doc_idx >= self.doc_count {
                         break;

@@ -288,7 +288,8 @@ impl<C: PhysicalOperator> PhysicalOperator for BatchProjectOp<C> {
         let n = batch.n();
         let mut out_cols = Vec::with_capacity(self.columns.len());
         let mut used: SmallVec<[usize; 16]> = SmallVec::from_elem(0, batch.cols.len());
-        let mut mapping: SmallVec<[Option<usize>; 16]> = SmallVec::with_capacity(self.columns.len());
+        let mut mapping: SmallVec<[Option<usize>; 16]> =
+            SmallVec::with_capacity(self.columns.len());
         for wanted in self.columns.iter() {
             if let Some(idx) = batch.names.iter().position(|c| c == wanted) {
                 used[idx] += 1;
@@ -470,11 +471,7 @@ impl std::fmt::Debug for AdmissionLease {
 }
 
 impl QueryAdmissionController {
-    pub fn new(
-        max_in_flight: usize,
-        max_memory_bytes: usize,
-        queue_timeout: Duration,
-    ) -> Self {
+    pub fn new(max_in_flight: usize, max_memory_bytes: usize, queue_timeout: Duration) -> Self {
         Self {
             inner: Arc::new(AdmissionInner {
                 max_in_flight,
@@ -498,11 +495,7 @@ impl QueryAdmissionController {
                 self.inner.max_memory_bytes, self.inner.max_in_flight
             )));
         }
-        let mut guard = self
-            .inner
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         let next_bytes = guard.1.checked_add(requested_bytes).unwrap_or(usize::MAX);
         if guard.0 >= self.inner.max_in_flight || next_bytes > self.inner.max_memory_bytes {
             self.inner.total_rejected.fetch_add(1, Ordering::Relaxed);
@@ -530,11 +523,7 @@ impl QueryAdmissionController {
             )));
         }
         let deadline = Instant::now() + self.inner.queue_timeout;
-        let mut guard = self
-            .inner
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             let next_bytes = guard.1.checked_add(requested_bytes).unwrap_or(usize::MAX);
             if guard.0 < self.inner.max_in_flight && next_bytes <= self.inner.max_memory_bytes {
@@ -575,11 +564,8 @@ impl QueryAdmissionController {
     }
 
     pub fn stats(&self) -> AdmissionStats {
-        let (in_flight, reserved_bytes) = *self
-            .inner
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let (in_flight, reserved_bytes) =
+            *self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         AdmissionStats {
             in_flight,
             reserved_bytes,
@@ -602,11 +588,7 @@ impl AdmissionLease {
         if extra_bytes == 0 {
             return Ok(());
         }
-        let mut guard = self
-            .inner
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         let next = guard.1.checked_add(extra_bytes).unwrap_or(usize::MAX);
         if next > self.inner.max_memory_bytes {
             self.inner.total_rejected.fetch_add(1, Ordering::Relaxed);
@@ -623,11 +605,7 @@ impl AdmissionLease {
 
 impl Drop for AdmissionLease {
     fn drop(&mut self) {
-        let mut guard = self
-            .inner
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.0 = guard.0.saturating_sub(1);
         guard.1 = guard.1.saturating_sub(self.reserved_bytes);
         drop(guard);
@@ -710,14 +688,17 @@ impl<T> FairQueryScheduler<T> {
         self.next_query_id += 1;
         let global_vt = self.global_vtime;
         let was_empty = {
-            let tq = self.tenants.entry(tid.clone()).or_insert_with(|| TenantQueue {
-                weight: 1,
-                deficit: 0,
-                virtual_time: global_vt,
-                dispatched_cost: 0,
-                dispatched_queries: 0,
-                queue: VecDeque::new(),
-            });
+            let tq = self
+                .tenants
+                .entry(tid.clone())
+                .or_insert_with(|| TenantQueue {
+                    weight: 1,
+                    deficit: 0,
+                    virtual_time: global_vt,
+                    dispatched_cost: 0,
+                    dispatched_queries: 0,
+                    queue: VecDeque::new(),
+                });
             let empty = tq.queue.is_empty();
             if empty && tq.virtual_time < global_vt {
                 tq.virtual_time = global_vt;
@@ -1151,7 +1132,9 @@ impl StreamingAggregator {
             let mut key_parts = SmallVec::with_capacity(self.key_cols.len());
             let mut key_cells = SmallVec::with_capacity(self.key_cols.len());
             for &ki_opt in &key_indices {
-                let c = ki_opt.map(|ci| batch.cols[ci].get(row_i)).unwrap_or(Cell::Null);
+                let c = ki_opt
+                    .map(|ci| batch.cols[ci].get(row_i))
+                    .unwrap_or(Cell::Null);
                 key_parts.push(
                     crate::index::LiveIndex::single_cell_key(&c)
                         .0
@@ -1162,10 +1145,13 @@ impl StreamingAggregator {
             }
             let ikey = crate::index::IndexKey(key_parts);
             let is_new = !self.groups.contains_key(&ikey);
-            let entry = self.groups.entry(ikey).or_insert_with(|| PartialGroupBatch {
-                key_cells,
-                accs: vec![GroupAccState::default(); self.aggs.len()],
-            });
+            let entry = self
+                .groups
+                .entry(ikey)
+                .or_insert_with(|| PartialGroupBatch {
+                    key_cells,
+                    accs: vec![GroupAccState::default(); self.aggs.len()],
+                });
             if is_new {
                 let str_extra: usize = entry
                     .key_cells
@@ -1302,7 +1288,9 @@ impl SortedKeyAggregator {
             let mut key_parts = SmallVec::with_capacity(self.key_cols.len());
             let mut key_cells = SmallVec::with_capacity(self.key_cols.len());
             for &ki_opt in &key_indices {
-                let c = ki_opt.map(|ci| batch.cols[ci].get(row_i)).unwrap_or(Cell::Null);
+                let c = ki_opt
+                    .map(|ci| batch.cols[ci].get(row_i))
+                    .unwrap_or(Cell::Null);
                 key_parts.push(
                     crate::index::LiveIndex::single_cell_key(&c)
                         .0

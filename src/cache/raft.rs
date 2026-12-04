@@ -2,7 +2,7 @@ use std::sync::atomic::Ordering;
 
 use crate::error::Error;
 
-use super::client::send_peer_rpc;
+use super::client::send_peer_rpc_authed;
 use super::cluster::{NodeMember, NodeRole, PubSubEvent, RaftCommand, RaftLogEntry, RaftState};
 use super::protocol::{CacheRequest, CacheResponse};
 use super::server::CacheNode;
@@ -19,14 +19,9 @@ impl CacheNode {
             if raft.log.is_empty() {
                 raft.base_index = atomic_idx;
                 raft.base_term = raft.current_term;
-            } else if let Some(last) = raft.log.last() {
-                let _ = last;
-                raft.log.clear();
-                raft.base_index = atomic_idx;
-                raft.base_term = raft.current_term;
+                raft.commit_index = atomic_idx;
+                raft.last_applied = atomic_idx;
             }
-            raft.commit_index = atomic_idx;
-            raft.last_applied = atomic_idx;
         } else if raft_idx > atomic_idx {
             self.store.raft_log_idx.store(raft_idx, Ordering::Release);
         }
@@ -34,40 +29,49 @@ impl CacheNode {
 
     /// Parallel inter-node RPC broadcast: 0 peers = no-op, 1 peer = inline on calling thread,
     /// `K > 1` peers = `K - 1` scoped threads + last peer inline on calling thread.
-    pub(crate) fn broadcast_peer_rpc(peers: &[String], rpc: &CacheRequest) {
+    pub(crate) fn broadcast_peer_rpc(&self, peers: &[String], rpc: &CacheRequest) {
+        let tok = self.cfg.auth_token.as_deref();
         match peers {
             [] => {}
             [only] => {
-                let _ = send_peer_rpc(only, rpc);
+                let _ = send_peer_rpc_authed(only, rpc, tok);
             }
             [rest @ .., last] => {
                 std::thread::scope(|s| {
                     for peer_addr in rest {
                         s.spawn(move || {
-                            let _ = send_peer_rpc(peer_addr, rpc);
+                            let _ = send_peer_rpc_authed(peer_addr, rpc, tok);
                         });
                     }
-                    let _ = send_peer_rpc(last, rpc);
+                    let _ = send_peer_rpc_authed(last, rpc, tok);
                 });
             }
         }
     }
 
-    fn collect_peer_rpcs(peers: &[String], rpc: &CacheRequest) -> Vec<Result<CacheResponse, Error>> {
+    fn collect_peer_rpcs(
+        &self,
+        peers: &[String],
+        rpc: &CacheRequest,
+    ) -> Vec<(String, Result<CacheResponse, Error>)> {
+        let tok = self.cfg.auth_token.as_deref();
         match peers {
             [] => Vec::new(),
-            [only] => vec![send_peer_rpc(only, rpc)],
+            [only] => vec![(only.clone(), send_peer_rpc_authed(only, rpc, tok))],
             [rest @ .., last] => std::thread::scope(|s| {
                 let mut handles = Vec::with_capacity(rest.len());
                 for peer_addr in rest {
-                    handles.push(s.spawn(move || send_peer_rpc(peer_addr, rpc)));
+                    handles.push((
+                        peer_addr.clone(),
+                        s.spawn(move || send_peer_rpc_authed(peer_addr, rpc, tok)),
+                    ));
                 }
-                let last_res = send_peer_rpc(last, rpc);
-                let mut out: Vec<Result<CacheResponse, Error>> = handles
+                let last_res = send_peer_rpc_authed(last, rpc, tok);
+                let mut out: Vec<(String, Result<CacheResponse, Error>)> = handles
                     .into_iter()
-                    .filter_map(|h| h.join().ok())
+                    .filter_map(|(addr, h)| h.join().ok().map(|r| (addr, r)))
                     .collect();
-                out.push(last_res);
+                out.push((last.clone(), last_res));
                 out
             }),
         }
@@ -99,6 +103,14 @@ impl CacheNode {
     }
 
     fn propose(&self, _order: &std::sync::MutexGuard<'_, ()>, cmd: RaftCommand, apply: bool) {
+        let has_cluster_peers = self.cfg.raft_replication && self.has_peers.load(Ordering::Acquire);
+        if has_cluster_peers {
+            let is_leader = self.raft.lock().unwrap().role == NodeRole::Leader;
+            if !is_leader {
+                let _ = self.run_leader_election();
+            }
+        }
+
         let (entry_for_rpc, prev_idx, prev_term, term, idx, peers) = {
             let mut raft = self.raft.lock().unwrap();
             self.sync_raft_atomic_progress(&mut raft);
@@ -134,7 +146,9 @@ impl CacheNode {
                 Some(entry.clone())
             };
             raft.log.push(entry);
-            raft.commit_index = idx;
+            if peers.is_empty() {
+                raft.commit_index = idx;
+            }
             raft.last_applied = idx;
             raft.maybe_compact();
             (entry_for_rpc, prev_idx, prev_term, term, idx, peers)
@@ -162,7 +176,65 @@ impl CacheNode {
             entries: vec![entry],
             leader_commit: idx,
         };
-        Self::broadcast_peer_rpc(&peers, &rpc);
+
+        let mut acks = 1usize;
+        let quorum = ((peers.len() + 1) / 2) + 1;
+        let tok = self.cfg.auth_token.as_deref();
+        for (peer_addr, res) in self.collect_peer_rpcs(&peers, &rpc) {
+            if let Ok(CacheResponse::RaftAppendReply {
+                term: reply_term,
+                success,
+                match_index,
+            }) = res
+            {
+                if reply_term > term {
+                    let mut raft = self.raft.lock().unwrap();
+                    if reply_term > raft.current_term {
+                        raft.current_term = reply_term;
+                        raft.role = NodeRole::Follower;
+                        raft.voted_for = None;
+                    }
+                    return;
+                }
+                if success {
+                    acks += 1;
+                } else {
+                    let catchup_rpc = {
+                        let raft = self.raft.lock().unwrap();
+                        let start_idx = match_index.max(raft.base_index);
+                        let p_term = raft.term_at(start_idx);
+                        let entries: Vec<RaftLogEntry> = raft
+                            .log
+                            .iter()
+                            .filter(|e| e.index > start_idx)
+                            .cloned()
+                            .collect();
+                        (!entries.is_empty()).then(|| CacheRequest::RaftAppendEntries {
+                            term,
+                            leader_id: self.cfg.node_id.clone(),
+                            leader_addr: self.cfg.listen_addr.clone(),
+                            prev_log_index: start_idx,
+                            prev_log_term: p_term,
+                            entries,
+                            leader_commit: idx,
+                        })
+                    };
+                    if let Some(catchup) = catchup_rpc
+                        && let Ok(CacheResponse::RaftAppendReply { success: true, .. }) =
+                            send_peer_rpc_authed(&peer_addr, &catchup, tok)
+                    {
+                        acks += 1;
+                    }
+                }
+            }
+        }
+
+        if acks >= quorum {
+            let mut raft = self.raft.lock().unwrap();
+            if raft.current_term == term && idx > raft.commit_index {
+                raft.commit_index = idx;
+            }
+        }
     }
 
     pub(crate) fn handle_gossip_sync(
@@ -233,10 +305,7 @@ impl CacheNode {
         let my_last_idx = raft.last_log_index();
         let log_ok = last_log_term > my_last_term
             || (last_log_term == my_last_term && last_log_index >= my_last_idx);
-        let can_vote = raft
-            .voted_for
-            .as_ref()
-            .is_none_or(|v| v == &candidate_id);
+        let can_vote = raft.voted_for.as_ref().is_none_or(|v| v == &candidate_id);
 
         if can_vote && log_ok {
             let now = unix_ms();
@@ -264,8 +333,8 @@ impl CacheNode {
         term: u64,
         leader_id: String,
         leader_addr: String,
-        _prev_log_index: u64,
-        _prev_log_term: u64,
+        prev_log_index: u64,
+        prev_log_term: u64,
         entries: Vec<RaftLogEntry>,
         leader_commit: u64,
     ) -> CacheResponse {
@@ -298,8 +367,38 @@ impl CacheNode {
                 cl.sync_local_member(&self.cfg.node_id, false, NodeRole::Follower, term, now);
             }
 
+            if prev_log_index > 0 {
+                if prev_log_index > raft.last_log_index() {
+                    return CacheResponse::RaftAppendReply {
+                        term: raft.current_term,
+                        success: false,
+                        match_index: raft.last_log_index(),
+                    };
+                }
+                if prev_log_index >= raft.base_index
+                    && raft.term_at(prev_log_index) != prev_log_term
+                {
+                    raft.log.retain(|e| e.index < prev_log_index);
+                    let match_after = raft.last_log_index();
+                    self.store
+                        .raft_log_idx
+                        .store(match_after, Ordering::Release);
+                    return CacheResponse::RaftAppendReply {
+                        term: raft.current_term,
+                        success: false,
+                        match_index: match_after,
+                    };
+                }
+            }
+
             let mut to_apply: Vec<(u64, RaftCommand)> = Vec::new();
             for entry in entries {
+                if let Some(pos) = raft.log.iter().position(|e| e.index == entry.index) {
+                    if raft.log[pos].term == entry.term {
+                        continue;
+                    }
+                    raft.log.truncate(pos);
+                }
                 if entry.index > raft.last_log_index() {
                     to_apply.push((entry.index, entry.command.clone()));
                     raft.last_applied = entry.index;
@@ -367,7 +466,7 @@ impl CacheNode {
             last_log_term: last_term,
         };
 
-        for res in Self::collect_peer_rpcs(&peers, &req) {
+        for (_, res) in self.collect_peer_rpcs(&peers, &req) {
             if let Ok(CacheResponse::RaftVoteReply {
                 term: reply_term,
                 vote_granted,
@@ -424,7 +523,7 @@ impl CacheNode {
                 entries: Vec::new(),
                 leader_commit: last_idx,
             };
-            Self::broadcast_peer_rpc(&peers, &hb);
+            self.broadcast_peer_rpc(&peers, &hb);
         }
         won
     }
@@ -454,7 +553,7 @@ impl CacheNode {
             }
         };
 
-        let resp = send_peer_rpc(peer_addr, &req)?;
+        let resp = send_peer_rpc_authed(peer_addr, &req, self.cfg.auth_token.as_deref())?;
         if let CacheResponse::GossipAck {
             node_id: _,
             members,

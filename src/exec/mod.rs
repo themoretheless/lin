@@ -33,9 +33,9 @@ pub use prepared::{BoundNamed, Prepared, PreparedNamed, PreparedSchemaInfo};
 pub use shared::{SharedDb, SharedTransaction};
 pub use tx::Transaction;
 
-pub(crate) use agg::*;
 pub(crate) use crate::eval;
 pub(crate) use crate::eval::*;
+pub(crate) use agg::*;
 pub(crate) use join::{
     JoinFieldPlan, merge_join_row, order_total_cell, plan_join_fields, pred_total_gt,
     rows_to_rough_batch,
@@ -106,10 +106,7 @@ impl Handle {
             })
         {
             crate::store::release_id_title_rows(std::mem::take(&mut self.rows));
-        } else if self.rows.len() >= 1024
-            && self.rows.len() <= 262_144
-            && self.rows[0].len() <= 8
-        {
+        } else if self.rows.len() >= 1024 && self.rows.len() <= 262_144 && self.rows[0].len() <= 8 {
             crate::store::release_general_rows(std::mem::take(&mut self.rows));
         } else if self.rows.len() == 1 && self.rows[0].len() == 3 {
             let is_orders_shape = self.rows[0]
@@ -244,13 +241,11 @@ pub struct Db {
     pub(crate) reader_cache: Option<((u64, u64, u64, usize, u64, usize), ReadDb)>,
     /// Shared read-only plan & query caches preserved across `reader()` snapshots while catalog is unchanged.
     #[allow(clippy::type_complexity)]
-    pub(crate) reader_plan_cache: Option<
-        (
-            (u64, usize, usize),
-            Arc<std::sync::RwLock<FxHashMap<String, Prepared>>>,
-            Arc<std::sync::RwLock<FxHashMap<u64, Prepared>>>,
-        ),
-    >,
+    pub(crate) reader_plan_cache: Option<(
+        (u64, usize, usize),
+        Arc<std::sync::RwLock<FxHashMap<String, Prepared>>>,
+        Arc<std::sync::RwLock<FxHashMap<u64, Prepared>>>,
+    )>,
     /// Fields per collection declared with [`Db::declare_columns`].
     pub(crate) declared_cols: FxHashMap<String, Vec<String>>,
     /// When enabled, catalog-declared collections lazily mirror all non-vector fields on read.
@@ -266,7 +261,8 @@ pub struct Db {
         std::sync::RwLock<FxHashMap<String, (usize, u64, u64, Arc<crate::embed::FlatVecMatrix>)>>,
     >,
     /// Registered incrementally maintained `summarize` views, shared across [`ReadDb`] snapshots.
-    pub(crate) mat_views: Arc<std::sync::RwLock<BTreeMap<String, Arc<matview::MaterializedSummarizeView>>>>,
+    pub(crate) mat_views:
+        Arc<std::sync::RwLock<BTreeMap<String, Arc<matview::MaterializedSummarizeView>>>>,
     /// Registered time-range interval overlap indexes, shared across [`ReadDb`] snapshots.
     pub(crate) interval_indexes: Arc<std::sync::RwLock<Vec<Arc<matview::IntervalOverlapIndex>>>>,
     #[cfg(feature = "gpu")]
@@ -452,10 +448,7 @@ impl DbBuilder {
         self
     }
 
-    pub fn with_capability_policy(
-        mut self,
-        policy: crate::security::CapabilityPolicy,
-    ) -> Self {
+    pub fn with_capability_policy(mut self, policy: crate::security::CapabilityPolicy) -> Self {
         self.capability_policy = Some(policy);
         self
     }
@@ -637,7 +630,9 @@ impl ActiveQueryGuard {
         if let Some(dl) = self.deadline
             && Instant::now() >= dl
         {
-            return Err(Error::deadline_exceeded("query execution deadline exceeded"));
+            return Err(Error::deadline_exceeded(
+                "query execution deadline exceeded",
+            ));
         }
         Ok(())
     }
@@ -996,8 +991,8 @@ impl Db {
                 pins: BTreeMap::new(),
                 pulled_wal: Vec::new(),
                 follower: false,
-            read_only: false,
-            capability_policy: None,
+                read_only: false,
+                capability_policy: None,
                 embedder: Some(embedder),
                 reader_cache: None,
                 reader_plan_cache: None,
@@ -1092,6 +1087,19 @@ impl Db {
         let dst = dst_dir.as_ref();
         crate::persist::validate_data_dir(src)?;
         crate::persist::validate_data_dir(dst)?;
+        if src == dst {
+            return Err(Error::runtime(
+                "clone_at_gen: destination directory must differ from source directory",
+            ));
+        }
+        for marker in ["head", "snapshot", "log", "LOCK", "cold", "wal_archive"] {
+            if dst.join(marker).exists() {
+                return Err(Error::runtime(format!(
+                    "clone_at_gen: destination '{}' already contains database artifact '{marker}'",
+                    dst.display()
+                )));
+            }
+        }
         let base_cat = crate::catalog::fixture();
         let mut store = crate::persist::recover_store_at_gen(src, &base_cat, target_gen)?;
         let mut catalog = base_cat;
@@ -1117,10 +1125,7 @@ impl Db {
         path: impl AsRef<Path>,
         redundancy: crate::persist::WalRedundancyConfig,
     ) -> Result<Self, Error> {
-        Self::open_with(
-            path,
-            OpenOpts::default().with_wal_redundancy(redundancy),
-        )
+        Self::open_with(path, OpenOpts::default().with_wal_redundancy(redundancy))
     }
 
     /// Open a durable database with maximum local redundancy + synchronous Dual-WAL mirroring.
@@ -1156,11 +1161,33 @@ impl Db {
         cfg: &crate::fts_engine::Bm25fConfig,
         k: usize,
     ) -> Result<Vec<(f32, Row)>, Error> {
-        let hits = self.search_bm25f_hits(collection, query, cfg, k)?;
+        self.require_read_col(collection)?;
+        if k == 0 {
+            return Ok(Vec::new());
+        }
+        let has_rls = self
+            .catalog
+            .collection(collection)
+            .and_then(|c| c.filter.as_ref())
+            .is_some();
+        let fetch_k = if has_rls {
+            k.saturating_mul(8).max(128)
+        } else {
+            k
+        };
+        let hits = self.search_bm25f_hits(collection, query, cfg, fetch_k)?;
         let rows = self.store.collection(collection);
+        let now = if has_rls { now_ms() } else { 0 };
         Ok(hits
             .into_iter()
-            .filter_map(|h| rows.get(h.doc_id as usize).map(|r| (h.score, r.clone())))
+            .filter_map(|h| {
+                let r = rows.get(h.doc_id as usize)?;
+                if has_rls && !self.row_passes_col_filter(collection, r, now) {
+                    return None;
+                }
+                Some((h.score, r.clone()))
+            })
+            .take(k)
             .collect())
     }
 
@@ -1172,6 +1199,7 @@ impl Db {
         cfg: &crate::fts_engine::Bm25fConfig,
         k: usize,
     ) -> Result<Vec<crate::fts_engine::FtsScoredHit>, Error> {
+        self.require_read_col(collection)?;
         let Some(fts) = self.store.fts_get(collection) else {
             return Err(Error::runtime(format!(
                 "collection '{collection}' does not have an FTS index"
@@ -1179,7 +1207,24 @@ impl Db {
         };
         let rows = self.store.collection(collection);
         let eng = fts.engine_v3(rows);
-        Ok(eng.search_bm25f_wand(query, cfg, k))
+        let has_rls = self
+            .catalog
+            .collection(collection)
+            .and_then(|c| c.filter.as_ref())
+            .is_some();
+        if !has_rls {
+            return Ok(eng.search_bm25f_wand(query, cfg, k));
+        }
+        let now = now_ms();
+        let raw = eng.search_bm25f_wand(query, cfg, rows.len().max(k));
+        Ok(raw
+            .into_iter()
+            .filter(|h| {
+                rows.get(h.doc_id as usize)
+                    .is_some_and(|r| self.row_passes_col_filter(collection, r, now))
+            })
+            .take(k)
+            .collect())
     }
 
     /// Exact positional phrase search (`"write ahead log"`), optionally restricted to `field_filter`.
@@ -1191,6 +1236,7 @@ impl Db {
         cfg: &crate::fts_engine::Bm25fConfig,
         k: usize,
     ) -> Result<Vec<(f32, Row)>, Error> {
+        self.require_read_col(collection)?;
         let Some(fts) = self.store.fts_get(collection) else {
             return Err(Error::runtime(format!(
                 "collection '{collection}' does not have an FTS index"
@@ -1198,10 +1244,24 @@ impl Db {
         };
         let rows = self.store.collection(collection);
         let eng = fts.engine_v3(rows);
-        let hits = eng.search_phrase(phrase, field_filter, cfg, k);
+        let has_rls = self
+            .catalog
+            .collection(collection)
+            .and_then(|c| c.filter.as_ref())
+            .is_some();
+        let fetch_k = if has_rls { rows.len().max(k) } else { k };
+        let hits = eng.search_phrase(phrase, field_filter, cfg, fetch_k);
+        let now = if has_rls { now_ms() } else { 0 };
         Ok(hits
             .into_iter()
-            .filter_map(|h| rows.get(h.doc_id as usize).map(|r| (h.score, r.clone())))
+            .filter_map(|h| {
+                let r = rows.get(h.doc_id as usize)?;
+                if has_rls && !self.row_passes_col_filter(collection, r, now) {
+                    return None;
+                }
+                Some((h.score, r.clone()))
+            })
+            .take(k)
             .collect())
     }
 
@@ -1216,6 +1276,7 @@ impl Db {
         cfg: &crate::fts_engine::Bm25fConfig,
         k: usize,
     ) -> Result<Vec<(f32, Row)>, Error> {
+        self.require_read_col(collection)?;
         let Some(fts) = self.store.fts_get(collection) else {
             return Err(Error::runtime(format!(
                 "collection '{collection}' does not have an FTS index"
@@ -1223,15 +1284,30 @@ impl Db {
         };
         let rows = self.store.collection(collection);
         let eng = fts.engine_v3(rows);
-        let hits = eng.search_proximity(query, max_slop, ordered, field_filter, cfg, k);
+        let has_rls = self
+            .catalog
+            .collection(collection)
+            .and_then(|c| c.filter.as_ref())
+            .is_some();
+        let fetch_k = if has_rls { rows.len().max(k) } else { k };
+        let hits = eng.search_proximity(query, max_slop, ordered, field_filter, cfg, fetch_k);
+        let now = if has_rls { now_ms() } else { 0 };
         Ok(hits
             .into_iter()
-            .filter_map(|h| rows.get(h.doc_id as usize).map(|r| (h.score, r.clone())))
+            .filter_map(|h| {
+                let r = rows.get(h.doc_id as usize)?;
+                if has_rls && !self.row_passes_col_filter(collection, r, now) {
+                    return None;
+                }
+                Some((h.score, r.clone()))
+            })
+            .take(k)
             .collect())
     }
 
     /// Persist redundant cold `mmap` FTS v3 segments (`fts/<col>.seg` + `.seg.bak`) for `collection`.
     pub fn spill_fts_to_cold_mmap(&mut self, collection: &str) -> Result<(), Error> {
+        self.require_ddl_col(Some(collection))?;
         if collection == "docs" {
             self.store.flush_fts_deferred_docs();
         }
@@ -1260,6 +1336,7 @@ impl Db {
         &self,
         collection: &str,
     ) -> Result<crate::fts_engine::MmapFtsSegment, Error> {
+        self.require_read_col(collection)?;
         let Some(dir) = self
             .persist
             .as_ref()
@@ -1279,6 +1356,7 @@ impl Db {
         &self,
         collection: &str,
     ) -> Result<crate::fts_engine::FtsSegmentHealthReport, Error> {
+        self.require_ddl_col(Some(collection))?;
         let Some(dir) = self
             .persist
             .as_ref()
@@ -1294,9 +1372,11 @@ impl Db {
             (self.store.r#gen, self.store.collection(collection), fields)
         });
         match fallback {
-            Some((g, rows, ref fields)) => {
-                crate::fts_engine::scrub_and_heal_fts_segment(dir, collection, Some((g, rows, fields)))
-            }
+            Some((g, rows, ref fields)) => crate::fts_engine::scrub_and_heal_fts_segment(
+                dir,
+                collection,
+                Some((g, rows, fields)),
+            ),
             None => crate::fts_engine::scrub_and_heal_fts_segment(dir, collection, None),
         }
     }
@@ -1375,12 +1455,8 @@ impl Db {
             crate::persist::sync_dir_checked(&stage_dir)?;
 
             if !dir.exists() {
-                crate::persist::fault_fs::check_path_op(
-                    crate::persist::FaultOp::Rename,
-                    dir,
-                    0,
-                )
-                .map_err(crate::persist::io_err_from_os)?;
+                crate::persist::fault_fs::check_path_op(crate::persist::FaultOp::Rename, dir, 0)
+                    .map_err(crate::persist::io_err_from_os)?;
                 std::fs::rename(&stage_dir, dir).map_err(crate::persist::io_err)?;
                 let _ = crate::persist::sync_dir_checked(parent);
             } else {
@@ -1430,16 +1506,28 @@ impl Db {
         let mut freed = self.store.shrink_buffers_to_fit();
         self.reader_cache = None;
         self.reader_plan_cache = None;
-        let pc_ex = self.plan_cache.capacity().saturating_sub(self.plan_cache.len());
+        let pc_ex = self
+            .plan_cache
+            .capacity()
+            .saturating_sub(self.plan_cache.len());
         freed = freed.saturating_add(pc_ex * std::mem::size_of::<(String, Prepared)>());
         self.plan_cache.shrink_to_fit();
-        let qc_ex = self.query_cache.capacity().saturating_sub(self.query_cache.len());
+        let qc_ex = self
+            .query_cache
+            .capacity()
+            .saturating_sub(self.query_cache.len());
         freed = freed.saturating_add(qc_ex * std::mem::size_of::<(u64, Prepared)>());
         self.query_cache.shrink_to_fit();
-        let pw_ex = self.pulled_wal.capacity().saturating_sub(self.pulled_wal.len());
+        let pw_ex = self
+            .pulled_wal
+            .capacity()
+            .saturating_sub(self.pulled_wal.len());
         freed = freed.saturating_add(pw_ex);
         self.pulled_wal.shrink_to_fit();
-        *self.docs_projection.write().unwrap_or_else(|e| e.into_inner()) = None;
+        *self
+            .docs_projection
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         if let Ok(mut mirrors) = self.col_mirrors.write() {
             mirrors.clear();
             mirrors.shrink_to_fit();
@@ -1605,10 +1693,7 @@ impl Db {
     }
 
     /// Attach a [`CapabilityPolicy`](crate::security::CapabilityPolicy) to enforce on reads, writes, DDL, and I/O (`A-04`).
-    pub fn with_capability_policy(
-        mut self,
-        policy: crate::security::CapabilityPolicy,
-    ) -> Self {
+    pub fn with_capability_policy(mut self, policy: crate::security::CapabilityPolicy) -> Self {
         self.set_capability_policy(Some(policy));
         self
     }
@@ -1630,6 +1715,58 @@ impl Db {
     pub(crate) fn check_capability_stmts(&self, stmts: &[Stmt]) -> Result<(), Error> {
         if let Some(policy) = &self.capability_policy {
             policy.check_stmts_allowed(stmts)?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn require_read_col(&self, collection: &str) -> Result<(), Error> {
+        if let Some(policy) = &self.capability_policy {
+            policy.check_stmt_allowed("query", Some(collection))?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn require_ddl_col(&self, collection: Option<&str>) -> Result<(), Error> {
+        if self.read_only {
+            return Err(Error::permission_denied(
+                "read-only database: DDL / maintenance not allowed",
+            ));
+        }
+        if self.follower {
+            return Err(Error::runtime("follower is read-only"));
+        }
+        if let Some(policy) = &self.capability_policy {
+            policy.check_stmt_allowed("ddl", collection)?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn enforces_dml_rls(&self, collection: &str) -> bool {
+        self.capability_policy
+            .as_ref()
+            .is_some_and(|p| !p.allow_bypass_rls)
+            && self
+                .catalog
+                .collection(collection)
+                .and_then(|c| c.filter.as_ref())
+                .is_some()
+    }
+
+    #[inline]
+    pub(crate) fn check_row_dml_rls(
+        &self,
+        collection: &str,
+        row: &Row,
+        now: i64,
+    ) -> Result<(), Error> {
+        if self.enforces_dml_rls(collection) && !self.row_passes_col_filter(collection, row, now) {
+            return Err(Error::permission_denied(format!(
+                "permission denied: row violates RLS filter policy on collection `{collection}`"
+            ))
+            .with_collection(collection));
         }
         Ok(())
     }
@@ -1677,8 +1814,7 @@ impl Db {
             _ => {
                 let plans = Arc::new(std::sync::RwLock::new(FxHashMap::default()));
                 let queries = Arc::new(std::sync::RwLock::new(FxHashMap::default()));
-                self.reader_plan_cache =
-                    Some((cat_sig, Arc::clone(&plans), Arc::clone(&queries)));
+                self.reader_plan_cache = Some((cat_sig, Arc::clone(&plans), Arc::clone(&queries)));
                 (plans, queries)
             }
         };
@@ -1700,8 +1836,8 @@ impl Db {
                 pins: BTreeMap::new(),
                 pulled_wal: Vec::new(),
                 follower: false,
-            read_only: false,
-            capability_policy: self.capability_policy.clone(),
+                read_only: false,
+                capability_policy: self.capability_policy.clone(),
                 embedder: self.embedder.clone(),
                 reader_cache: None,
                 reader_plan_cache: None,
@@ -1727,11 +1863,22 @@ impl Db {
 
     /// Ship WAL frames with `gen > since` (follower / network).
     pub fn export_wal_since(&self, since: u64) -> Result<Vec<u8>, Error> {
+        if let Some(policy) = self.capability_policy() {
+            policy.check_stmt_allowed("export_wal", None)?;
+            if !policy.per_collection.is_empty() {
+                return Err(Error::permission_denied(
+                    "permission denied: `export_wal` forbidden under scoped per-collection policy",
+                )
+                .with_operation("export_wal"));
+            }
+        }
         let Some(p) = self.persist.as_ref() else {
             return Ok(Vec::new());
         };
         if p.wal_archive.is_some()
-            && p.wal_index.first().is_none_or(|&(first_g, _)| first_g > since.saturating_add(1))
+            && p.wal_index
+                .first()
+                .is_none_or(|&(first_g, _)| first_g > since.saturating_add(1))
         {
             return crate::persist::export_archived_wal_since(&p.dir, since);
         }
@@ -1743,7 +1890,10 @@ impl Db {
 
     /// Look up the `(dir, start_offset, end_offset, cur_gen)` byte range in `log` for
     /// frames strictly newer than `since` in `O(log N)` without performing file I/O.
-    pub(crate) fn wal_export_window(&self, since: u64) -> Option<(std::path::PathBuf, u64, u64, u64)> {
+    pub(crate) fn wal_export_window(
+        &self,
+        since: u64,
+    ) -> Option<(std::path::PathBuf, u64, u64, u64)> {
         let p = self.persist.as_ref()?;
         if p.has_segment_packs {
             return None;
@@ -1772,6 +1922,14 @@ impl Db {
             return Err(Error::runtime(
                 "apply_wal: refused on durable primary — use open_follower / bootstrap_follower",
             ));
+        }
+        if self.read_only && !self.follower {
+            return Err(Error::permission_denied(
+                "read-only database: apply_wal not allowed",
+            ));
+        }
+        if let Some(policy) = self.capability_policy() {
+            policy.check_stmt_allowed("import", None)?;
         }
 
         let mut to_apply: Vec<(&[u8], crate::persist::LogRecord)> = Vec::new();
@@ -1855,6 +2013,22 @@ impl Db {
             self.store.merge_extras_into(&mut self.catalog);
             self.store.ensure_fts(&self.catalog);
         }
+        if let Some(mut m) = self.col_mirrors.write().ok() {
+            m.clear();
+        }
+        if let Some(mut v) = self.vec_matrices.write().ok() {
+            v.clear();
+        }
+        if let Some(mut mv) = self.mat_views.write().ok() {
+            mv.clear();
+        }
+        if let Some(mut iv) = self.interval_indexes.write().ok() {
+            iv.clear();
+        }
+        #[cfg(feature = "gpu")]
+        if let Ok(mut gc) = self.gpu_cache.lock() {
+            *gc = Default::default();
+        }
         if let Some(p) = self.persist.as_mut() {
             if saw_schema {
                 p.catalog_hash = self.catalog.hash_str().to_string();
@@ -1935,21 +2109,29 @@ impl Db {
 
     /// Write a portable JSON backup of the current memory image.
     pub fn export_backup(&mut self, path: impl AsRef<Path>) -> Result<(), Error> {
-        if let Some(policy) = self.capability_policy() {
-            policy.check_stmt_allowed("export_backup", None)?;
-            if policy.allowed_import_root.is_some() {
-                policy.validate_sandboxed_path(path.as_ref())?;
-            }
+        if self.read_only {
+            return Err(Error::permission_denied(
+                "read-only database: export_backup not allowed",
+            ));
         }
-        if let Some(p) = self.persist.as_mut() {
+        let target_path = if let Some(policy) = self.capability_policy() {
+            policy.check_stmt_allowed("export_backup", None)?;
+            policy.validate_sandboxed_path(path.as_ref())?
+        } else {
+            path.as_ref().to_path_buf()
+        };
+        if !self.follower
+            && let Some(p) = self.persist.as_mut()
+        {
             self.store.checkpoint(p)?;
-        } else if self.store.is_native_disk()
+        } else if !self.follower
+            && self.store.is_native_disk()
             && !self.store.has_any_edges()
             && self.store.facts_len() == 0
         {
             self.checkpoint()?;
             if let Some(eng) = self.store.disk_engine_read() {
-                return eng.export_portable_backup_file(path.as_ref());
+                return eng.export_portable_backup_file(&target_path);
             }
         }
         let hash = self.catalog.hash_str().to_string();
@@ -1959,7 +2141,7 @@ impl Db {
             .and_then(|p| p.log.metadata().ok().map(|m| m.len()))
             .unwrap_or(0);
         let snap = self.store.capture_snapshot_at(hash, log_offset);
-        crate::persist::write_backup(path.as_ref(), &snap)
+        crate::persist::write_backup(&target_path, &snap)
     }
 
     /// Load a backup file into a fresh in-memory Db.
@@ -2020,7 +2202,10 @@ impl Db {
         self.query_cache.clear();
         self.seen_dml_hashes = [0; 16];
         self.reader_plan_cache = None;
-        *self.docs_projection.write().unwrap_or_else(|e| e.into_inner()) = None;
+        *self
+            .docs_projection
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         if let Ok(mut guard) = self.vec_matrices.write() {
             guard.clear();
         }
@@ -2113,6 +2298,7 @@ impl Db {
     }
 
     pub(crate) fn prepare_stmts_checked(&self, stmts: Vec<Stmt>) -> Result<Prepared, Error> {
+        let _re_guard = crate::eval::RegexQuotaScope::enter(self.quotas.max_regex_bytes);
         let (_, staged) = check::check_program(&stmts, &self.catalog)?;
         let plan_cat = staged.as_ref().unwrap_or(&self.catalog);
         let plan = Arc::new(plan::plan_program(&stmts, plan_cat)?);
@@ -2232,10 +2418,12 @@ impl Db {
     /// Only [`SyncMode::Full`] changes behaviour; other modes and non-durable databases
     /// just run the sources in order.
     pub fn execute_group_sync<S: AsRef<str>>(&mut self, sources: &[S]) -> Vec<Result<Done, Error>> {
-        self.group_sync(sources.len(), |db, i| db.run_src_ext(sources[i].as_ref(), false))
-            .into_iter()
-            .map(|r| r.map(|h| h.done))
-            .collect()
+        self.group_sync(sources.len(), |db, i| {
+            db.run_src_ext(sources[i].as_ref(), false)
+        })
+        .into_iter()
+        .map(|r| r.map(|h| h.done))
+        .collect()
     }
 
     /// Run `body` (a group of `n` commits) with per-commit fsync deferred, then make the
@@ -2298,8 +2486,14 @@ impl Db {
             results.extend((0..n).map(|i| run(db, i)));
         });
         if let Err(err) = synced {
-            if let Some((mem_bak, cat_bak, base_gen, saved_log_bytes, saved_idx_len, saved_writes)) =
-                savepoint
+            if let Some((
+                mem_bak,
+                cat_bak,
+                base_gen,
+                saved_log_bytes,
+                saved_idx_len,
+                saved_writes,
+            )) = savepoint
             {
                 self.rollback(Undo::Full(mem_bak), Some(cat_bak), base_gen);
                 if let Some(p) = self.persist.as_mut() {
@@ -2309,11 +2503,9 @@ impl Db {
                     // torn prefix of the failed group on replay — commits the callers
                     // were told had failed. A truncate failure is reported, not
                     // swallowed.
-                    if let Err(trunc_err) = crate::persist::truncate_log_with_sync(
-                        &mut p.log,
-                        saved_log_bytes,
-                        crate::persist::SyncMode::Full,
-                    ) {
+                    if let Err(trunc_err) =
+                        p.rollback_to_offset(saved_log_bytes, crate::persist::SyncMode::Full)
+                    {
                         let combined = Error::runtime(format!(
                             "group commit sync failed ({err}); WAL rollback truncate also failed: {trunc_err}"
                         ));
@@ -2322,7 +2514,6 @@ impl Db {
                         }
                         return results;
                     }
-                    p.log_bytes = saved_log_bytes;
                     p.wal_index.truncate(saved_idx_len);
                     p.writes_since_snapshot = saved_writes;
                     p.catalog_hash = self.catalog.hash_str().to_string();
@@ -2398,6 +2589,7 @@ impl Db {
     /// unique-key changes themselves.
     pub(crate) fn disk_overlay_point_dml(&self, collection: &str) -> bool {
         self.catalog.constraints.is_empty()
+            && !self.enforces_dml_rls(collection)
             && self
                 .catalog
                 .collection(collection)
@@ -2453,9 +2645,7 @@ impl Db {
                     }
                 }
             }
-        } else if !append_only
-            && let Some(cas) = cas
-        {
+        } else if !append_only && let Some(cas) = cas {
             for row in &rows {
                 let got = row_text(row, "hash").unwrap_or("");
                 if got != cas {
@@ -2560,7 +2750,7 @@ impl Db {
         plan: &Arc<Plan>,
         want_rows: bool,
     ) -> Result<Option<Handle>, Error> {
-        if !self.catalog.constraints.is_empty() {
+        if !self.catalog.constraints.is_empty() || self.enforces_dml_rls(collection) {
             return Ok(None);
         }
         let t0 = Instant::now();
@@ -2625,7 +2815,9 @@ impl Db {
                         continue;
                     };
                     if !seen_keys.insert((ki, text))
-                        || self.store.disk_unique_conflict(collection, key, row, None, key_now)
+                        || self
+                            .store
+                            .disk_unique_conflict(collection, key, row, None, key_now)
                     {
                         return Err(Error::runtime(
                             if collection == "docs" && key.fields == ["uri"] {
@@ -2649,7 +2841,8 @@ impl Db {
             }
         }
         self.maybe_embed_rows(collection, &mut rows)?;
-        let new_edges: Vec<crate::store::Edge> = match rows.first().and_then(|r| row_text(r, "id")) {
+        let new_edges: Vec<crate::store::Edge> = match rows.first().and_then(|r| row_text(r, "id"))
+        {
             Some(from_id) if !edges.is_empty() => edges
                 .iter()
                 .map(|e| crate::store::Edge {
@@ -2698,11 +2891,12 @@ impl Db {
                     let p = self.persist.as_mut().expect("persist checked");
                     self.store.durable_commit(p, pack)?;
                 }
-                self.store
-                    .apply_disk_overlay_ops_owned(vec![crate::disk::DiskWalOp::UpsertBatch {
+                self.store.apply_disk_overlay_ops_owned(vec![
+                    crate::disk::DiskWalOp::UpsertBatch {
                         table: collection.to_string(),
                         rows,
-                    }])?;
+                    },
+                ])?;
                 self.store.r#gen = self.store.r#gen.saturating_add(1);
                 if let Some(p) = self.persist.as_mut() {
                     self.store.maybe_checkpoint(p)?;
@@ -2883,7 +3077,13 @@ impl Db {
                 .collect();
             let updated =
                 self.patch_updated_row(collection, before, &record.fields, now, has_body, reembed)?;
-            self.cold_check_unique_keys(collection, &unique_keys, &old_keys, &updated, &mut seen_keys)?;
+            self.cold_check_unique_keys(
+                collection,
+                &unique_keys,
+                &old_keys,
+                &updated,
+                &mut seen_keys,
+            )?;
             if has_fks {
                 self.check_row_fks(collection, &updated)?;
             }
@@ -2926,30 +3126,23 @@ impl Db {
         plan: &Arc<Plan>,
         want_rows: bool,
     ) -> Result<Handle, Error> {
-        let has_incoming_fk = self
-            .catalog
-            .fks
-            .iter()
-            .any(|fk| fk.to_col == pd.collection);
+        let has_incoming_fk = self.catalog.fks.iter().any(|fk| fk.to_col == pd.collection);
         let can_id_only = !want_rows
             && pd.field == "id"
             && pd.collection != "facts"
-            && !has_incoming_fk;
+            && !has_incoming_fk
+            && !self.enforces_dml_rls(&pd.collection);
         let row = if can_id_only {
             if pd.append_only || pd.cas_each {
                 if !self.store.disk_has_key(&pd.collection, "id", &pd.key) {
                     return Err(Error::runtime("delete: no matching row"));
                 }
             } else {
-                let Some(found) = self
-                    .store
-                    .disk_engine_read()
-                    .and_then(|eng| {
-                        eng.get_projected_by_id(&pd.collection, &pd.key, &["id", "hash"])
-                            .ok()
-                            .flatten()
-                    })
-                else {
+                let Some(found) = self.store.disk_engine_read().and_then(|eng| {
+                    eng.get_projected_by_id(&pd.collection, &pd.key, &["id", "hash"])
+                        .ok()
+                        .flatten()
+                }) else {
                     return Err(Error::runtime("delete: no matching row"));
                 };
                 let got = row_text(&found, "hash").unwrap_or("");
@@ -2971,6 +3164,11 @@ impl Db {
             else {
                 return Err(Error::runtime("delete: no matching row"));
             };
+            if self.enforces_dml_rls(&pd.collection)
+                && !self.row_passes_col_filter(&pd.collection, &row, now_ms())
+            {
+                return Err(Error::runtime("delete: no matching row"));
+            }
             if !pd.append_only && !pd.cas_each {
                 let got = row_text(&row, "hash").unwrap_or("");
                 let cas = pd.cas.as_deref().unwrap_or("");
@@ -3027,7 +3225,9 @@ impl Db {
                 continue;
             }
             if updated.len() > 1
-                || eng.as_ref().is_some_and(|e| e.exists_by_id(collection, new_id))
+                || eng
+                    .as_ref()
+                    .is_some_and(|e| e.exists_by_id(collection, new_id))
             {
                 return Err(Error::runtime(format!("duplicate id: {new_id}")));
             }
@@ -3050,7 +3250,8 @@ impl Db {
             .zip(&rows)
             .filter_map(|(old, row)| {
                 let old = old.as_deref()?;
-                (row_text(row, "id") != Some(old)).then(|| Row::from([("id", Cell::from_text(old))]))
+                (row_text(row, "id") != Some(old))
+                    .then(|| Row::from([("id", Cell::from_text(old))]))
             })
             .collect();
         let update = Pack::Update {
@@ -3144,9 +3345,10 @@ impl Db {
         plan: &Arc<Plan>,
         want_rows: bool,
     ) -> Result<Handle, Error> {
-        let unique_keys = self
-            .store
-            .unique_keys_assigned(&pu.collection, pu.record.fields.iter().map(|(k, _)| k.as_str()));
+        let unique_keys = self.store.unique_keys_assigned(
+            &pu.collection,
+            pu.record.fields.iter().map(|(k, _)| k.as_str()),
+        );
         let has_guards = self
             .catalog
             .guards
@@ -3159,21 +3361,25 @@ impl Db {
                 let ks = k.as_str();
                 if ks != "id"
                     && (pu.cas_each || ks != "hash")
-                    && !unique_keys.iter().any(|uk| uk.fields.iter().any(|f| f == ks))
+                    && !unique_keys
+                        .iter()
+                        .any(|uk| uk.fields.iter().any(|f| f == ks))
                 {
                     skip.push(ks);
                 }
             }
             if will_reembed
-                && !unique_keys.iter().any(|uk| uk.fields.iter().any(|f| f == "embedding"))
+                && !unique_keys
+                    .iter()
+                    .any(|uk| uk.fields.iter().any(|f| f == "embedding"))
                 && !skip.contains(&"embedding")
             {
                 skip.push("embedding");
             }
         }
-        let Some(before) = self
-            .store
-            .disk_point_row_skipping(&pu.collection, &pu.field, &pu.key, &skip)
+        let Some(before) =
+            self.store
+                .disk_point_row_skipping(&pu.collection, &pu.field, &pu.key, &skip)
         else {
             return Err(Error::runtime("update: no matching row"));
         };
@@ -3188,12 +3394,18 @@ impl Db {
         }
         let needs_now = has_guards
             || !unique_keys.is_empty()
+            || self.enforces_dml_rls(&pu.collection)
             || pu
                 .record
                 .fields
                 .iter()
                 .any(|(_, v)| eval::value_needs_now(v));
         let now = if needs_now { now_ms() } else { 0 };
+        if self.enforces_dml_rls(&pu.collection)
+            && !self.row_passes_col_filter(&pu.collection, &before, now)
+        {
+            return Err(Error::runtime("update: no matching row"));
+        }
         self.check_row_update_guards(&pu.collection, &before, &pu.record.fields, now)?;
         let old_keys: smallvec::SmallVec<[Option<String>; 4]> = unique_keys
             .iter()
@@ -3210,6 +3422,7 @@ impl Db {
             has_body,
             will_reembed,
         )?;
+        self.check_row_dml_rls(&pu.collection, &updated, now)?;
         self.cold_check_unique_keys(
             &pu.collection,
             &unique_keys,
@@ -3235,7 +3448,11 @@ impl Db {
         })
     }
 
-    fn cold_program_stmts_eligible(&self, stmts: &[Stmt], allow_non_disk_write_check: bool) -> bool {
+    fn cold_program_stmts_eligible(
+        &self,
+        stmts: &[Stmt],
+        allow_non_disk_write_check: bool,
+    ) -> bool {
         let _ = allow_non_disk_write_check;
         stmts.iter().any(dml::stmt_writes)
             && stmts.iter().all(|stmt| match stmt {
@@ -3251,9 +3468,10 @@ impl Db {
                     collection, record, ..
                 } => {
                     self.disk_overlay_point_dml(collection)
-                        && !record.fields.iter().any(|(k, _)| {
-                            self.store.unique_key_needs_memory(collection, k)
-                        })
+                        && !record
+                            .fields
+                            .iter()
+                            .any(|(k, _)| self.store.unique_key_needs_memory(collection, k))
                 }
                 Stmt::Delete { collection, .. } => self.disk_overlay_point_dml(collection),
                 Stmt::Let { .. } | Stmt::Query(_) => true,
@@ -3279,7 +3497,11 @@ impl Db {
         let mut last: Option<Handle> = None;
         for (i, stmt) in stmts.iter().enumerate() {
             let rows_wanted = want_rows && i == last_idx;
-            let cw = if track_written { Some(&mut written) } else { None };
+            let cw = if track_written {
+                Some(&mut written)
+            } else {
+                None
+            };
             match stmt {
                 Stmt::Insert {
                     collection,
@@ -3407,9 +3629,10 @@ impl Db {
                     collection, record, ..
                 } => {
                     self.store.can_apply_disk_overlay(collection)
-                        && !record.fields.iter().any(|(k, _)| {
-                            self.store.unique_key_needs_memory(collection, k)
-                        })
+                        && !record
+                            .fields
+                            .iter()
+                            .any(|(k, _)| self.store.unique_key_needs_memory(collection, k))
                 }
                 Stmt::Insert {
                     collection,
@@ -3435,9 +3658,10 @@ impl Db {
                     collection, record, ..
                 } => {
                     self.store.can_apply_disk_overlay(collection)
-                        && !record.fields.iter().any(|(k, _)| {
-                            self.store.unique_key_needs_memory(collection, k)
-                        })
+                        && !record
+                            .fields
+                            .iter()
+                            .any(|(k, _)| self.store.unique_key_needs_memory(collection, k))
                 }
                 Stmt::Delete { collection, .. } => self.store.can_apply_disk_overlay(collection),
                 Stmt::Let { .. } | Stmt::Query(_) => true,
@@ -3490,9 +3714,8 @@ impl Db {
                     collection,
                     records,
                     edges,
-                } => self.cold_overlay_insert_edges(
-                    collection, records, edges, None, plan, want_rows,
-                ),
+                } => self
+                    .cold_overlay_insert_edges(collection, records, edges, None, plan, want_rows),
                 _ => Ok(None),
             }
         } else {
@@ -3655,17 +3878,14 @@ impl Db {
                 // Same contract as `group_sync`: the rollback truncate must be durable,
                 // otherwise a crash can resurrect a torn prefix of the failed batch on
                 // replay. A truncate failure is reported, not swallowed.
-                if let Err(trunc_err) = crate::persist::truncate_log_with_sync(
-                    &mut p.log,
-                    saved_log_bytes,
-                    crate::persist::SyncMode::Full,
-                ) {
+                if let Err(trunc_err) =
+                    p.rollback_to_offset(saved_log_bytes, crate::persist::SyncMode::Full)
+                {
                     self.store.r#gen = base_gen;
                     return Err(Error::runtime(format!(
                         "commit failed ({err}); WAL rollback truncate also failed: {trunc_err}"
                     )));
                 }
-                p.log_bytes = saved_log_bytes;
                 p.wal_index.truncate(saved_idx_len);
                 p.writes_since_snapshot = saved_writes;
             }
@@ -3739,9 +3959,7 @@ impl Db {
             return Ok(());
         }
         match pack {
-            Pack::Update { collection, rows }
-                if self.store.can_apply_disk_overlay(collection) =>
-            {
+            Pack::Update { collection, rows } if self.store.can_apply_disk_overlay(collection) => {
                 if rows.is_empty() {
                     return Ok(());
                 }
@@ -3759,9 +3977,7 @@ impl Db {
                 self.sync_disk_table_count(collection, nrows);
                 Ok(())
             }
-            Pack::Delete { collection, rows }
-                if self.store.can_apply_disk_overlay(collection) =>
-            {
+            Pack::Delete { collection, rows } if self.store.can_apply_disk_overlay(collection) => {
                 if rows.is_empty() {
                     return Ok(());
                 }
@@ -3939,9 +4155,7 @@ impl Db {
             self.store.durable_commit(p, pack.clone())?;
         }
         match pack {
-            Pack::Update { collection, rows }
-                if self.store.can_apply_disk_overlay(&collection) =>
-            {
+            Pack::Update { collection, rows } if self.store.can_apply_disk_overlay(&collection) => {
                 if !rows.is_empty() {
                     self.invalidate_disk_table_caches(&collection);
                     let nrows = {
@@ -3957,9 +4171,7 @@ impl Db {
                     self.sync_disk_table_count(&collection, nrows);
                 }
             }
-            Pack::Delete { collection, rows }
-                if self.store.can_apply_disk_overlay(&collection) =>
-            {
+            Pack::Delete { collection, rows } if self.store.can_apply_disk_overlay(&collection) => {
                 if rows.len() == 1 {
                     if let Some(id) = row_text(&rows[0], "id") {
                         self.invalidate_disk_table_caches(&collection);
@@ -4067,9 +4279,9 @@ impl Db {
         want_rows: bool,
         tx_mode: bool,
     ) -> Result<(Option<Cell>, Option<u8>, Vec<Row>), Error> {
-        let (has_unique_idx, wing_idx_kind) =
-            if self.catalog.runtime_hash_u64() == pu.prepared_cat_hash
-                && self.store.indexes.len() == pu.prepared_indexes_len
+        let (has_unique_idx, wing_idx_kind) = if self.catalog.runtime_hash_u64()
+            == pu.prepared_cat_hash
+            && self.store.indexes.len() == pu.prepared_indexes_len
         {
             (pu.has_unique_idx, pu.wing_idx_kind)
         } else {
@@ -4209,7 +4421,8 @@ impl Db {
                             let old_k = Some(crate::index::LiveIndex::single_cell_key(
                                 prev_cell.as_ref().unwrap_or(&Cell::Null),
                             ));
-                            let new_k = Some(crate::index::LiveIndex::single_cell_key(new_wing_cell));
+                            let new_k =
+                                Some(crate::index::LiveIndex::single_cell_key(new_wing_cell));
                             if let Err(e) = live_idx.update_keys(idx, old_k, new_k) {
                                 if let Some(prev) = prev_cell {
                                     if let Some(ws) = wing_slot_used
@@ -4467,6 +4680,7 @@ impl Db {
                 "follower: read-only — apply_wal for replication, open primary for writes",
             ));
         }
+        let _re_guard = crate::eval::RegexQuotaScope::enter(self.quotas.max_regex_bytes);
         let can_coalesce_wing_update = point_update.is_some_and(|pu| pu.is_docs_wing_only)
             && self.store.deferred_doc_wing_updates.len()
                 < self.store.deferred_doc_wing_updates.inline_size();
@@ -4502,6 +4716,7 @@ impl Db {
                 self.store.try_promote_disk_col(&pd.collection)?;
             }
             if !self.is_durable()
+                && !self.enforces_dml_rls(&pd.collection)
                 && pd.collection == "docs"
                 && self.store.r#gen == pd.prepared_gen
                 && self.store.docs_epoch == pd.prepared_docs_epoch
@@ -4538,6 +4753,12 @@ impl Db {
                     None => return Err(Error::runtime("delete: no matching row")),
                 }
             };
+            if self.enforces_dml_rls(&pd.collection) {
+                let rows = self.store.collection(&pd.collection);
+                if !self.row_passes_col_filter(&pd.collection, &rows[idx], now_ms()) {
+                    return Err(Error::runtime("delete: no matching row"));
+                }
+            }
             if !pd.append_only && !pd.cas_each {
                 let rows = self.store.collection(&pd.collection);
                 let got = row_text(&rows[idx], "hash").unwrap_or("");
@@ -4605,9 +4826,11 @@ impl Db {
             // Assigning a unique-indexed field needs a uniqueness check against the whole
             // collection, which only the promoted in-memory index provides.
             if self.disk_overlay_point_dml(&pu.collection)
-                && !pu.record.fields.iter().any(|(k, _)| {
-                    self.store.unique_key_needs_memory(&pu.collection, k)
-                })
+                && !pu
+                    .record
+                    .fields
+                    .iter()
+                    .any(|(k, _)| self.store.unique_key_needs_memory(&pu.collection, k))
             {
                 return self.exec_cold_point_update(pu, plan, want_rows);
             }
@@ -4634,7 +4857,7 @@ impl Db {
                     None => return Err(Error::runtime("update: no matching row")),
                 }
             };
-            if self.can_fast_docs_wing_update(pu) {
+            if !self.enforces_dml_rls(&pu.collection) && self.can_fast_docs_wing_update(pu) {
                 let (_, _, out_rows) =
                     self.exec_docs_wing_update_core(pu, idx, want_rows, false)?;
                 self.store.r#gen = self.store.r#gen.saturating_add(1);
@@ -4664,6 +4887,11 @@ impl Db {
             let updated = {
                 let rows = self.store.collection(&pu.collection);
                 let before_ref = &rows[idx];
+                if self.enforces_dml_rls(&pu.collection)
+                    && !self.row_passes_col_filter(&pu.collection, before_ref, now_ms())
+                {
+                    return Err(Error::runtime("update: no matching row"));
+                }
                 if !pu.cas_each {
                     let got = row_text(before_ref, "hash").unwrap_or("");
                     let cas = pu.cas.as_deref().unwrap_or("");
@@ -4674,7 +4902,12 @@ impl Db {
                     }
                 }
                 if has_guards {
-                    self.check_row_update_guards(&pu.collection, before_ref, &pu.record.fields, now)?;
+                    self.check_row_update_guards(
+                        &pu.collection,
+                        before_ref,
+                        &pu.record.fields,
+                        now,
+                    )?;
                 }
                 self.check_update_id(&pu.collection, &pu.record, &[idx], now)?;
                 self.patch_updated_row(
@@ -4686,6 +4919,10 @@ impl Db {
                     reembed,
                 )?
             };
+            if self.enforces_dml_rls(&pu.collection) {
+                let rls_now = if now != 0 { now } else { now_ms() };
+                self.check_row_dml_rls(&pu.collection, &updated, rls_now)?;
+            }
             if !self.catalog.fks.is_empty() {
                 self.check_row_fks(&pu.collection, &updated)?;
             }
@@ -4782,7 +5019,9 @@ impl Db {
             }
             let has_fts = !self.store.fts.is_empty() && self.store.fts.contains_key(&pu.collection);
             let before = {
-                let b = std::mem::take(&mut self.store.collections.get_mut(&pu.collection).unwrap()[idx]);
+                let b = std::mem::take(
+                    &mut self.store.collections.get_mut(&pu.collection).unwrap()[idx],
+                );
                 self.store
                     .row_maps_sync_updated(&pu.collection, idx, &b, &updated);
                 self.store.collections.get_mut(&pu.collection).unwrap()[idx] = updated;
@@ -4880,7 +5119,10 @@ impl Db {
         #[cfg(not(feature = "gpu"))]
         let has_gpu_agg = false;
 
-        if !has_gpu_agg && self.quotas.max_query_alloc_bytes.is_none() && let Some(agg) = agg_plan {
+        if !has_gpu_agg
+            && self.quotas.max_query_alloc_bytes.is_none()
+            && let Some(agg) = agg_plan
+        {
             let t0 = Instant::now();
             let now = if agg.needs_now { now_ms() } else { 0 };
             let rows = self.execute_agg_plan(agg, now)?;
@@ -4898,14 +5140,7 @@ impl Db {
             });
         }
 
-        self.run_bound_stmts(
-            stmts,
-            plan,
-            writes,
-            append_only,
-            schema,
-            want_rows,
-        )
+        self.run_bound_stmts(stmts, plan, writes, append_only, schema, want_rows)
     }
 
     pub(crate) fn run_bound_stmts(
@@ -4968,9 +5203,10 @@ impl Db {
             },
         ] = stmts
             && self.disk_overlay_point_dml(collection)
-            && !record.fields.iter().any(|(k, _)| {
-                self.store.unique_key_needs_memory(collection, k)
-            })
+            && !record
+                .fields
+                .iter()
+                .any(|(k, _)| self.store.unique_key_needs_memory(collection, k))
         {
             return self.cold_overlay_update(
                 collection,
@@ -5280,6 +5516,8 @@ impl Db {
         stmts: &[Stmt],
         plan: &Arc<Plan>,
     ) -> Result<Handle, Error> {
+        self.check_capability_stmts(stmts)?;
+        let _re_guard = crate::eval::RegexQuotaScope::enter(self.quotas.max_regex_bytes);
         let t0 = Instant::now();
         let (rows, message, pack) = self.exec_program_readonly(stmts)?;
         debug_assert!(pack.is_none());
@@ -5299,11 +5537,7 @@ impl Db {
     }
 
     #[inline]
-    pub(crate) fn check_query_alloc_bytes(
-        &self,
-        bytes: usize,
-        context: &str,
-    ) -> Result<(), Error> {
+    pub(crate) fn check_query_alloc_bytes(&self, bytes: usize, context: &str) -> Result<(), Error> {
         if let Some(budget) = self.quotas.max_query_alloc_bytes
             && bytes > budget
         {
@@ -5375,6 +5609,7 @@ impl Db {
     }
 
     fn exec_program_readonly(&self, stmts: &[Stmt]) -> Result<StmtOut, Error> {
+        let _re_guard = crate::eval::RegexQuotaScope::enter(self.quotas.max_regex_bytes);
         let mut bindings: BTreeMap<String, Vec<Row>> = BTreeMap::new();
         let mut last_rows = Vec::new();
         let mut last_msg = None;
@@ -5652,6 +5887,13 @@ impl Db {
             self.store.next_id = prev_next_id;
             return Err(e);
         }
+        if self.enforces_dml_rls(collection) {
+            let rls_now = if now != 0 { now } else { now_ms() };
+            if let Err(e) = self.check_row_dml_rls(collection, &row, rls_now) {
+                self.store.next_id = prev_next_id;
+                return Err(e);
+            }
+        }
         if needs_embed
             && let Err(e) = self.maybe_embed_rows(collection, std::slice::from_mut(&mut row))
         {
@@ -5791,12 +6033,19 @@ impl Db {
         // A single point `update` / `delete` on a cold collection has an overlay fast path
         // only in its prepared form; check `point_key` first so non-point DML never clones `stmts`.
         let is_cold_point_candidate = match stmts.as_slice() {
-            [Stmt::Update {
-                collection, pred, ..
-            }] => self.disk_overlay_point_dml(collection) && pred.as_ref().and_then(point_key).is_some(),
-            [Stmt::Delete {
-                collection, pred, ..
-            }] => self.disk_overlay_point_dml(collection) && point_key(pred).is_some(),
+            [
+                Stmt::Update {
+                    collection, pred, ..
+                },
+            ] => {
+                self.disk_overlay_point_dml(collection)
+                    && pred.as_ref().and_then(point_key).is_some()
+            }
+            [
+                Stmt::Delete {
+                    collection, pred, ..
+                },
+            ] => self.disk_overlay_point_dml(collection) && point_key(pred).is_some(),
             _ => false,
         };
         if is_cold_point_candidate {
@@ -5821,6 +6070,7 @@ impl Db {
 
     /// Build or rebuild an HNSW approximate nearest-neighbor vector index for a collection.
     pub fn build_hnsw(&mut self, collection: &str) -> Result<(), Error> {
+        self.require_ddl_col(Some(collection))?;
         self.store.build_hnsw(collection, 16, 64);
         Ok(())
     }
@@ -5834,12 +6084,14 @@ impl Db {
 
     /// Build or rebuild a compact SQ8-quantized HNSW vector index for a collection (75% less RAM).
     pub fn build_hnsw_sq8(&mut self, collection: &str) -> Result<(), Error> {
+        self.require_ddl_col(Some(collection))?;
         self.store.build_hnsw_sq8(collection, 16, 64);
         Ok(())
     }
 
     /// Quantize an existing collection's HNSW vector index to SQ8 in-place.
     pub fn quantize_hnsw(&mut self, collection: &str) -> Result<bool, Error> {
+        self.require_ddl_col(Some(collection))?;
         Ok(self.store.quantize_hnsw(collection))
     }
 
@@ -5866,7 +6118,9 @@ impl Db {
         }
         let n = batch.n();
         if batch.cols.iter().any(|c| c.len() != n) {
-            return Err(Error::runtime("insert_batch: columns have different lengths"));
+            return Err(Error::runtime(
+                "insert_batch: columns have different lengths",
+            ));
         }
         if n == 0 {
             return Ok(Done {
@@ -5952,9 +6206,7 @@ impl Db {
                 .map(|r| crate::ast::Record {
                     fields: r
                         .into_iter()
-                        .filter_map(|(k, c)| {
-                            c.text_shared().map(|s| (k, Value::String(s)))
-                        })
+                        .filter_map(|(k, c)| c.text_shared().map(|s| (k, Value::String(s))))
                         .collect(),
                 })
                 .collect();
@@ -6029,6 +6281,12 @@ impl Db {
                 false,
                 now_ms(),
             )?;
+            if self.enforces_dml_rls(collection) {
+                let rls_now = now_ms();
+                for row in &rows {
+                    self.check_row_dml_rls(collection, row, rls_now)?;
+                }
+            }
 
             let mut seen_ids: FxHashSet<String> = FxHashSet::default();
             let mut seen_uris: FxHashSet<String> = FxHashSet::default();
@@ -6350,7 +6608,9 @@ impl Db {
                 // Without nulls every row has the batch's fields, in one sorted order.
                 all_uniform: !has_null,
                 all_embedded: !needs_embed,
-                needs_id: rows.iter().any(|r| r.get("id").and_then(Cell::text).is_none()),
+                needs_id: rows
+                    .iter()
+                    .any(|r| r.get("id").and_then(Cell::text).is_none()),
                 lossless_cols: false,
                 hashing_dim,
                 now,
@@ -6373,18 +6633,22 @@ impl Db {
     /// Range filters on the cluster key then skip most zone-map blocks. Requires the
     /// collection to be in the disk tier already.
     pub fn set_cluster_key(&mut self, collection: &str, field: Option<&str>) -> Result<(), Error> {
+        self.require_ddl_col(Some(collection))?;
         self.store.set_disk_cluster_key(collection, field)
     }
 
     /// Compact a cold collection now: checkpoint, reclaim deleted rows, merge its segments
     /// and, when a cluster key is declared, rewrite it in key order across segments.
     pub fn compact_collection(&mut self, collection: &str) -> Result<(), Error> {
+        self.require_ddl_col(Some(collection))?;
         if !self.store.is_disk_backed(collection) {
             return Err(Error::runtime(format!(
                 "compact: {collection} is not in the disk tier"
             )));
         }
-        self.store.disk_compact_requests.push(collection.to_string());
+        self.store
+            .disk_compact_requests
+            .push(collection.to_string());
         self.checkpoint()
     }
 
@@ -6397,7 +6661,9 @@ impl Db {
     /// them scan dense codes instead of rows. The mirror is rebuilt on the first read
     /// after any write; it is not persisted. An empty `fields` drops the declaration.
     pub fn declare_columns(&mut self, collection: &str, fields: &[&str]) -> Result<(), Error> {
-        if !self.store.collections.contains_key(collection) || self.store.is_disk_backed(collection) {
+        self.require_ddl_col(Some(collection))?;
+        if !self.store.collections.contains_key(collection) || self.store.is_disk_backed(collection)
+        {
             return Err(Error::runtime(format!(
                 "declare columns: no in-memory collection `{collection}`"
             )));
@@ -6424,9 +6690,7 @@ impl Db {
         let changed = self.catalog_soa != enabled;
         self.catalog_soa = enabled;
         self.reader_cache = None;
-        if changed
-            && let Ok(mut cache) = self.col_mirrors.write()
-        {
+        if changed && let Ok(mut cache) = self.col_mirrors.write() {
             cache.clear();
         }
     }
@@ -6471,10 +6735,7 @@ impl Db {
             (None, Some(cf)) => cf.as_slice(),
             (None, None) => return None,
         };
-        let mut cache = self
-            .col_mirrors
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut cache = self.col_mirrors.write().unwrap_or_else(|e| e.into_inner());
         match cache.get(name) {
             Some(m)
                 if m.epoch == epoch
@@ -6521,6 +6782,8 @@ impl Db {
             query_src,
             &self.catalog,
         )?);
+        self.require_ddl_col(Some(&view.collection))?;
+        self.require_read_col(&view.collection)?;
         let _ = view.evaluate(&self.store, &self.quotas, false)?;
         self.mat_views
             .write()
@@ -6531,6 +6794,15 @@ impl Db {
     }
 
     pub fn drop_materialized_view(&mut self, name: &str) -> bool {
+        let col_opt = self
+            .mat_views
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(name)
+            .map(|v| v.collection.clone());
+        if self.require_ddl_col(col_opt.as_deref()).is_err() {
+            return false;
+        }
         let removed = self
             .mat_views
             .write()
@@ -6568,8 +6840,13 @@ impl Db {
             .get(name)
             .cloned()
             .ok_or_else(|| Error::runtime(format!("unknown materialized view: {name}")))?;
+        self.require_read_col(&view.collection)?;
         view.evaluate(&self.store, &self.quotas, false)?
-            .ok_or_else(|| Error::runtime(format!("materialized view '{name}' unavailable on cold/deferred collection")))
+            .ok_or_else(|| {
+                Error::runtime(format!(
+                    "materialized view '{name}' unavailable on cold/deferred collection"
+                ))
+            })
     }
 
     pub(crate) fn try_materialized_view_query(
@@ -6598,6 +6875,7 @@ impl Db {
         start_field: &str,
         end_field: &str,
     ) -> Result<(), Error> {
+        self.require_ddl_col(Some(collection))?;
         let Some(cdef) = self.catalog.collection(collection) else {
             return Err(Error::new(format!("unknown collection: {collection}")));
         };
@@ -6641,6 +6919,9 @@ impl Db {
         start_field: &str,
         end_field: &str,
     ) -> bool {
+        if self.require_ddl_col(Some(collection)).is_err() {
+            return false;
+        }
         let mut list = self
             .interval_indexes
             .write()
@@ -6712,7 +6993,12 @@ impl Db {
             .collect())
     }
 
-    pub(crate) fn has_matching_interval_index(&self, collection: &str, pred: &Pred, now: i64) -> bool {
+    pub(crate) fn has_matching_interval_index(
+        &self,
+        collection: &str,
+        pred: &Pred,
+        now: i64,
+    ) -> bool {
         let list = self
             .interval_indexes
             .read()
@@ -6763,6 +7049,7 @@ impl Db {
             base_gen,
             base_next_id,
             committed: false,
+            suppress_close_mark: false,
             undo: Undo::None,
             cat_backup: None,
             packs: Vec::new(),
@@ -6808,7 +7095,11 @@ impl Db {
 
     /// Insert pre-built [`Row`]s into `collection`, enforcing active [`crate::catalog::SchemaMode`],
     /// [`crate::catalog::FieldNullability`], [`crate::catalog::UnionType`], and named constraints (`LIN-0493`..`LIN-0495`).
-    pub fn insert_rows_checked(&mut self, collection: &str, mut rows: Vec<Row>) -> Result<Done, Error> {
+    pub fn insert_rows_checked(
+        &mut self,
+        collection: &str,
+        mut rows: Vec<Row>,
+    ) -> Result<Done, Error> {
         if let Some(policy) = &self.capability_policy {
             policy.check_stmt_allowed("insert", Some(collection))?;
         }
@@ -7088,10 +7379,8 @@ impl Db {
             })?
             .collection
             .clone();
-        let mut mig = crate::constraints::StagedConstraintMigration::new_inspector(
-            name.to_string(),
-            col,
-        );
+        let mut mig =
+            crate::constraints::StagedConstraintMigration::new_inspector(name.to_string(), col);
         mig.mark_validated(self, target_mode)
     }
 
@@ -7116,6 +7405,8 @@ impl Db {
                 self.quotas.max_ast_bytes
             )));
         }
+        self.check_capability_stmts(&stmts)?;
+        let _re_guard = crate::eval::RegexQuotaScope::enter(self.quotas.max_regex_bytes);
         let (_, staged) = check::check_program(&stmts, &self.catalog)?;
         let plan_cat = staged.as_ref().unwrap_or(&self.catalog);
         let plan = Arc::new(plan::plan_program(&stmts, plan_cat)?);
@@ -7292,21 +7583,24 @@ impl Db {
         });
         if let Err(err) = synced {
             let mut returned_err = err.clone();
-            if let Some((mem_bak, cat_bak, base_gen, saved_log_bytes, saved_idx_len, saved_writes)) =
-                savepoint
+            if let Some((
+                mem_bak,
+                cat_bak,
+                base_gen,
+                saved_log_bytes,
+                saved_idx_len,
+                saved_writes,
+            )) = savepoint
             {
                 self.rollback(Undo::Full(mem_bak), Some(cat_bak), base_gen);
                 if let Some(p) = self.persist.as_mut() {
-                    if let Err(trunc_err) = crate::persist::truncate_log_with_sync(
-                        &mut p.log,
-                        saved_log_bytes,
-                        crate::persist::SyncMode::Full,
-                    ) {
+                    if let Err(trunc_err) =
+                        p.rollback_to_offset(saved_log_bytes, crate::persist::SyncMode::Full)
+                    {
                         returned_err = Error::runtime(format!(
                             "group commit sync failed ({err}); WAL rollback truncate also failed: {trunc_err}"
                         ));
                     } else {
-                        p.log_bytes = saved_log_bytes;
                         p.wal_index.truncate(saved_idx_len);
                         p.writes_since_snapshot = saved_writes;
                         if saved_log_bytes == 0 {
@@ -7325,7 +7619,11 @@ impl Db {
     }
 
     pub fn explain_as(&mut self, src: &str, graph: Option<GraphFmt>) -> Result<String, Error> {
-        let stmts = parse::parse_program(src)?;
+        let stmts = parse::parse_program_with_limits(
+            src,
+            self.quotas.max_query_bytes,
+            self.quotas.max_ast_depth,
+        )?;
         self.explain_stmts(stmts, graph, Some(src))
     }
 
@@ -7340,6 +7638,8 @@ impl Db {
         graph: Option<GraphFmt>,
         run_src: Option<&str>,
     ) -> Result<String, Error> {
+        self.check_capability_stmts(&stmts)?;
+        let _re_guard = crate::eval::RegexQuotaScope::enter(self.quotas.max_regex_bytes);
         let (_, staged) = check::check_program(&stmts, &self.catalog)?;
         let plan_cat = staged.as_ref().unwrap_or(&self.catalog);
         let mut plan = plan::plan_program(&stmts, plan_cat)?;
@@ -7380,25 +7680,50 @@ impl Db {
 
     /// Stable index-order top-k for an equality prefix followed by the sort column.
     fn ordered_index_top_k(&self, q: &Query, now: i64) -> Option<Vec<Row>> {
-        let Source::Collection(name) = &q.source else { return None };
-        let [Step::Filter(pred), middle @ .., Step::Take { n: Some(limit) }] =
-            q.steps.as_slice() else { return None };
-        if self.store.is_disk_backed(name) || (name == "docs" && self.store.has_deferred_doc_ops()) {
+        let Source::Collection(name) = &q.source else {
+            return None;
+        };
+        let [
+            Step::Filter(pred),
+            middle @ ..,
+            Step::Take { n: Some(limit) },
+        ] = q.steps.as_slice()
+        else {
+            return None;
+        };
+        if self.store.is_disk_backed(name) || (name == "docs" && self.store.has_deferred_doc_ops())
+        {
             return None;
         }
         let (sorts, mut skip) = match middle {
             [sorts @ .., Step::Skip { n }] => (sorts, (*n).max(0) as usize),
             sorts => (sorts, 0),
         };
-        let Step::Sort { desc, .. } = sorts.first()? else { return None };
+        let Step::Sort { desc, .. } = sorts.first()? else {
+            return None;
+        };
         let schema = self.catalog.collection(name)?;
         // Successive stable sorts make the last sort the most significant key.
-        let sort_keys = sorts.iter().rev().map(|step| {
-            let Step::Sort { field, desc: direction } = step else { return None };
-            let key = field.leaf()?;
-            (direction == desc && matches!(schema.field(key)?.ty,
-                crate::catalog::Type::I64 | crate::catalog::Type::Time)).then_some(key)
-        }).collect::<Option<Vec<_>>>()?;
+        let sort_keys = sorts
+            .iter()
+            .rev()
+            .map(|step| {
+                let Step::Sort {
+                    field,
+                    desc: direction,
+                } = step
+                else {
+                    return None;
+                };
+                let key = field.leaf()?;
+                (direction == desc
+                    && matches!(
+                        schema.field(key)?.ty,
+                        crate::catalog::Type::I64 | crate::catalog::Type::Time
+                    ))
+                .then_some(key)
+            })
+            .collect::<Option<Vec<_>>>()?;
         let (access, covered) = self.catalog.indexes_on(name).into_iter().find_map(|def| {
             let prefix = def.fields.len().checked_sub(sort_keys.len())?;
             if prefix == 0 || def.fields[prefix..] != sort_keys[..] {
@@ -7418,7 +7743,8 @@ impl Db {
             let mut slots = eval::PredSlots::new(pred);
             index.seek_ordered_limit(&access, now, *desc, |pos| {
                 if let Some(row) = self.store.get_by_idx(name, pos)
-                    && (covered || slots.eval(row, now)) {
+                    && (covered || slots.eval(row, now))
+                {
                     if skip > 0 {
                         skip -= 1;
                     } else {
@@ -7455,7 +7781,9 @@ impl Db {
             || self.uses_gpu_sort(q)
             || self.uses_gpu_graph(q);
         if !gpu_filter {
-            if bindings.is_empty() && let Some(rows) = self.ordered_index_top_k(q, now) {
+            if bindings.is_empty()
+                && let Some(rows) = self.ordered_index_top_k(q, now)
+            {
                 self.check_query_alloc_rows(&rows, 0, "ordered_index_top_k")?;
                 return Ok(rows);
             }
@@ -7840,8 +8168,10 @@ impl Db {
                                 .map(crate::store::row_byte_size)
                                 .sum::<usize>()
                                 / sample_n;
-                            let build_est =
-                                right_rows.len().min(rows.len().saturating_mul(4)).saturating_mul(avg_r.max(24));
+                            let build_est = right_rows
+                                .len()
+                                .min(rows.len().saturating_mul(4))
+                                .saturating_mul(avg_r.max(24));
                             self.check_query_alloc_rows(&rows, build_est, "join")?;
                         }
                     }
@@ -7898,7 +8228,9 @@ impl Db {
                         && !bindings.contains_key(collection)
                         && !self.store.is_disk_backed(collection)
                         && step_idx > 0
-                        && q.steps[..step_idx].iter().all(|s| matches!(s, Step::Filter(_)))
+                        && q.steps[..step_idx]
+                            .iter()
+                            .all(|s| matches!(s, Step::Filter(_)))
                         && let Some(Step::Take { n: Some(n) }) = q.steps[step_idx + 1..]
                             .iter()
                             .find(|step| !matches!(step, Step::Project(_) | Step::Without(_)))
@@ -8006,8 +8338,10 @@ impl Db {
                 Step::Summarize { specs, by } => {
                     implicit_take = false;
                     saw_agg = true;
-                    let sum_f64_flags =
-                        agg::sum_f64_flags_for(self.catalog.collections.get(primary.as_ref()), specs);
+                    let sum_f64_flags = agg::sum_f64_flags_for(
+                        self.catalog.collections.get(primary.as_ref()),
+                        specs,
+                    );
                     rows = agg::agg_summarize(
                         &rows,
                         None,
@@ -8025,15 +8359,8 @@ impl Db {
                 Step::ArgExtremum { is_max, order, by } => {
                     implicit_take = false;
                     saw_agg = true;
-                    rows = agg::agg_arg_extremum(
-                        &rows,
-                        None,
-                        now,
-                        *is_max,
-                        order,
-                        by,
-                        eff_agg_bytes,
-                    )?;
+                    rows =
+                        agg::agg_arg_extremum(&rows, None, now, *is_max, order, by, eff_agg_bytes)?;
                     if has_alloc_budget {
                         self.check_query_alloc_rows(&rows, 0, "arg_extremum")?;
                     }
@@ -8099,11 +8426,7 @@ impl Db {
                     };
                     if has_alloc_budget {
                         let retained = top_k.map_or(rows.len(), |k| rows.len().min(k));
-                        self.check_query_alloc_rows(
-                            &rows,
-                            retained.saturating_mul(24),
-                            "sort",
-                        )?;
+                        self.check_query_alloc_rows(&rows, retained.saturating_mul(24), "sort")?;
                     }
                     sort_rows_top_k(&mut rows, field, *desc, top_k);
                 }
@@ -8291,7 +8614,9 @@ impl Db {
             }
         }
 
-        let index_scratch_bytes = winners.len().saturating_mul(std::mem::size_of::<usize>() + 16);
+        let index_scratch_bytes = winners
+            .len()
+            .saturating_mul(std::mem::size_of::<usize>() + 16);
         self.check_query_alloc_bytes(index_scratch_bytes, "top_k_sort")?;
 
         let (mut rows, tail_rest): (Vec<Row>, &[Step]) = match tail.first() {
@@ -8299,16 +8624,11 @@ impl Db {
                 let names: SmallVec<[Cow<'_, str>; 8]> =
                     fields.iter().map(Field::as_cow_str).collect();
                 let mut proj = SliceRowProjector::new(&names);
-                let projected: Vec<Row> = winners
-                    .into_iter()
-                    .map(|i| proj.project(&col[i]))
-                    .collect();
+                let projected: Vec<Row> =
+                    winners.into_iter().map(|i| proj.project(&col[i])).collect();
                 (projected, &tail[1..])
             }
-            _ => (
-                winners.into_iter().map(|i| col[i].clone()).collect(),
-                tail,
-            ),
+            _ => (winners.into_iter().map(|i| col[i].clone()).collect(), tail),
         };
         self.check_query_alloc_rows(&rows, index_scratch_bytes, "top_k_sort")?;
 
@@ -8523,9 +8843,8 @@ impl Db {
             };
             let max_take = limit.unwrap_or(usize::MAX);
             let mut rows = if limit.is_none() && n >= 1024 {
-                crate::store::take_recycled_id_title_vec().unwrap_or_else(|| {
-                    Vec::with_capacity((codes.len() / 2 + 16).min(codes.len()))
-                })
+                crate::store::take_recycled_id_title_vec()
+                    .unwrap_or_else(|| Vec::with_capacity((codes.len() / 2 + 16).min(codes.len())))
             } else {
                 Vec::with_capacity(limit.unwrap_or(codes.len() / 2 + 16).min(codes.len()))
             };
@@ -8539,8 +8858,12 @@ impl Db {
                     let matches = |base: usize, keys: &[u8], cached: &[Row]| {
                         let mut cached = cached.iter();
                         for (offset, &key) in keys.iter().enumerate() {
-                            if key != code { continue; }
-                            let Some(row) = cached.next() else { return false };
+                            if key != code {
+                                continue;
+                            }
+                            let Some(row) = cached.next() else {
+                                return false;
+                            };
                             let i = base + offset;
                             if !row.shape_arc().is_some_and(|s| Arc::ptr_eq(s, shape))
                                 || !matches!(row.cells_slice(), [Cell::Text(id), Cell::Text(title)]
@@ -8563,12 +8886,20 @@ impl Db {
             }
             let mut emitted = 0usize;
             let mut emit = |i: usize| {
-                write_or_push_id_title(&mut rows, emitted, reuse_len, shape, &docs_id[i], &docs_title[i]);
+                write_or_push_id_title(
+                    &mut rows,
+                    emitted,
+                    reuse_len,
+                    shape,
+                    &docs_id[i],
+                    &docs_title[i],
+                );
                 emitted += 1;
             };
             // Dense matches make repeatedly searching for the next byte more expensive
             // than walking the dictionary codes once. The sample only selects the scan.
-            let dense = limit.is_none() && codes.len() >= 1024
+            let dense = limit.is_none()
+                && codes.len() >= 1024
                 && codes[..64].iter().filter(|&&value| value == code).count() >= 16;
             if dense {
                 for (i, &value) in codes.iter().enumerate() {
@@ -8577,7 +8908,9 @@ impl Db {
                     }
                 }
             } else {
-                memchr::memchr_iter(code, codes).take(max_take).for_each(emit);
+                memchr::memchr_iter(code, codes)
+                    .take(max_take)
+                    .for_each(emit);
             }
             rows.truncate(emitted);
             return Some(rows);
@@ -8672,8 +9005,7 @@ impl Db {
             }
             return r;
         }
-        let names: SmallVec<[Cow<'_, str>; 8]> =
-            fields.iter().map(Field::as_cow_str).collect();
+        let names: SmallVec<[Cow<'_, str>; 8]> = fields.iter().map(Field::as_cow_str).collect();
         if self.store.is_disk_backed(name)
             && let Some(eng) = self.store.disk_engine_read()
         {
@@ -8767,7 +9099,8 @@ impl Db {
         let eng = self.store.disk_engine_read()?;
         let kept_refs: Vec<&str> = kept.iter().map(String::as_str).collect();
         if let Some(p) = pred {
-            eng.query_filter(name, Some(p), limit, Some(&kept_refs), now).ok()
+            eng.query_filter(name, Some(p), limit, Some(&kept_refs), now)
+                .ok()
         } else {
             if limit == Some(0) {
                 return Some(Vec::new());
@@ -8791,8 +9124,7 @@ impl Db {
     }
 
     fn scan_catalog(&self) -> Vec<Row> {
-        let mut rows =
-            Vec::with_capacity(self.catalog.collections.len() + self.catalog.rels.len());
+        let mut rows = Vec::with_capacity(self.catalog.collections.len() + self.catalog.rels.len());
         for name in self.catalog.collections.keys() {
             rows.push(meta_row("col", name));
         }
@@ -8958,7 +9290,8 @@ impl ReadDb {
         if prepared.writes {
             return Err(Error::runtime("run_batch is read-only"));
         }
-        if self.inner.quotas.max_query_alloc_bytes.is_none()
+        if !prepared.is_stale_for(&self.inner)
+            && self.inner.quotas.max_query_alloc_bytes.is_none()
             && prepared.stmts.len() == 1
             && let Stmt::Query(q) = &prepared.stmts[0]
             && let Some(batch) = self.inner.try_columnar_query_batch(q)
@@ -9030,9 +9363,8 @@ impl ReadDb {
             handles
                 .into_iter()
                 .map(|h| {
-                    h.join().unwrap_or_else(|_| {
-                        Err(Error::runtime("parallel query worker panicked"))
-                    })
+                    h.join()
+                        .unwrap_or_else(|_| Err(Error::runtime("parallel query worker panicked")))
                 })
                 .collect()
         });
@@ -9093,7 +9425,11 @@ impl ReadDb {
     }
 
     pub fn explain_as(&self, src: &str, graph: Option<GraphFmt>) -> Result<String, Error> {
-        let stmts = parse::parse_program(src)?;
+        let stmts = parse::parse_program_with_limits(
+            src,
+            self.inner.quotas.max_query_bytes,
+            self.inner.quotas.max_ast_depth,
+        )?;
         self.explain_stmts(stmts, graph, Some(src))
     }
 
@@ -9107,6 +9443,8 @@ impl ReadDb {
         graph: Option<GraphFmt>,
         run_src: Option<&str>,
     ) -> Result<String, Error> {
+        self.inner.check_capability_stmts(&stmts)?;
+        let _re_guard = crate::eval::RegexQuotaScope::enter(self.inner.quotas.max_regex_bytes);
         let (_, staged) = check::check_program(&stmts, &self.inner.catalog)?;
         let plan_cat = staged.as_ref().unwrap_or(&self.inner.catalog);
         let mut plan = plan::plan_program(&stmts, plan_cat)?;

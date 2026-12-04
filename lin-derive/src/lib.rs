@@ -106,6 +106,16 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                     "conflicting #[lin] attributes: `owned`/`flatten` cannot be combined with `rename`",
                 ));
             }
+            if input
+                .generics
+                .type_params()
+                .any(|tp| type_mentions_ident(ty, &tp.ident))
+            {
+                return Err(syn::Error::new_spanned(
+                    field,
+                    "#[lin(owned)] / #[lin(flatten)] cannot reference generic type parameters because `LinRow::COLUMNS` is an associated constant",
+                ));
+            }
             owned_tys.push(ty.clone());
             assignments.push(quote! {
                 #ident: <#ty as #krate::FromRow>::from_row(__row)?,
@@ -200,6 +210,21 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             const __TOTAL_COLS: usize = __BASE_COLS.len()
                 #(+ <#owned_tys as #krate::LinRow>::COLUMNS.len())*;
             const __MERGED_COLS: [&str; __TOTAL_COLS] = {
+                const fn __str_eq(a: &str, b: &str) -> bool {
+                    let ab = a.as_bytes();
+                    let bb = b.as_bytes();
+                    if ab.len() != bb.len() {
+                        return false;
+                    }
+                    let mut idx = 0;
+                    while idx < ab.len() {
+                        if ab[idx] != bb[idx] {
+                            return false;
+                        }
+                        idx += 1;
+                    }
+                    true
+                }
                 let mut arr = [""; __TOTAL_COLS];
                 let mut i = 0;
                 while i < __BASE_COLS.len() {
@@ -210,6 +235,13 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                     let __sub = <#owned_tys as #krate::LinRow>::COLUMNS;
                     let mut j = 0;
                     while j < __sub.len() {
+                        let mut k = 0;
+                        while k < i {
+                            if __str_eq(arr[k], __sub[j]) {
+                                panic!("duplicate column mapping across #[lin(owned)] / #[lin(flatten)] fields");
+                            }
+                            k += 1;
+                        }
                         arr[i] = __sub[j];
                         i += 1;
                         j += 1;
@@ -307,10 +339,7 @@ fn build_impl_generics(
     if out.params.is_empty() {
         return out;
     }
-    let type_params: Vec<Ident> = out
-        .type_params()
-        .map(|tp| tp.ident.clone())
-        .collect();
+    let type_params: Vec<Ident> = out.type_params().map(|tp| tp.ident.clone()).collect();
     if type_params.is_empty() {
         return out;
     }
@@ -346,7 +375,10 @@ fn build_impl_generics(
         }
     }
     for owned_ty in owned_tys {
-        if type_params.iter().any(|tp| type_mentions_ident(owned_ty, tp) && !is_direct_type_param(owned_ty, tp)) {
+        if type_params
+            .iter()
+            .any(|tp| type_mentions_ident(owned_ty, tp) && !is_direct_type_param(owned_ty, tp))
+        {
             if for_lin_row {
                 where_clause
                     .predicates
@@ -376,17 +408,53 @@ fn build_cols_generics(generics: &Generics, krate: &Path, owned_tys: &[Type]) ->
     }
     let mut out = Generics::default();
     for param in &generics.params {
-        if let GenericParam::Type(tp) = param
-            && used_type_params.contains(&tp.ident.to_string())
-        {
-            let ident = &tp.ident;
-            out.params.push(parse_quote!(#ident));
-            out.make_where_clause()
-                .predicates
-                .push(parse_quote!(#ident: #krate::LinRow));
+        match param {
+            GenericParam::Lifetime(lt) => {
+                if owned_tys
+                    .iter()
+                    .any(|t| type_mentions_lifetime(t, &lt.lifetime))
+                {
+                    out.params.push(param.clone());
+                }
+            }
+            GenericParam::Type(tp) if used_type_params.contains(&tp.ident.to_string()) => {
+                let mut tp_clean = tp.clone();
+                tp_clean.default = None;
+                let ident = &tp.ident;
+                out.params.push(GenericParam::Type(tp_clean));
+                out.make_where_clause()
+                    .predicates
+                    .push(parse_quote!(#ident: #krate::LinRow));
+            }
+            _ => {}
         }
     }
     out
+}
+
+fn type_mentions_lifetime(ty: &Type, target: &syn::Lifetime) -> bool {
+    match ty {
+        Type::Reference(r) => {
+            r.lifetime
+                .as_ref()
+                .is_some_and(|lt| lt.ident == target.ident)
+                || type_mentions_lifetime(&r.elem, target)
+        }
+        Type::Path(tp) => tp.path.segments.iter().any(|seg| match &seg.arguments {
+            syn::PathArguments::AngleBracketed(ab) => ab.args.iter().any(|arg| match arg {
+                syn::GenericArgument::Lifetime(lt) => lt.ident == target.ident,
+                syn::GenericArgument::Type(inner) => type_mentions_lifetime(inner, target),
+                _ => false,
+            }),
+            _ => false,
+        }),
+        Type::Tuple(t) => t.elems.iter().any(|e| type_mentions_lifetime(e, target)),
+        Type::Slice(s) => type_mentions_lifetime(&s.elem, target),
+        Type::Array(a) => type_mentions_lifetime(&a.elem, target),
+        Type::Paren(p) => type_mentions_lifetime(&p.elem, target),
+        Type::Group(g) => type_mentions_lifetime(&g.elem, target),
+        _ => false,
+    }
 }
 
 fn parse_struct_attrs(attrs: &[Attribute]) -> syn::Result<StructOpts> {

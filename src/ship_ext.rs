@@ -23,16 +23,14 @@ use crate::ship::{TlsClient, TlsServer};
 // ============================================================================
 
 const SHA256_K: [u32; 64] = [
-    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-    0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-    0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-    0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-    0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-    0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-    0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-    0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-    0xc67178f2,
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ];
 
 #[derive(Clone)]
@@ -53,8 +51,8 @@ impl Sha256State {
     fn new() -> Self {
         Self {
             h: [
-                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c,
-                0x1f83d9ab, 0x5be0cd19,
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
             ],
             buf: [0u8; 64],
             buf_len: 0,
@@ -188,18 +186,16 @@ pub fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
     outer.finalize()
 }
 
-/// Constant-time byte-slice equality check without early-exit data-dependent branches.
+/// Constant-time byte-slice equality check without early-exit branches or length-leaking loops.
 #[inline]
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    let len_diff = a.len() ^ b.len();
-    let max_len = a.len().max(b.len());
-    let mut acc = 0u8;
-    for i in 0..max_len {
-        let x = a.get(i).copied().unwrap_or(0);
-        let y = b.get(i).copied().unwrap_or(0);
-        acc |= x ^ y;
+    let da = sha256_digest(a);
+    let db = sha256_digest(b);
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= da[i] ^ db[i];
     }
-    len_diff == 0 && acc == 0
+    diff == 0 && a.len() == b.len()
 }
 
 // ============================================================================
@@ -555,8 +551,7 @@ impl MutualPeerAuthenticator {
         responder_id: &str,
         responder_cert_sha256: &[u8; 32],
     ) -> Vec<u8> {
-        let mut msg =
-            Vec::with_capacity(32 + challenger_id.len() + responder_id.len() + 32 + 16);
+        let mut msg = Vec::with_capacity(32 + challenger_id.len() + responder_id.len() + 32 + 16);
         msg.extend_from_slice(b"LIN-MUTUAL-PEER-V1:");
         msg.extend_from_slice(&(challenger_id.len() as u32).to_le_bytes());
         msg.extend_from_slice(challenger_id.as_bytes());
@@ -684,8 +679,9 @@ impl ReplayNonceGuard {
         nonce: [u8; 16],
         now_ms: i64,
     ) -> Result<(), Error> {
-        let skew = timestamp_ms.saturating_sub(now_ms).abs();
-        if skew > self.max_clock_skew_ms {
+        let skew = timestamp_ms.abs_diff(now_ms);
+        let max_skew = u64::try_from(self.max_clock_skew_ms.max(0)).unwrap_or(0);
+        if skew > max_skew {
             self.rejected_skew += 1;
             return Err(Error::permission_denied(format!(
                 "replay guard: frame timestamp skew {skew} ms exceeds max_clock_skew_ms {}",
@@ -693,6 +689,12 @@ impl ReplayNonceGuard {
             )));
         }
 
+        const MAX_REPLAY_PEERS: usize = 4_096;
+        if self.peers.len() >= MAX_REPLAY_PEERS && !self.peers.contains_key(peer_id) {
+            if let Some(victim) = self.peers.keys().next().cloned() {
+                self.peers.remove(&victim);
+            }
+        }
         let win = self.peers.entry(peer_id.to_string()).or_default();
         if win.nonce_set.contains(&nonce) {
             self.rejected_replays += 1;
@@ -1147,7 +1149,10 @@ impl StreamedBackupTransfer {
 
     /// Compute the full [`BackupTransferManifest`] over a seekable backup source using a single
     /// bounded `chunk_size` scratch buffer (zero full-file heap allocation).
-    pub fn compute_manifest<R: Read + Seek>(&self, src: &mut R) -> Result<BackupTransferManifest, Error> {
+    pub fn compute_manifest<R: Read + Seek>(
+        &self,
+        src: &mut R,
+    ) -> Result<BackupTransferManifest, Error> {
         src.seek(SeekFrom::Start(0))
             .map_err(|e| Error::io(format!("manifest seek: {e}")))?;
         let mut buf = vec![0u8; self.chunk_size];
@@ -1525,7 +1530,12 @@ impl LoopbackReplicationBench {
             .join()
             .map_err(|_| Error::runtime("tls bench server panicked"))??;
 
-        Ok(compute_bench_report(samples_us, fbytes, true, total_elapsed))
+        Ok(compute_bench_report(
+            samples_us,
+            fbytes,
+            true,
+            total_elapsed,
+        ))
     }
 }
 
@@ -1562,9 +1572,10 @@ fn compute_bench_report(
 fn build_tls_server_config(tls: &TlsServer) -> Result<Arc<rustls::ServerConfig>, Error> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut cert_rd = Cursor::new(&tls.cert_pem);
-    let certs: Vec<rustls::pki_types::CertificateDer<'static>> = rustls_pemfile::certs(&mut cert_rd)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| Error::io(format!("tls server cert parse: {e}")))?;
+    let certs: Vec<rustls::pki_types::CertificateDer<'static>> =
+        rustls_pemfile::certs(&mut cert_rd)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| Error::io(format!("tls server cert parse: {e}")))?;
     if certs.is_empty() {
         return Err(Error::io("tls server cert_pem contains no certificates"));
     }
@@ -1836,7 +1847,10 @@ impl FollowerChaosScenario {
             if step % 3 == 1 {
                 let dup_res =
                     replay_guard.check_and_record("primary-1", now_ms, wire_seq, nonce, now_ms);
-                assert!(dup_res.is_err(), "ReplayNonceGuard must reject duplicate frame");
+                assert!(
+                    dup_res.is_err(),
+                    "ReplayNonceGuard must reject duplicate frame"
+                );
                 report.replay_frames_rejected += 1;
             }
             wire_seq += 1;

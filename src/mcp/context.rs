@@ -1,5 +1,6 @@
 //! Request execution context: cancellation, progress, logging, subscriptions, and client calls.
 
+use crate::mcp::code_mode::SessionStash;
 use crate::mcp::types::{CancelToken, ClientCapabilities, LogLevel, Root};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -46,6 +47,9 @@ impl OutboundSink for NoopSink {
     }
 }
 
+const MAX_SESSION_SUBSCRIPTIONS: usize = 256;
+const MAX_SUBSCRIPTION_URI_BYTES: usize = 512;
+
 #[derive(Debug, Default)]
 pub struct SessionControls {
     log_level: Mutex<Option<LogLevel>>,
@@ -53,6 +57,8 @@ pub struct SessionControls {
     list_changed_opt_in: AtomicBool,
     client_caps: Mutex<ClientCapabilities>,
     client_req_seq: AtomicU64,
+    session_stash: Arc<SessionStash>,
+    standalone: bool,
 }
 
 impl SessionControls {
@@ -90,9 +96,24 @@ impl SessionControls {
     }
 
     pub fn subscribe(&self, uri: impl Into<String>) {
+        let uri = uri.into();
+        if uri.is_empty() || uri.len() > MAX_SUBSCRIPTION_URI_BYTES {
+            return;
+        }
         self.opt_in_list_changed();
-        if let Ok(mut guard) = self.subscriptions.lock() {
-            guard.insert(uri.into());
+        if let Ok(mut guard) = self.subscriptions.lock()
+            && (guard.contains(&uri) || guard.len() < MAX_SESSION_SUBSCRIPTIONS)
+        {
+            guard.insert(uri);
+        }
+    }
+
+    #[must_use]
+    pub fn session_stash(&self) -> Option<&Arc<SessionStash>> {
+        if self.standalone {
+            None
+        } else {
+            Some(&self.session_stash)
         }
     }
 
@@ -160,12 +181,19 @@ impl RequestContext {
 
     #[must_use]
     pub fn standalone() -> Self {
+        let mut controls = SessionControls::new();
+        controls.standalone = true;
         Self::new(
-            Arc::new(SessionControls::new()),
+            Arc::new(controls),
             Arc::new(NoopSink),
             CancelToken::new(),
             None,
         )
+    }
+
+    #[must_use]
+    pub fn session_stash(&self) -> Option<&Arc<SessionStash>> {
+        self.controls.session_stash()
     }
 
     #[must_use]

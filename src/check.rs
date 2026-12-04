@@ -448,10 +448,8 @@ fn check_type_expr_decl(ty: &TypeExpr, allow_owned: bool, cat: &Catalog) -> Resu
         }
         TypeExpr::Vec { dim, .. } => {
             if *dim <= 0 {
-                return Err(
-                    Error::new("vec dim must be positive")
-                        .with_code(crate::error::ErrorCode::CheckType),
-                );
+                return Err(Error::new("vec dim must be positive")
+                    .with_code(crate::error::ErrorCode::CheckType));
             }
         }
         TypeExpr::Union(parts) => {
@@ -638,7 +636,9 @@ fn check_query(q: &Query, cat: &Catalog, env: &Bindings) -> Result<Scope, Error>
                 }
                 if scope.ty_of(on, cat).is_none()
                     && (scope.fields.is_empty()
-                        || scope.ty_of(&format!("{}.{on}", scope.primary), cat).is_none())
+                        || scope
+                            .ty_of(&format!("{}.{on}", scope.primary), cat)
+                            .is_none())
                 {
                     return Err(unknown_scope_field_err(on, &scope, cat));
                 }
@@ -860,7 +860,11 @@ fn check_query(q: &Query, cat: &Catalog, env: &Bindings) -> Result<Scope, Error>
                                     ty.name()
                                 )));
                             }
-                            if ty == Type::I64 { Type::I64 } else { Type::F64 }
+                            if ty == Type::I64 {
+                                Type::I64
+                            } else {
+                                Type::F64
+                            }
                         }
                         AggFunc::Avg(f) => {
                             let ty = require_field(&scope, f, cat)?;
@@ -1053,12 +1057,7 @@ fn check_group_key(gk: &GroupKey, scope: &Scope, cat: &Catalog) -> Result<Type, 
 fn check_union_cols(left: &Scope, right: &Scope, cat: &Catalog) -> Result<(), Error> {
     let lf = left.materialized_fields(cat);
     let rf = right.materialized_fields(cat);
-    if lf.len() != rf.len()
-        || lf
-            .iter()
-            .zip(rf.iter())
-            .any(|((lk, _), (rk, _))| lk != rk)
-    {
+    if lf.len() != rf.len() || lf.iter().zip(rf.iter()).any(|((lk, _), (rk, _))| lk != rk) {
         let l: Vec<&str> = lf.iter().map(|(k, _)| *k).collect();
         let r: Vec<&str> = rf.iter().map(|(k, _)| *k).collect();
         return Err(Error::new(format!(
@@ -1314,8 +1313,10 @@ fn eval_record_pred(pred: &Pred, record: &Record) -> bool {
             let Some(Value::String(s)) = record_literal_val(record, field) else {
                 return false;
             };
+            let limit = crate::eval::active_max_regex_bytes();
             let mut b = regex::RegexBuilder::new(pattern);
-            b.size_limit(10 * 1024 * 1024);
+            b.size_limit(limit);
+            b.dfa_size_limit(limit);
             if flags.contains('i') {
                 b.case_insensitive(true);
             }
@@ -1584,27 +1585,34 @@ pub fn validate_regex(pattern: &str, flags: &str) -> Result<(), Error> {
             return Err(Error::new(format!("unknown regex flag `{f}`")));
         }
     }
+    let limit = crate::eval::active_max_regex_bytes();
+    let use_default_cache = limit == crate::eval::DEFAULT_MAX_REGEX_BYTES;
     let slot = usize::from(ci);
-    let cached = VALID_REGEX_CACHE
-        .try_with(|cell| cell.borrow()[slot].contains(pattern))
-        .unwrap_or(false);
-    if cached {
-        return Ok(());
+    if use_default_cache {
+        let cached = VALID_REGEX_CACHE
+            .try_with(|cell| cell.borrow()[slot].contains(pattern))
+            .unwrap_or(false);
+        if cached {
+            return Ok(());
+        }
     }
     let mut b = regex::RegexBuilder::new(pattern);
-    b.size_limit(10 * 1024 * 1024);
+    b.size_limit(limit);
+    b.dfa_size_limit(limit);
     if ci {
         b.case_insensitive(true);
     }
     b.build()
         .map_err(|e| Error::new(format!("invalid regex literal: {e}")))?;
-    let _ = VALID_REGEX_CACHE.try_with(|cell| {
-        let mut sets = cell.borrow_mut();
-        if sets[slot].len() >= MAX_VALID_REGEX_CACHE {
-            sets[slot].clear();
-        }
-        sets[slot].insert(Box::from(pattern));
-    });
+    if use_default_cache {
+        let _ = VALID_REGEX_CACHE.try_with(|cell| {
+            let mut sets = cell.borrow_mut();
+            if sets[slot].len() >= MAX_VALID_REGEX_CACHE {
+                sets[slot].clear();
+            }
+            sets[slot].insert(Box::from(pattern));
+        });
+    }
     Ok(())
 }
 
@@ -1814,11 +1822,7 @@ pub(crate) fn check_program_output_fields(
     Ok((staged, last_output))
 }
 
-fn extract_ordered_output_fields(
-    q: &Query,
-    scope: &Scope,
-    cat: &Catalog,
-) -> Vec<(String, String)> {
+fn extract_ordered_output_fields(q: &Query, scope: &Scope, cat: &Catalog) -> Vec<(String, String)> {
     // Preserve explicit projection order when the last shaping step is `Project`.
     for step in q.steps.iter().rev() {
         match step {
@@ -2015,7 +2019,8 @@ impl ParamExpectation {
             }
             return Ok(());
         }
-        let got = value_type(value, cat).map_err(|e| e.with_code(crate::error::ErrorCode::CheckType))?;
+        let got =
+            value_type(value, cat).map_err(|e| e.with_code(crate::error::ErrorCode::CheckType))?;
         let ok = if self.strict_numeric_or_type && self.expected_type == Type::I64 {
             matches!(got, Type::I64)
         } else {
@@ -2362,7 +2367,10 @@ fn diagnostic_from_error(
         };
     }
 
-    if msg.contains("type mismatch") || msg.contains("requires numeric") || msg.contains("requires text") {
+    if msg.contains("type mismatch")
+        || msg.contains("requires numeric")
+        || msg.contains("requires text")
+    {
         let (mismatch_field, type_sug) =
             infer_type_mismatch_hint(query, context_col, cat).unwrap_or((None, None));
         let span = mismatch_field

@@ -20,21 +20,47 @@ struct PooledPeerConn {
     writer: BufWriter<TcpStream>,
     read_buf: Vec<u8>,
     write_buf: Vec<u8>,
+    authed_digest: Option<[u8; 32]>,
 }
 
 impl PooledPeerConn {
-    fn connect(addr: SocketAddr) -> Result<Self, Error> {
-        let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).map_err(cache_err)?;
+    fn connect(addr: SocketAddr, auth_token: Option<&str>) -> Result<Self, Error> {
+        let stream =
+            TcpStream::connect_timeout(&addr, Duration::from_secs(2)).map_err(cache_err)?;
         let _ = stream.set_nodelay(true);
         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
         let reader_sock = stream.try_clone().map_err(cache_err)?;
-        Ok(Self {
+        let mut conn = Self {
             reader: BufReader::with_capacity(8 * 1024, reader_sock),
             writer: BufWriter::with_capacity(8 * 1024, stream),
             read_buf: Vec::with_capacity(256),
             write_buf: Vec::with_capacity(256),
-        })
+            authed_digest: None,
+        };
+        conn.ensure_auth(auth_token)?;
+        Ok(conn)
+    }
+
+    fn ensure_auth(&mut self, auth_token: Option<&str>) -> Result<(), Error> {
+        let Some(tok) = auth_token else {
+            return Ok(());
+        };
+        let want = crate::ship_ext::sha256_digest(tok.as_bytes());
+        if self.authed_digest == Some(want) {
+            return Ok(());
+        }
+        let resp = self.roundtrip(&CacheRequest::Auth {
+            token: tok.to_owned(),
+        })?;
+        match resp {
+            CacheResponse::Ok => {
+                self.authed_digest = Some(want);
+                Ok(())
+            }
+            CacheResponse::Error(e) => Err(Error::permission_denied(e)),
+            other => Err(cache_err(format!("unexpected AUTH reply: {other:?}"))),
+        }
     }
 
     fn roundtrip(&mut self, req: &CacheRequest) -> Result<CacheResponse, Error> {
@@ -76,26 +102,46 @@ pub(crate) fn evict_peer_pool_addr(addr: SocketAddr) {
     }
 }
 
-fn send_rpc_addr(addr: SocketAddr, req: &CacheRequest) -> Result<CacheResponse, Error> {
+fn send_rpc_addr_authed(
+    addr: SocketAddr,
+    req: &CacheRequest,
+    auth_token: Option<&str>,
+) -> Result<CacheResponse, Error> {
     if let Some(mut pooled) = take_peer_conn(addr) {
-        if let Ok(resp) = pooled.roundtrip(req) {
+        if pooled.ensure_auth(auth_token).is_ok()
+            && let Ok(resp) = pooled.roundtrip(req)
+        {
             return_peer_conn(addr, pooled);
             return Ok(resp);
         }
         // Stale socket: drop and retry once on a fresh TCP connection.
     }
-    let mut fresh = PooledPeerConn::connect(addr)?;
+    let mut fresh = PooledPeerConn::connect(addr, auth_token)?;
     let resp = fresh.roundtrip(req)?;
     return_peer_conn(addr, fresh);
     Ok(resp)
 }
 
 /// Fast internal peer RPC avoiding `ToSocketAddrs` resolution when `addr` is already `IP:PORT`.
-pub(crate) fn send_peer_rpc(addr: &str, req: &CacheRequest) -> Result<CacheResponse, Error> {
+pub(crate) fn send_peer_rpc_authed(
+    addr: &str,
+    req: &CacheRequest,
+    auth_token: Option<&str>,
+) -> Result<CacheResponse, Error> {
     if let Ok(sock_addr) = addr.parse::<SocketAddr>() {
-        return send_rpc_addr(sock_addr, req);
+        return send_rpc_addr_authed(sock_addr, req, auth_token);
     }
-    send_rpc(addr, req)
+    let addr_resolved: SocketAddr = addr
+        .to_socket_addrs()
+        .map_err(cache_err)?
+        .next()
+        .ok_or_else(|| cache_err("unable to resolve address"))?;
+    send_rpc_addr_authed(addr_resolved, req, auth_token)
+}
+
+#[allow(dead_code)]
+pub(crate) fn send_peer_rpc(addr: &str, req: &CacheRequest) -> Result<CacheResponse, Error> {
+    send_peer_rpc_authed(addr, req, None)
 }
 
 /// Send a single request-response RPC to a `CacheNode` over TCP (backed by keep-alive peer pool).
@@ -105,7 +151,7 @@ pub fn send_rpc(addr: impl ToSocketAddrs, req: &CacheRequest) -> Result<CacheRes
         .map_err(cache_err)?
         .next()
         .ok_or_else(|| cache_err("unable to resolve address"))?;
-    send_rpc_addr(addr_resolved, req)
+    send_rpc_addr_authed(addr_resolved, req, None)
 }
 
 /// Persistent TCP client for `CacheNode`.
@@ -130,6 +176,22 @@ impl CacheClient {
             read_buf: Vec::with_capacity(256),
             write_buf: Vec::with_capacity(256),
         })
+    }
+
+    pub fn connect_with_token(addr: impl Into<String>, token: &str) -> Result<Self, Error> {
+        let mut client = Self::connect(addr)?;
+        client.auth(token)?;
+        Ok(client)
+    }
+
+    pub fn auth(&mut self, token: &str) -> Result<(), Error> {
+        match self.send(&CacheRequest::Auth {
+            token: token.to_owned(),
+        })? {
+            CacheResponse::Ok => Ok(()),
+            CacheResponse::Error(msg) => Err(Error::permission_denied(msg)),
+            other => Err(cache_err(format!("unexpected AUTH response: {other:?}"))),
+        }
     }
 
     pub fn addr(&self) -> &str {
@@ -264,6 +326,14 @@ pub fn parse_cli_command(line: &str) -> Result<CacheRequest, Error> {
     let cmd_bytes = cmd_up.as_ref().map(|(b, n)| &b[..*n]);
 
     match cmd_bytes {
+        Some(b"AUTH") => {
+            let token = tokens
+                .get(1)
+                .ok_or_else(|| cache_err("usage: AUTH <token>"))?;
+            Ok(CacheRequest::Auth {
+                token: cow_into_string(token),
+            })
+        }
         Some(b"PING") => Ok(CacheRequest::Ping(tokens.get(1).map(cow_into_string))),
         Some(b"GET") => {
             let key = tokens

@@ -174,6 +174,11 @@ impl Db {
         from: &str,
         to: &str,
     ) -> Option<(f64, serde_json::Value)> {
+        if self.require_read_col(EDGE_PROPS_COLLECTION).is_err()
+            && self.require_read_col("docs").is_err()
+        {
+            return None;
+        }
         let pid = edge_prop_id(rel, from, to);
         let row = if self.store.is_disk_backed(EDGE_PROPS_COLLECTION) {
             self.store.disk_point_row(EDGE_PROPS_COLLECTION, "id", &pid)
@@ -414,9 +419,15 @@ impl Db {
 
     /// Count directed triangles `(a -> b, b -> c, a -> c)` without materializing `Arc<str>` tuples.
     pub fn wcoj_triangle_count(&self, rel_ab: &str, rel_bc: &str, rel_ac: &str) -> usize {
-        if !self.store.has_any_edges() {
+        if self.require_read_col("docs").is_err() || !self.store.has_any_edges() {
             return 0;
         }
+        let active_rls = self.has_active_graph_rls("docs");
+        let now = if active_rls {
+            crate::store::now_ms()
+        } else {
+            0
+        };
         let gv = self.store.graph_view();
         let (Some(r_ab), Some(r_bc), Some(r_ac)) = (
             gv.lookup_rel(rel_ab),
@@ -428,19 +439,27 @@ impl Db {
         let mut count = 0usize;
         let nv = gv.num_vertices() as u32;
         for a in 0..nv {
+            if active_rls && !self.vertex_passes_rls("docs", gv.vertex_str(a), now) {
+                continue;
+            }
             let ab_list = gv.neighbors(r_ab, a, false);
             let ac_list = gv.neighbors(r_ac, a, false);
             if ab_list.is_empty() || ac_list.is_empty() {
                 continue;
             }
             for &b in ab_list {
-                if b == a {
+                if b == a || (active_rls && !self.vertex_passes_rls("docs", gv.vertex_str(b), now))
+                {
                     continue;
                 }
                 let bc_list = gv.neighbors(r_bc, b, false);
                 if !bc_list.is_empty() {
                     intersect_sorted_vids(bc_list, ac_list, |c| {
-                        if c != a && c != b {
+                        if c != a
+                            && c != b
+                            && (!active_rls
+                                || self.vertex_passes_rls("docs", gv.vertex_str(c), now))
+                        {
                             count += 1;
                         }
                     });

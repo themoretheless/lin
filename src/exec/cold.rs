@@ -39,6 +39,7 @@ impl Db {
         prefix: &str,
         prune_remote_orphans: bool,
     ) -> Result<RemoteSyncStats, Error> {
+        self.require_ddl_col(None)?;
         let needs_ckpt = self.persist.as_ref().is_some_and(|p| {
             p.writes_since_snapshot > 0 || (p.cold && !crate::disk::is_disk_dir(&p.dir))
         });
@@ -110,6 +111,7 @@ impl Db {
             self.quotas.max_query_bytes,
             self.quotas.max_ast_depth,
         )?;
+        self.check_capability_stmts(&stmts)?;
         if let Some(result) = self.try_run_remote_filtered(src, &stmts)? {
             return Ok(result);
         }
@@ -176,6 +178,9 @@ impl Db {
         disk.engine = Arc::new(view);
         let mut scan = Self::bare(self.catalog.clone(), store);
         scan.quotas = self.quotas.clone();
+        scan.read_only = self.read_only;
+        scan.follower = self.follower;
+        scan.capability_policy = self.capability_policy.clone();
         #[cfg(feature = "gpu")]
         {
             scan.gpu = self.gpu.clone();
@@ -312,7 +317,8 @@ impl Db {
         let Some(d) = self.store.disk.as_mut() else {
             return Ok(false);
         };
-        if d.engine.remote_tier.is_none() || cols.iter().all(|col| d.engine.is_table_hydrated(col)) {
+        if d.engine.remote_tier.is_none() || cols.iter().all(|col| d.engine.is_table_hydrated(col))
+        {
             return Ok(false);
         }
         let mut hydrated_any = false;

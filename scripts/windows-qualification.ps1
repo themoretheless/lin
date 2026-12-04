@@ -7,11 +7,17 @@
 
 $ErrorActionPreference = "Continue"
 $results = [ordered]@{}
+$script:failed = $false
 
 function Run-Step($name, [string[]]$cargoArgs) {
     Write-Host "`n== $name ==" -ForegroundColor Cyan
     & cargo @cargoArgs 2>&1 | Tee-Object -Variable out | Out-Host
-    $results[$name] = if ($LASTEXITCODE -eq 0) { "PASS" } else { "FAIL (exit $LASTEXITCODE)" }
+    if ($LASTEXITCODE -eq 0) {
+        $results[$name] = "PASS"
+    } else {
+        $results[$name] = "FAIL (exit $LASTEXITCODE)"
+        $script:failed = $true
+    }
 }
 
 Write-Host "rustc: $(rustc --version)"
@@ -30,3 +36,6 @@ Run-Step "GPU parity suite (default backend)" @("test", "--release", "--features
 Write-Host "`n== summary ==" -ForegroundColor Cyan
 $results.GetEnumerator() | ForEach-Object { Write-Host ("{0,-70} {1}" -f $_.Key, $_.Value) }
 Write-Host "Lines starting with 'vulkan:' / 'dx12:' above name the adapter each backend used, or why it was skipped."
+if ($script:failed) {
+    exit 1
+}

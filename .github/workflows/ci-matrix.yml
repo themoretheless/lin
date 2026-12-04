@@ -48,6 +48,9 @@ jobs:
           - label: stable-parallel
             toolchain: "1.96.0"
             check_args: "--lib --bin lin --no-default-features --features parallel --locked"
+          - label: stable-embed-ollama
+            toolchain: "1.96.0"
+            check_args: "--lib --bin lin --no-default-features --features embed-ollama --locked"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master

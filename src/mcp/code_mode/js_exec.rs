@@ -22,6 +22,8 @@ use std::sync::{
 use std::time::Duration;
 
 const POLL_QUANTUM_MS: u64 = 40;
+const MAX_SANDBOX_LINE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SANDBOX_TOTAL_STDOUT_BYTES: usize = 16 * 1024 * 1024;
 
 const NODE_BOOTSTRAP_JS: &str = r"
 'use strict';
@@ -29,41 +31,84 @@ const vm = require('node:vm');
 const readline = require('node:readline');
 const mod = require('node:module');
 
+const _writeStdout = process.stdout.write.bind(process.stdout);
+const _exit = process.exit.bind(process);
+const _setTimeout = setTimeout;
+const _JSON_parse = JSON.parse;
+const _JSON_stringify = JSON.stringify;
+const _stripTs = typeof mod.stripTypeScriptTypes === 'function'
+  ? mod.stripTypeScriptTypes.bind(mod)
+  : null;
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+
+// Remove ambient host globals and neutralize outer-realm Function constructors so even
+// prototype-chain gadgets cannot construct code or reach Node.js host objects (`A-01`).
+try { delete globalThis.process; } catch {}
+try { delete globalThis.Buffer; } catch {}
+try { delete globalThis.require; } catch {}
+try { delete globalThis.module; } catch {}
+for (const proto of [
+  Function.prototype,
+  Object.getPrototypeOf(async function () {}),
+  Object.getPrototypeOf(function* () {}),
+  Object.getPrototypeOf(async function* () {}),
+]) {
+  try {
+    Object.defineProperty(proto, 'constructor', {
+      value: undefined,
+      writable: false,
+      configurable: false,
+    });
+  } catch {}
+}
+
 let initHandled = false;
-let nextId = 1;
-const pending = new Map();
+let onReplyJson = null;
+
+function writeRawLine(str) {
+  _writeStdout(String(str) + '\n');
+}
 
 function writeFrame(obj) {
-  process.stdout.write(JSON.stringify(obj) + '\n');
+  writeRawLine(_JSON_stringify(obj));
 }
 
-function hostRpc(op, payload) {
-  const id = nextId++;
-  return new Promise((resolve, reject) => {
-    pending.set(id, { resolve, reject });
-    writeFrame({ kind: 'rpc', id, op, payload });
-  });
-}
+const INNER_SETUP_JS = `
+(function(hostSend, initJson) {
+  'use strict';
+  const init = JSON.parse(initJson);
+  let nextId = 1;
+  const pending = new Map();
 
-function formatItem(v) {
-  if (typeof v === 'string') return v;
-  try { return JSON.stringify(v); } catch { return String(v); }
-}
+  function sendFrame(obj) {
+    hostSend(JSON.stringify(obj));
+  }
 
-function deepFreeze(val, seen = new Set()) {
-  if (val === null || typeof val !== 'object' || seen.has(val)) return val;
-  seen.add(val);
-  for (const k of Object.keys(val)) deepFreeze(val[k], seen);
-  return Object.freeze(val);
-}
+  function hostRpc(op, payload) {
+    const id = nextId++;
+    return new Promise((resolve, reject) => {
+      pending.set(id, { resolve, reject });
+      sendFrame({ kind: 'rpc', id, op, payload });
+    });
+  }
 
-async function runSandbox(init) {
+  function formatItem(v) {
+    if (typeof v === 'string') return v;
+    try { return JSON.stringify(v); } catch { return String(v); }
+  }
+
+  function deepFreeze(val, seen = new Set()) {
+    if (val === null || typeof val !== 'object' || seen.has(val)) return val;
+    seen.add(val);
+    for (const k of Object.keys(val)) deepFreeze(val[k], seen);
+    return Object.freeze(val);
+  }
+
   const safeConsole = Object.freeze({
-    log: (...a) => writeFrame({ kind: 'log', text: a.map(formatItem).join(' ') }),
-    info: (...a) => writeFrame({ kind: 'log', text: '[info] ' + a.map(formatItem).join(' ') }),
-    warn: (...a) => writeFrame({ kind: 'log', text: '[warn] ' + a.map(formatItem).join(' ') }),
-    error: (...a) => writeFrame({ kind: 'log', text: '[error] ' + a.map(formatItem).join(' ') }),
+    log: (...a) => sendFrame({ kind: 'log', text: a.map(formatItem).join(' ') }),
+    info: (...a) => sendFrame({ kind: 'log', text: '[info] ' + a.map(formatItem).join(' ') }),
+    warn: (...a) => sendFrame({ kind: 'log', text: '[warn] ' + a.map(formatItem).join(' ') }),
+    error: (...a) => sendFrame({ kind: 'log', text: '[error] ' + a.map(formatItem).join(' ') }),
   });
 
   const toolsObj = Object.create(null);
@@ -104,56 +149,67 @@ async function runSandbox(init) {
     stash: stashApi,
   });
 
-  const frozenInput = deepFreeze(structuredClone(init.input ?? {}));
-  const ctx = vm.createContext(
-    {
-      tools: toolsObj,
-      lin: linApi,
-      input: frozenInput,
-      console: safeConsole,
-      structuredClone,
-      TextEncoder,
-      TextDecoder,
-      URL,
-      URLSearchParams,
-    },
-    {
-      name: 'LinCodeModeSandbox',
-      codeGeneration: { strings: false, wasm: false },
-    }
-  );
+  globalThis.tools = toolsObj;
+  globalThis.lin = linApi;
+  globalThis.input = deepFreeze(init.input ?? {});
+  globalThis.console = safeConsole;
+
+  return function handleReplyJson(rawLine) {
+    const msg = JSON.parse(rawLine);
+    const waiter = pending.get(msg.id);
+    if (!waiter) return;
+    pending.delete(msg.id);
+    if (msg.ok) waiter.resolve(msg.value);
+    else waiter.reject(new Error(String(msg.error || 'host RPC error')));
+  };
+})
+`;
+
+async function runSandbox(init) {
+  const ctx = vm.createContext(Object.create(null), {
+    name: 'LinCodeModeSandbox',
+    codeGeneration: { strings: false, wasm: false },
+  });
+
+  const hostSend = (frameStr) => {
+    writeRawLine(String(frameStr));
+  };
+  Object.setPrototypeOf(hostSend, null);
+  Object.freeze(hostSend);
+
+  const setupFn = new vm.Script(INNER_SETUP_JS, { filename: 'codemode_setup.js' }).runInContext(ctx);
+  onReplyJson = setupFn(hostSend, _JSON_stringify({
+    input: init.input ?? {},
+    toolNames: Array.isArray(init.toolNames) ? init.toolNames : [],
+  }));
 
   const wrappedTs = `(async () => {\n${init.code}\n})()`;
-  const runnableJs = typeof mod.stripTypeScriptTypes === 'function'
-    ? mod.stripTypeScriptTypes(wrappedTs, { mode: 'strip' })
+  const runnableJs = _stripTs
+    ? _stripTs(wrappedTs, { mode: 'strip' })
     : wrappedTs;
 
   const script = new vm.Script(runnableJs, { filename: 'codemode_user_script.ts' });
   const rawResult = await script.runInContext(ctx);
-  const normalized = rawResult === undefined ? null : JSON.parse(JSON.stringify(rawResult));
+  const normalized = rawResult === undefined ? null : _JSON_parse(_JSON_stringify(rawResult));
   writeFrame({ kind: 'done', ok: true, result: normalized });
 }
 
 rl.on('line', (line) => {
   if (!line.trim()) return;
   let msg;
-  try { msg = JSON.parse(line); } catch { return; }
+  try { msg = _JSON_parse(line); } catch { return; }
   if (!initHandled && msg.kind === 'init') {
     initHandled = true;
     runSandbox(msg).catch((err) => {
       const text = err && err.stack ? String(err.stack) : String(err);
       writeFrame({ kind: 'done', ok: false, error: text });
     }).finally(() => {
-      setTimeout(() => process.exit(0), 5);
+      _setTimeout(() => _exit(0), 5);
     });
     return;
   }
-  if (msg.kind === 'reply') {
-    const waiter = pending.get(msg.id);
-    if (!waiter) return;
-    pending.delete(msg.id);
-    if (msg.ok) waiter.resolve(msg.value);
-    else waiter.reject(new Error(msg.error || 'host RPC error'));
+  if (msg.kind === 'reply' && typeof onReplyJson === 'function') {
+    try { onReplyJson(line); } catch {}
   }
 });
 ";
@@ -243,6 +299,7 @@ fn spawn_node_sandbox() -> Result<
         cmd.env("PATH", path);
     }
     cmd.arg("--max-old-space-size=128")
+        .arg("--disallow-code-generation-from-strings")
         .arg("-e")
         .arg(NODE_BOOTSTRAP_JS)
         .stdin(Stdio::piped())
@@ -268,17 +325,75 @@ fn spawn_node_sandbox() -> Result<
             let _ = std::io::copy(&mut BufReader::new(stderr), &mut sink);
         });
     }
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = mpsc::sync_channel(64);
     std::thread::spawn(move || {
-        let reader = BufReader::new(stdout);
-        for line in reader.lines() {
-            let mapped = line.map_err(|e| format!("sandbox stdout read error: {e}"));
+        let mut reader = BufReader::new(stdout);
+        let mut total_bytes = 0usize;
+        let mut line_buf = Vec::with_capacity(4096);
+        loop {
+            line_buf.clear();
+            let n = match read_bounded_sandbox_line(&mut reader, &mut line_buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) => {
+                    let _ = tx.send(Err(format!("sandbox stdout read error: {e}")));
+                    break;
+                }
+            };
+            total_bytes = total_bytes.saturating_add(n);
+            if line_buf.len() > MAX_SANDBOX_LINE_BYTES
+                || total_bytes > MAX_SANDBOX_TOTAL_STDOUT_BYTES
+            {
+                let _ = tx.send(Err(
+                    "sandbox stdout exceeded maximum frame/output byte budget".to_owned(),
+                ));
+                break;
+            }
+            let mapped = String::from_utf8(line_buf.clone())
+                .map_err(|e| format!("sandbox stdout invalid UTF-8: {e}"));
             if tx.send(mapped).is_err() {
                 break;
             }
         }
     });
     Ok((ChildGuard(child), stdin, rx))
+}
+
+fn read_bounded_sandbox_line<R: BufRead>(
+    reader: &mut R,
+    out: &mut Vec<u8>,
+) -> std::io::Result<usize> {
+    let mut total = 0usize;
+    loop {
+        let avail = reader.fill_buf()?;
+        if avail.is_empty() {
+            return Ok(total);
+        }
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if out.len() <= MAX_SANDBOX_LINE_BYTES {
+                let space = (MAX_SANDBOX_LINE_BYTES + 1).saturating_sub(out.len());
+                let slice_end = take.min(space);
+                out.extend_from_slice(&avail[..slice_end]);
+            }
+            reader.consume(take);
+            total += take;
+            while matches!(out.last(), Some(b'\n' | b'\r')) {
+                out.pop();
+            }
+            return Ok(total);
+        }
+        let len = avail.len();
+        if out.len() <= MAX_SANDBOX_LINE_BYTES {
+            let space = (MAX_SANDBOX_LINE_BYTES + 1).saturating_sub(out.len());
+            out.extend_from_slice(&avail[..len.min(space)]);
+        }
+        reader.consume(len);
+        total += len;
+        if total > MAX_SANDBOX_TOTAL_STDOUT_BYTES {
+            return Ok(total);
+        }
+    }
 }
 
 fn drive_rpc_loop<H: McpHandler>(

@@ -242,7 +242,8 @@ impl FieldMirror {
             return None;
         }
 
-        let text_meta = if type_count == 1 && seen_text && (force_text_dict || !has_short_arc_text) {
+        let text_meta = if type_count == 1 && seen_text && (force_text_dict || !has_short_arc_text)
+        {
             let has_null = dict.iter().any(|c| matches!(c, Cell::Null));
             if !has_null {
                 let values = dict
@@ -293,7 +294,12 @@ impl FieldMirror {
 }
 
 #[inline]
-fn gather_dense<T: Copy>(vals: &[T], valid: &Validity, ix: &[usize], default: T) -> (Vec<T>, Validity) {
+fn gather_dense<T: Copy>(
+    vals: &[T],
+    valid: &Validity,
+    ix: &[usize],
+    default: T,
+) -> (Vec<T>, Validity) {
     let mut out_vals = Vec::with_capacity(ix.len());
     if valid.null_count() == 0 {
         for &r in ix {
@@ -431,7 +437,13 @@ fn eval_i64_bits(vals: &[i64], valid: &Validity, op: CmpOp, rv: i64) -> Vec<u64>
 }
 
 #[inline]
-fn eval_f64_bits(vals: &[f64], valid: &Validity, op: CmpOp, rf: f64, all_ones: impl FnOnce() -> Vec<u64>) -> Vec<u64> {
+fn eval_f64_bits(
+    vals: &[f64],
+    valid: &Validity,
+    op: CmpOp,
+    rf: f64,
+    all_ones: impl FnOnce() -> Vec<u64>,
+) -> Vec<u64> {
     let n = vals.len();
     let words = n.div_ceil(64);
     if rf.is_nan() {
@@ -663,8 +675,10 @@ impl ColMirror {
                         }
                     }
                 }
-                let mut out =
-                    FxHashMap::with_capacity_and_hasher(map.len() + usize::from(nulls > 0), Default::default());
+                let mut out = FxHashMap::with_capacity_and_hasher(
+                    map.len() + usize::from(nulls > 0),
+                    Default::default(),
+                );
                 if nulls > 0 {
                     out.insert(Cell::Null, nulls);
                 }
@@ -707,8 +721,10 @@ impl ColMirror {
                         }
                     }
                 }
-                let mut out =
-                    FxHashMap::with_capacity_and_hasher(map.len() + usize::from(nulls > 0), Default::default());
+                let mut out = FxHashMap::with_capacity_and_hasher(
+                    map.len() + usize::from(nulls > 0),
+                    Default::default(),
+                );
                 if nulls > 0 {
                     out.insert(Cell::Null, nulls);
                 }
@@ -1533,7 +1549,9 @@ impl ColMirror {
             }
             MirrorStorage::DenseInt { vals, valid } => {
                 let null_ok = eval_leaf(pred, &Cell::Null, now);
-                eval_dense_bits(vals, valid, null_ok, |v| eval_leaf(pred, &Cell::Int(v), now))
+                eval_dense_bits(vals, valid, null_ok, |v| {
+                    eval_leaf(pred, &Cell::Int(v), now)
+                })
             }
             MirrorStorage::DenseFloat { vals, valid } => {
                 let null_ok = eval_leaf(pred, &Cell::Null, now);

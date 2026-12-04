@@ -194,11 +194,9 @@ fn gpu_comparison_record(left: &Cell, right: &Cell, _op: CmpOp) -> [u32; 5] {
         (Cell::Int(i) | Cell::Time(i), Cell::Float(f)) => {
             super::eval::cmp_i64_f64(*i, *f).map(ord_pair)
         }
-        (Cell::Float(f), Cell::Int(i) | Cell::Time(i)) => {
-            super::eval::cmp_i64_f64(*i, *f)
-                .map(std::cmp::Ordering::reverse)
-                .map(ord_pair)
-        }
+        (Cell::Float(f), Cell::Int(i) | Cell::Time(i)) => super::eval::cmp_i64_f64(*i, *f)
+            .map(std::cmp::Ordering::reverse)
+            .map(ord_pair),
         _ => None,
     };
     match keys {
@@ -258,12 +256,7 @@ impl Db {
         let counts = gpu.group_counts(&ids, group_cells.len())?;
         let mut entries: Vec<(Cell, i64)> = group_cells.into_iter().zip(counts).collect();
         entries.sort_unstable_by(|(a, _), (b, _)| cmp_sort(a, b));
-        Ok(Some(build_two_col_rows(
-            &field,
-            "hits",
-            entries,
-            Cell::Int,
-        )))
+        Ok(Some(build_two_col_rows(&field, "hits", entries, Cell::Int)))
     }
 }
 
@@ -272,7 +265,10 @@ impl Db {
         #[cfg(feature = "gpu")]
         {
             self.gpu.is_some()
-                && query.steps.iter().any(|step| matches!(step, Step::Join { .. }))
+                && query
+                    .steps
+                    .iter()
+                    .any(|step| matches!(step, Step::Join { .. }))
                 && (query.ignore_filter
                     || !query.steps.iter().any(|step| match step {
                         Step::Join { collection, .. } => self
@@ -305,10 +301,8 @@ impl Db {
             .map(|fk| fk.to_field.as_str())
             .unwrap_or("id");
         let right = self.store.collection(right_col);
-        let mut dictionary: FxHashMap<Box<str>, u32> = FxHashMap::with_capacity_and_hasher(
-            right.len().min(left.len()),
-            Default::default(),
-        );
+        let mut dictionary: FxHashMap<Box<str>, u32> =
+            FxHashMap::with_capacity_and_hasher(right.len().min(left.len()), Default::default());
         let id_join = to_field == "id";
         let mut encode = |value: Option<Cow<'_, str>>| -> Result<u32, Error> {
             let Some(value) = value else {
@@ -657,13 +651,21 @@ impl Db {
             }
         }
         let csr = self.store.csr_graph_ref();
+        let active_rls = self.has_active_graph_rls(primary);
+        let now = if active_rls { super::now_ms() } else { 0 };
         let canonical_edges: Vec<(&str, &str)> = match csr.rel_by_name(relation) {
             Some(rc) => {
                 let mut pairs = Vec::with_capacity(rc.edge_count);
                 for u in 0..csr.num_vertices() as u32 {
                     let src_s = csr.vertex_str(u);
+                    if active_rls && !self.vertex_passes_rls(primary, src_s, now) {
+                        continue;
+                    }
                     for &v in rc.neighbors(u, reverse) {
                         let dst_s = csr.vertex_str(v);
+                        if active_rls && !self.vertex_passes_rls(primary, dst_s, now) {
+                            continue;
+                        }
                         if reverse {
                             pairs.push((dst_s, src_s));
                         } else {
@@ -675,8 +677,14 @@ impl Db {
             }
             None => Vec::new(),
         };
-        let (keys, reached) =
-            self.gpu_walk_state_borrowed(relation, &canonical_edges, &seed_strs, reverse, depth, graph)?;
+        let (keys, reached) = self.gpu_walk_state_borrowed(
+            relation,
+            &canonical_edges,
+            &seed_strs,
+            reverse,
+            depth,
+            graph,
+        )?;
         if graph {
             return Ok(reached
                 .into_iter()
@@ -699,13 +707,21 @@ impl Db {
         reverse: bool,
     ) -> Result<Vec<String>, Error> {
         let csr = self.store.csr_graph_ref();
+        let active_rls = self.has_active_graph_rls("docs");
+        let now = if active_rls { super::now_ms() } else { 0 };
         let canonical_edges: Vec<(&str, &str)> = match csr.rel_by_name(relation) {
             Some(rc) => {
                 let mut pairs = Vec::with_capacity(rc.edge_count);
                 for u in 0..csr.num_vertices() as u32 {
                     let src_s = csr.vertex_str(u);
+                    if active_rls && !self.vertex_passes_rls("docs", src_s, now) {
+                        continue;
+                    }
                     for &v in rc.neighbors(u, reverse) {
                         let dst_s = csr.vertex_str(v);
+                        if active_rls && !self.vertex_passes_rls("docs", dst_s, now) {
+                            continue;
+                        }
                         if reverse {
                             pairs.push((dst_s, src_s));
                         } else {
@@ -718,8 +734,14 @@ impl Db {
             None => Vec::new(),
         };
         let seed_strs: Vec<&str> = seeds.iter().map(String::as_str).collect();
-        let (keys, reached) =
-            self.gpu_walk_state_borrowed(relation, &canonical_edges, &seed_strs, reverse, 1, false)?;
+        let (keys, reached) = self.gpu_walk_state_borrowed(
+            relation,
+            &canonical_edges,
+            &seed_strs,
+            reverse,
+            1,
+            false,
+        )?;
         Ok(reached.into_iter().map(|i| keys[i].to_owned()).collect())
     }
     fn gpu_walk_state_borrowed<'a>(
@@ -787,13 +809,21 @@ impl Db {
         out: &mut Vec<Row>,
     ) -> Result<(), Error> {
         let csr = self.store.csr_graph_ref();
+        let active_rls = self.has_active_graph_rls(primary);
+        let now = if active_rls { super::now_ms() } else { 0 };
         let edges: Vec<(&str, &str)> = match csr.rel_by_name(relation) {
             Some(rc) => {
                 let mut pairs = Vec::with_capacity(rc.edge_count);
                 for u in 0..csr.num_vertices() as u32 {
                     let src_s = csr.vertex_str(u);
+                    if active_rls && !self.vertex_passes_rls(primary, src_s, now) {
+                        continue;
+                    }
                     for &v in rc.neighbors(u, reverse) {
                         let dst_s = csr.vertex_str(v);
+                        if active_rls && !self.vertex_passes_rls(primary, dst_s, now) {
+                            continue;
+                        }
                         if reverse {
                             pairs.push((dst_s, src_s));
                         } else {

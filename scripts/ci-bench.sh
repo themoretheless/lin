@@ -30,8 +30,12 @@ if [[ -n "$HUB" ]]; then
   export OTEL_RESOURCE_ATTRIBUTES="airbug.hub_id=${HUB_ID},airbug.run_id=${RUN_ID}${OTEL_RESOURCE_ATTRIBUTES:+,$OTEL_RESOURCE_ATTRIBUTES}"
   echo "airbug dash: $DASH_URL"
   if [[ "${AIRBUG_DASH_OPEN:-1}" == "1" ]]; then
-    if command -v open >/dev/null 2>&1; then open "$DASH_URL"
-    elif command -v xdg-open >/dev/null 2>&1; then xdg-open "$DASH_URL"; fi
+    if [[ "$DASH_URL" =~ ^https?://[^[:space:]]+$ ]]; then
+      if command -v open >/dev/null 2>&1; then open "$DASH_URL"
+      elif command -v xdg-open >/dev/null 2>&1; then xdg-open "$DASH_URL"; fi
+    else
+      echo "refusing to open non-http(s) DASH_URL: $DASH_URL" >&2
+    fi
   fi
 else
   OUT="${BENCH_OUT:-.airbug-bench/ci}"
@@ -40,13 +44,13 @@ else
   echo "airbug dash: (AIRBUG_HUB unset — local output only)"
 fi
 
-if [[ "${AIRBUG_OFFLINE:-0}" != "1" ]]; then
+if [[ "${AIRBUG_UPDATE:-0}" == "1" && "${AIRBUG_OFFLINE:-0}" != "1" ]]; then
   cargo update "https://github.com/themoretheless/airbug" || echo "airbug update skipped (offline)"
 fi
 
 mkdir -p "$OUT/logs"
 
-cargo bench --bench compare -- \
+cargo bench --locked --bench compare -- \
   --profile quick \
   --exclude 'compare/durable*' \
   --exclude 'compare/cold*' \

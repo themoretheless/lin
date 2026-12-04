@@ -1239,12 +1239,39 @@ fn ceil_char_boundary_compat(s: &str, mut idx: usize) -> usize {
 // Zero-Copy Cold `mmap` FTS v3 Segment (`fts/<col>.seg` + `.seg.bak` Self-Heal)
 // ============================================================================
 
+fn validate_fts_collection_name(collection: &str) -> Result<(), Error> {
+    if collection.is_empty()
+        || collection == "."
+        || collection == ".."
+        || collection.contains('/')
+        || collection.contains('\\')
+        || collection.contains('\0')
+    {
+        return Err(Error::check(format!(
+            "unsafe FTS collection segment name {collection:?}"
+        )));
+    }
+    Ok(())
+}
+
 pub fn fts_seg_path(data_dir: &Path, collection: &str) -> PathBuf {
-    data_dir.join(FTS_DIR).join(format!("{collection}.seg"))
+    let safe = collection.replace(['/', '\\', '\0'], "_");
+    let safe = if safe.is_empty() || safe == "." || safe == ".." {
+        "_invalid_collection".to_string()
+    } else {
+        safe
+    };
+    data_dir.join(FTS_DIR).join(format!("{safe}.seg"))
 }
 
 pub fn fts_seg_bak_path(data_dir: &Path, collection: &str) -> PathBuf {
-    data_dir.join(FTS_DIR).join(format!("{collection}.seg.bak"))
+    let safe = collection.replace(['/', '\\', '\0'], "_");
+    let safe = if safe.is_empty() || safe == "." || safe == ".." {
+        "_invalid_collection".to_string()
+    } else {
+        safe
+    };
+    data_dir.join(FTS_DIR).join(format!("{safe}.seg.bak"))
 }
 
 /// Diagnostic report returned by [`scrub_and_heal_fts_segment`].
@@ -1414,6 +1441,7 @@ pub fn write_fts_v3_redundant(
     generation: u64,
     engine: &FtsEngineV3,
 ) -> Result<(), Error> {
+    validate_fts_collection_name(collection)?;
     let fdir = data_dir.join(FTS_DIR);
     fs::create_dir_all(&fdir).map_err(io_err)?;
     let bytes = encode_fts_v3_segment(generation, engine);
@@ -1498,6 +1526,30 @@ fn parse_and_verify_seg_metadata(bytes: &[u8]) -> Result<(ParsedSegLayout, Vec<S
     let d_crc = u32::from_le_bytes(dict_sec[dict_sec.len() - 4..].try_into().unwrap());
     if crate::crc::hardware_crc32c(&dict_sec[..dict_sec.len() - 4]) != d_crc {
         return Err(io_err("corrupt LFTS v3 dictionary section crc32c"));
+    }
+
+    let strings_body = &strings_sec[..strings_sec.len() - 4];
+    for tid in 0..(nterms as usize) {
+        let doff = tid * DICT_STRIDE;
+        let str_off = u32::from_le_bytes(dict_sec[doff..doff + 4].try_into().unwrap()) as usize;
+        let str_len = u16::from_le_bytes(dict_sec[doff + 4..doff + 6].try_into().unwrap()) as usize;
+        let first_blk = u32::from_le_bytes(dict_sec[doff + 12..doff + 16].try_into().unwrap());
+        let blk_cnt = u32::from_le_bytes(dict_sec[doff + 16..doff + 20].try_into().unwrap());
+        let Some(str_end) = str_off.checked_add(str_len) else {
+            return Err(io_err("corrupt LFTS v3 dictionary string offset overflow"));
+        };
+        if str_end > strings_body.len() {
+            return Err(io_err("corrupt LFTS v3 dictionary string out of bounds"));
+        }
+        if std::str::from_utf8(&strings_body[str_off..str_end]).is_err() {
+            return Err(io_err("invalid utf8 in LFTS v3 dictionary term"));
+        }
+        if first_blk
+            .checked_add(blk_cnt)
+            .is_none_or(|end_blk| end_blk > total_blocks)
+        {
+            return Err(io_err("corrupt LFTS v3 dictionary block range"));
+        }
     }
 
     let nfields = u16::from_le_bytes(fields_sec[0..2].try_into().unwrap()) as usize;
@@ -1610,7 +1662,13 @@ fn decode_block_entries(payload: &[u8], doc_count: u16) -> Result<Vec<DocPosting
     let mut out = Vec::with_capacity(doc_count as usize);
     for idx in 0..(doc_count as usize) {
         let delta = get_uvarint(payload, &mut pos)?;
-        let doc_id = if idx == 0 { delta } else { prev_doc + delta };
+        let doc_id = if idx == 0 {
+            delta
+        } else {
+            prev_doc
+                .checked_add(delta)
+                .ok_or_else(|| io_err("corrupt LFTS v3 doc_id delta overflow"))?
+        };
         prev_doc = doc_id;
         if pos + 5 > payload.len() {
             return Err(io_err("truncated LFTS v3 entry header"));
@@ -1668,6 +1726,7 @@ impl MmapFtsSegment {
     /// Open `fts/<col>.seg` (and optional redundant `fts/<col>.seg.bak`) via `mmap`.
     /// If `.seg` header/dictionary is damaged, transparently promotes `.seg.bak`!
     pub fn open_redundant(data_dir: &Path, collection: &str) -> Result<Self, Error> {
+        validate_fts_collection_name(collection)?;
         let seg_p = fts_seg_path(data_dir, collection);
         let bak_p = fts_seg_bak_path(data_dir, collection);
 
@@ -1942,6 +2001,7 @@ pub fn scrub_and_heal_fts_segment(
     collection: &str,
     fallback_rows_and_fields: Option<(u64, &[Row], &[String])>,
 ) -> Result<FtsSegmentHealthReport, Error> {
+    validate_fts_collection_name(collection)?;
     let seg_p = fts_seg_path(data_dir, collection);
     let bak_p = fts_seg_bak_path(data_dir, collection);
 

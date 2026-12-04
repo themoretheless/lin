@@ -196,8 +196,21 @@ pub fn ensure_archive_initialized(
     // Note: if `data_dir` already has uncheckpointed `log` frames on disk, `store` already
     // includes them ONLY if we snapshot `store` right now; if `data_dir/snapshot` exists on disk,
     // use that earlier `snapshot` as `base.snap` so even pre-open `log` frames remain time-travelable!
-    let base_gen = if let Some(disk_snap) = super::snapshot::read_snapshot(data_dir)? {
+    let base_gen = if let Some(mut disk_snap) = super::snapshot::read_snapshot(data_dir)? {
         let g = disk_snap.r#gen;
+        if !disk_snap.cold_collections.is_empty() {
+            // Materialize cold disk collections into `base.snap` so PITR baseline is 100%
+            // self-contained even after later checkpoints drop/rewrite `cold/segments/`!
+            let eng = crate::disk::DiskEngine::open_read_only(data_dir)?;
+            for cname in std::mem::take(&mut disk_snap.cold_collections) {
+                let mut rows = Vec::new();
+                eng.scan_projected(&cname, None, |r| {
+                    rows.push(r.clone());
+                    Ok(true)
+                })?;
+                disk_snap.collections.insert(cname, rows);
+            }
+        }
         write_backup(&base_snap_path(data_dir), &disk_snap)?;
         g
     } else if log_path(data_dir).exists()
@@ -293,13 +306,44 @@ pub fn archive_active_log_before_compact(
         };
         if rec.r#gen > last_archived_gen {
             let seg_off = seg_bytes.len() as u64;
-            seg_bytes.extend_from_slice(frame);
-            new_entries.push(ArchivedFrameEntry {
-                r#gen: rec.r#gen,
-                segment_id: seg_id,
-                byte_offset: seg_off,
-                byte_len: frame.len() as u32,
-            });
+            if let Some(expanded_pack) =
+                super::wal::expand_segment_pack_for_export(data_dir, &rec.pack)?
+            {
+                let expanded_rec = LogRecord {
+                    r#gen: rec.r#gen,
+                    next_id: rec.next_id,
+                    pack: expanded_pack,
+                };
+                let start = seg_bytes.len();
+                seg_bytes.extend_from_slice(&[0u8; 9]);
+                rmp_serde::encode::write_named(&mut seg_bytes, &expanded_rec).map_err(io_err)?;
+                let payload_len = seg_bytes.len() - start - 9;
+                let exp_len = payload_len
+                    .checked_add(5)
+                    .and_then(|n| u32::try_from(n).ok())
+                    .filter(|&n| n <= MAX_RECORD)
+                    .ok_or_else(|| io_err("archived segment record exceeds 16MiB"))?;
+                seg_bytes[start..start + 4].copy_from_slice(&LOG_MAGIC_CHECKSUM);
+                seg_bytes[start + 4..start + 8].copy_from_slice(&exp_len.to_le_bytes());
+                seg_bytes[start + 8] = LOG_MAGIC_V1[3];
+                let crc = crate::crc::hardware_crc32c(&seg_bytes[start + 8..]).to_le_bytes();
+                seg_bytes.extend_from_slice(&crc);
+                let total_frame_len = (seg_bytes.len() - start) as u32;
+                new_entries.push(ArchivedFrameEntry {
+                    r#gen: rec.r#gen,
+                    segment_id: seg_id,
+                    byte_offset: seg_off,
+                    byte_len: total_frame_len,
+                });
+            } else {
+                seg_bytes.extend_from_slice(frame);
+                new_entries.push(ArchivedFrameEntry {
+                    r#gen: rec.r#gen,
+                    segment_id: seg_id,
+                    byte_offset: seg_off,
+                    byte_len: frame.len() as u32,
+                });
+            }
         }
         pos += 8 + len;
     }
@@ -379,6 +423,7 @@ pub fn recover_store_at_gen(
     target_gen: u64,
 ) -> Result<Store, Error> {
     let base_p = base_snap_path(data_dir);
+    let isolated_pitr_dir = archive_dir(data_dir).join("__pitr_mem_view__");
     let mut store = if base_p.exists() {
         let base_snap = read_backup(&base_p)?;
         if target_gen < base_snap.r#gen {
@@ -387,10 +432,13 @@ pub fn recover_store_at_gen(
                 base_snap.r#gen
             )));
         }
-        Store::from_snapshot(data_dir, base_snap)?
+        let mut st = Store::from_snapshot(&isolated_pitr_dir, base_snap)?;
+        st.data_dir = Some(data_dir.to_path_buf());
+        st
     } else if let Some(snap) = super::snapshot::read_snapshot(data_dir)? {
         if target_gen >= snap.r#gen {
             let mut st = Store::from_snapshot(data_dir, snap)?;
+            st.promote_cold_graph();
             st.rebuild_indexes();
             st.rebuild_row_maps();
             if let Some(mut log) = open_log_read(data_dir)? {

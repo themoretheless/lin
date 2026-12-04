@@ -179,7 +179,51 @@ impl LinMcpServer {
         Ok(())
     }
 
-    fn exec_tool(&self, ctx: &RequestContext, name: &str, args: &Map<String, Value>) -> Result<Value, String> {
+    fn validate_mcp_file_path(&self, db: &Db, raw_path: &str) -> Result<PathBuf, String> {
+        let policy = db.capability_policy().cloned().unwrap_or_default();
+        policy
+            .validate_sandboxed_path(Path::new(raw_path))
+            .map_err(format_lin_err)
+    }
+
+    fn ensure_within_active_data_dir(
+        &self,
+        candidate: &Path,
+        tool_name: &str,
+    ) -> Result<(), String> {
+        let Some(ref active) = self.data_dir else {
+            if self.read_only || self.follower {
+                return Err(format!(
+                    "tool `{tool_name}` blocked: arbitrary filesystem inspection is disabled in read-only mode"
+                ));
+            }
+            return Ok(());
+        };
+        let active_canon = active.canonicalize().unwrap_or_else(|_| active.clone());
+        let cand_canon = candidate
+            .canonicalize()
+            .or_else(|_| {
+                candidate
+                    .parent()
+                    .and_then(|p| p.canonicalize().ok())
+                    .and_then(|p| candidate.file_name().map(|f| p.join(f)))
+                    .ok_or(())
+            })
+            .unwrap_or_else(|_| candidate.to_path_buf());
+        if !cand_canon.starts_with(&active_canon) {
+            return Err(format!(
+                "tool `{tool_name}` blocked: path must reside within the active database directory"
+            ));
+        }
+        Ok(())
+    }
+
+    fn exec_tool(
+        &self,
+        ctx: &RequestContext,
+        name: &str,
+        args: &Map<String, Value>,
+    ) -> Result<Value, String> {
         if ctx.is_cancelled() {
             return Err("request cancelled".to_owned());
         }
@@ -270,7 +314,15 @@ impl LinMcpServer {
             }
         };
         self.with_db(|db| {
-            let plan = db.explain_as(query, fmt).map_err(format_lin_err)?;
+            let rdb = db.reader();
+            let prep = rdb.prepare(query).map_err(format_lin_err)?;
+            if !prep.schema_info(db).is_read_only {
+                return Err(
+                    "`lin_explain` accepts read-only queries only; DML/DDL statements are forbidden"
+                        .to_owned(),
+                );
+            }
+            let plan = rdb.explain_as(query, fmt).map_err(format_lin_err)?;
             Ok(json!({
                 "format": fmt_str,
                 "plan": plan,
@@ -338,24 +390,31 @@ impl LinMcpServer {
                 }))
             }
             Err(single_err) => match crate::parse::parse_statement_batch(source) {
-                Ok(stmts) if stmts.len() > 1 => match crate::check::check_program(&stmts, &db.catalog) {
-                    Ok(_) => {
-                        let read_only = stmts
-                            .iter()
-                            .all(|s| matches!(s, crate::ast::Stmt::Query(_) | crate::ast::Stmt::Let { .. } | crate::ast::Stmt::IdbSlice { .. }));
-                        Ok(json!({
-                            "valid": true,
-                            "read_only": read_only,
-                            "statement_count": stmts.len(),
-                            "output_fields": [],
-                            "catalog_hash": format!("{:016x}", db.catalog.hash_u64()),
-                        }))
+                Ok(stmts) if stmts.len() > 1 => {
+                    match crate::check::check_program(&stmts, &db.catalog) {
+                        Ok(_) => {
+                            let read_only = stmts.iter().all(|s| {
+                                matches!(
+                                    s,
+                                    crate::ast::Stmt::Query(_)
+                                        | crate::ast::Stmt::Let { .. }
+                                        | crate::ast::Stmt::IdbSlice { .. }
+                                )
+                            });
+                            Ok(json!({
+                                "valid": true,
+                                "read_only": read_only,
+                                "statement_count": stmts.len(),
+                                "output_fields": [],
+                                "catalog_hash": format!("{:016x}", db.catalog.hash_u64()),
+                            }))
+                        }
+                        Err(chk_err) => Ok(json!({
+                            "valid": false,
+                            "error": error_to_json(&chk_err),
+                        })),
                     }
-                    Err(chk_err) => Ok(json!({
-                        "valid": false,
-                        "error": error_to_json(&chk_err),
-                    })),
-                },
+                }
                 _ => Ok(json!({
                     "valid": false,
                     "error": error_to_json(&single_err),
@@ -364,7 +423,11 @@ impl LinMcpServer {
         })
     }
 
-    fn tool_execute(&self, ctx: &RequestContext, args: &Map<String, Value>) -> Result<Value, String> {
+    fn tool_execute(
+        &self,
+        ctx: &RequestContext,
+        args: &Map<String, Value>,
+    ) -> Result<Value, String> {
         let stmt = req_str(args, "statement")?;
         let returning = opt_bool(args, "returning", false)?;
         let params_obj = opt_obj(args, "params")?;
@@ -487,7 +550,10 @@ impl LinMcpServer {
                     }
                     Err(e) => {
                         let _ = tx.rollback();
-                        return Err(format!("transaction step {idx} failed (rolled back): {}", e.message));
+                        return Err(format!(
+                            "transaction step {idx} failed (rolled back): {}",
+                            e.message
+                        ));
                     }
                 }
             }
@@ -541,7 +607,9 @@ impl LinMcpServer {
         }
         let batch = json_objects_to_record_batch(rows_arr)?;
         let out = self.with_db(|db| {
-            let done = db.insert_batch(collection, &batch).map_err(format_lin_err)?;
+            let done = db
+                .insert_batch(collection, &batch)
+                .map_err(format_lin_err)?;
             Ok(json!({
                 "collection": collection,
                 "inserted": done.n,
@@ -558,7 +626,9 @@ impl LinMcpServer {
         let query = req_str(args, "query")?;
         let mode = opt_str(args, "mode")?.unwrap_or("hybrid");
         if !matches!(mode, "hybrid" | "lex" | "vec") {
-            return Err(format!("invalid search `mode` `{mode}` (expected hybrid|lex|vec)"));
+            return Err(format!(
+                "invalid search `mode` `{mode}` (expected hybrid|lex|vec)"
+            ));
         }
         let limit = opt_usize(args, "limit", 10, 1, 500)?;
         let filter = opt_str(args, "filter")?;
@@ -666,9 +736,7 @@ impl LinMcpServer {
             let rdb = db.reader();
             let h = rdb.run(&linql).map_err(format_lin_err)?;
             let mut res = handle_to_json(&h, limit, None);
-            if reverse
-                && let Some(rows_arr) = res.get_mut("rows").and_then(Value::as_array_mut)
-            {
+            if reverse && let Some(rows_arr) = res.get_mut("rows").and_then(Value::as_array_mut) {
                 for row_val in rows_arr.iter_mut() {
                     if let Some(row_obj) = row_val.as_object_mut() {
                         let mut stripped = Map::new();
@@ -868,13 +936,22 @@ impl LinMcpServer {
     }
 
     fn tool_health(&self) -> Result<Value, String> {
-        self.with_db(|db| Ok(health_json(db, self.data_dir.as_deref(), self.follower, self.read_only)))
+        self.with_db(|db| {
+            Ok(health_json(
+                db,
+                self.data_dir.as_deref(),
+                self.follower,
+                self.read_only,
+            ))
+        })
     }
 
     fn tool_inspect_wal(&self, args: &Map<String, Value>) -> Result<Value, String> {
         let max_frames = opt_usize(args, "max_frames", 200, 1, 5000)?;
         let wal_path = if let Some(explicit) = opt_str(args, "path")? {
-            PathBuf::from(explicit)
+            let validated = self.with_db(|db| self.validate_mcp_file_path(db, explicit))?;
+            self.ensure_within_active_data_dir(&validated, "lin_inspect_wal")?;
+            validated
         } else if let Some(ref dir) = self.data_dir {
             crate::persist::log_path(dir)
         } else {
@@ -928,7 +1005,9 @@ impl LinMcpServer {
 
     fn tool_inspect_storage(&self, args: &Map<String, Value>) -> Result<Value, String> {
         let dir = if let Some(explicit) = opt_str(args, "dir")? {
-            PathBuf::from(explicit)
+            let validated = self.with_db(|db| self.validate_mcp_file_path(db, explicit))?;
+            self.ensure_within_active_data_dir(&validated, "lin_inspect_storage")?;
+            validated
         } else if let Some(ref active) = self.data_dir {
             active.clone()
         } else {
@@ -1006,10 +1085,12 @@ impl LinMcpServer {
     }
 
     fn tool_backup_export(&self, args: &Map<String, Value>) -> Result<Value, String> {
+        self.ensure_writable("lin_backup_export")?;
         let path = req_str(args, "path")?;
         self.with_db(|db| {
-            db.export_backup(path).map_err(format_lin_err)?;
-            let bytes = std::fs::metadata(path).map_or(0, |m| m.len());
+            let safe_path = self.validate_mcp_file_path(db, path)?;
+            db.export_backup(&safe_path).map_err(format_lin_err)?;
+            let bytes = std::fs::metadata(&safe_path).map_or(0, |m| m.len());
             Ok(json!({
                 "exported": true,
                 "path": path,
@@ -1021,7 +1102,11 @@ impl LinMcpServer {
 
     fn tool_backup_verify(&self, args: &Map<String, Value>) -> Result<Value, String> {
         let path = req_str(args, "path")?;
-        let snap = crate::persist::read_backup(Path::new(path)).map_err(format_lin_err)?;
+        let safe_path = self.with_db(|db| self.validate_mcp_file_path(db, path))?;
+        if self.read_only || self.follower {
+            self.ensure_within_active_data_dir(&safe_path, "lin_backup_verify")?;
+        }
+        let snap = crate::persist::read_backup(&safe_path).map_err(format_lin_err)?;
         let total_rows: usize = snap.collections.values().map(Vec::len).sum();
         Ok(json!({
             "valid": true,
@@ -1035,13 +1120,19 @@ impl LinMcpServer {
         }))
     }
 
-    fn tool_import_rows(&self, ctx: &RequestContext, args: &Map<String, Value>) -> Result<Value, String> {
+    fn tool_import_rows(
+        &self,
+        ctx: &RequestContext,
+        args: &Map<String, Value>,
+    ) -> Result<Value, String> {
         self.ensure_writable("lin_import_rows")?;
         let collection = req_str(args, "collection")?;
         validate_ident(collection, "collection")?;
         let fmt = req_str(args, "format")?;
         if fmt != "jsonl" && fmt != "csv" {
-            return Err(format!("unsupported import `format` `{fmt}` (expected jsonl|csv)"));
+            return Err(format!(
+                "unsupported import `format` `{fmt}` (expected jsonl|csv)"
+            ));
         }
         let batch_size = opt_usize(args, "batch_size", 1024, 1, 65_536)?;
         let path_opt = opt_str(args, "path")?;
@@ -1059,12 +1150,17 @@ impl LinMcpServer {
 
         let out = self.with_db(|db| {
             let mut progress = |bytes: u64, rows: usize| {
-                ctx.report_progress(rows as f64, None, Some(&format!("imported {rows} rows ({bytes} B)")));
+                ctx.report_progress(
+                    rows as f64,
+                    None,
+                    Some(&format!("imported {rows} rows ({bytes} B)")),
+                );
             };
             let is_cancelled = || cancel_tok.is_cancelled();
             let receipt = if let Some(path) = path_opt {
-                let f = std::fs::File::open(path)
-                    .map_err(|e| format!("open `{path}`: {e}"))?;
+                let safe_path = self.validate_mcp_file_path(db, path)?;
+                let f =
+                    std::fs::File::open(&safe_path).map_err(|e| format!("open `{path}`: {e}"))?;
                 let mut reader = std::io::BufReader::new(f);
                 if fmt == "jsonl" {
                     crate::io_formats::import_jsonl_reader(
@@ -1137,9 +1233,14 @@ impl LinMcpServer {
         let query = req_str(args, "query")?;
         let fmt = req_str(args, "format")?;
         if fmt != "jsonl" && fmt != "csv" {
-            return Err(format!("unsupported export `format` `{fmt}` (expected jsonl|csv)"));
+            return Err(format!(
+                "unsupported export `format` `{fmt}` (expected jsonl|csv)"
+            ));
         }
         let path_opt = opt_str(args, "path")?;
+        if path_opt.is_some() {
+            self.ensure_writable("lin_export_rows")?;
+        }
 
         self.with_db(|db| {
             let prep = db.prepare(query).map_err(format_lin_err)?;
@@ -1147,13 +1248,11 @@ impl LinMcpServer {
                 return Err("`lin_export_rows` requires a read-only LinQL query".to_owned());
             }
             if let Some(path) = path_opt {
-                let file = std::fs::File::create(path)
-                    .map_err(|e| format!("create `{path}`: {e}"))?;
-                let mut writer = std::io::BufWriter::new(file);
+                let safe_path = self.validate_mcp_file_path(db, path)?;
                 let count = if fmt == "jsonl" {
-                    crate::io_formats::export_jsonl_writer(db, query, &mut writer)
+                    crate::io_formats::export_jsonl_path(db, query, &safe_path)
                 } else {
-                    crate::io_formats::export_csv_writer(db, query, &mut writer)
+                    crate::io_formats::export_csv_path(db, query, &safe_path)
                 }
                 .map_err(format_lin_err)?;
                 return Ok(json!({
@@ -1194,9 +1293,11 @@ impl LinMcpServer {
         }
         self.with_db(|db| {
             if clear {
-                db.set_cluster_key(collection, None).map_err(format_lin_err)?;
+                db.set_cluster_key(collection, None)
+                    .map_err(format_lin_err)?;
             } else if let Some(f) = field {
-                db.set_cluster_key(collection, Some(f)).map_err(format_lin_err)?;
+                db.set_cluster_key(collection, Some(f))
+                    .map_err(format_lin_err)?;
             }
             Ok(json!({
                 "collection": collection,
@@ -1207,7 +1308,11 @@ impl LinMcpServer {
         })
     }
 
-    fn tool_cold_compact(&self, ctx: &RequestContext, args: &Map<String, Value>) -> Result<Value, String> {
+    fn tool_cold_compact(
+        &self,
+        ctx: &RequestContext,
+        args: &Map<String, Value>,
+    ) -> Result<Value, String> {
         self.ensure_writable("lin_cold_compact")?;
         let collection = req_str(args, "collection")?;
         validate_ident(collection, "collection")?;
@@ -1315,8 +1420,7 @@ impl McpHandler for LinMcpServer {
                 name: "lin_collection_rows".to_owned(),
                 title: Some("Collection First 50 Rows".to_owned()),
                 description: Some(
-                    "First 50 rows of collection `lin://collections/{name}/rows`."
-                        .to_owned(),
+                    "First 50 rows of collection `lin://collections/{name}/rows`.".to_owned(),
                 ),
                 mime_type: Some("application/json".to_owned()),
             },
@@ -1467,7 +1571,9 @@ impl McpHandler for LinMcpServer {
             CompletionRef::Resource { uri } if uri.contains("collections") => self
                 .with_db(|db| Ok(db.catalog.collections.keys().cloned().collect()))
                 .unwrap_or_default(),
-            CompletionRef::Prompt { name } if name == "lin_write_query" && params.argument.name == "collection" => {
+            CompletionRef::Prompt { name }
+                if name == "lin_write_query" && params.argument.name == "collection" =>
+            {
                 self.with_db(|db| Ok(db.catalog.collections.keys().cloned().collect()))
                     .unwrap_or_default()
             }

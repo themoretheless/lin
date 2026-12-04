@@ -464,8 +464,8 @@ impl HotTierCache {
         if approx > self.cfg.max_bytes {
             return;
         }
-        let small_budget =
-            self.cfg.max_bytes < HOT_ROW_SHARDS * 64 * 1024 || self.cfg.max_rows < HOT_ROW_SHARDS * 64;
+        let small_budget = self.cfg.max_bytes < HOT_ROW_SHARDS * 64 * 1024
+            || self.cfg.max_rows < HOT_ROW_SHARDS * 64;
         let row_budget_cap = if small_budget {
             self.cfg.max_bytes
         } else {
@@ -528,7 +528,8 @@ impl HotTierCache {
         if let Ok(mut shard) = self.row_shards[idx].write() {
             let delta = shard.insert(h, table, id, row, approx, max_bytes, max_rows);
             if delta > 0 {
-                self.total_live_rows.fetch_add(delta as usize, Ordering::Release);
+                self.total_live_rows
+                    .fetch_add(delta as usize, Ordering::Release);
             } else if delta < 0 {
                 self.total_live_rows
                     .fetch_sub((-delta) as usize, Ordering::Release);
@@ -565,7 +566,10 @@ impl HotTierCache {
         if self.total_live_rows.load(Ordering::Acquire) > 0 {
             for s in &self.row_shards {
                 let has_any = s.read().ok().is_some_and(|g| {
-                    g.live_rows > 0 && g.slots.iter().any(|sl| sl.alive && sl.table.as_ref() == table)
+                    g.live_rows > 0
+                        && g.slots
+                            .iter()
+                            .any(|sl| sl.alive && sl.table.as_ref() == table)
                 });
                 if has_any && let Ok(mut guard) = s.write() {
                     let removed = guard.invalidate_table(table);

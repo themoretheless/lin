@@ -72,7 +72,9 @@ impl CursorToken {
 use crate::ast::{CmpOp, Field, Pred, Query, SearchMode, Source, Step, Stmt, Value};
 use crate::error::Error;
 use crate::eval::OwnedPredSlots;
-use crate::exec::{Db, JoinFieldPlan, PredSlots, ReadDb, field_names, plan_join_fields, pred_total_gt};
+use crate::exec::{
+    Db, JoinFieldPlan, PredSlots, ReadDb, field_names, plan_join_fields, pred_total_gt,
+};
 use crate::query::Queryable;
 use crate::store::{
     Cell, OwnedRowProjector, Row, Store, cell_from_arc_inline, now_ms, project_fields, row_text,
@@ -256,9 +258,7 @@ impl ProjectedRow {
         if self.fields.is_empty() || self.cells.is_empty() {
             return Row::new();
         }
-        if self.fields.len() == self.cells.len()
-            && self.fields.windows(2).all(|w| w[0] < w[1])
-        {
+        if self.fields.len() == self.cells.len() && self.fields.windows(2).all(|w| w[0] < w[1]) {
             return Row::from_sorted(self.fields.iter().map(String::as_str), self.cells);
         }
         let w = self.fields.len();
@@ -270,11 +270,7 @@ impl ProjectedRow {
             let mut src_cells = self.cells;
             let mut ordered: SmallVec<[Cell; 8]> = SmallVec::with_capacity(w);
             for target in shape.names() {
-                let pos = self
-                    .fields
-                    .iter()
-                    .position(|f| f == target)
-                    .unwrap_or(0);
+                let pos = self.fields.iter().position(|f| f == target).unwrap_or(0);
                 ordered.push(std::mem::replace(&mut src_cells[pos], Cell::Null));
             }
             return Row::from_parts(shape, ordered);
@@ -366,12 +362,8 @@ impl<'a> CursorDb<'a> {
         q.hash(&mut hasher);
         let key = hasher.finish();
 
-        let hit = CURSOR_VALIDATED_QUERIES.with(|cache| {
-            cache
-                .borrow()
-                .get(&key)
-                .is_some_and(|cached| cached == q)
-        });
+        let hit = CURSOR_VALIDATED_QUERIES
+            .with(|cache| cache.borrow().get(&key).is_some_and(|cached| cached == q));
         if hit {
             return Ok(());
         }
@@ -633,9 +625,9 @@ fn fetch_cold_non_id_right_rows(
     };
     let can_use_text_eq = key.parse::<i64>().is_err()
         && eng.manifest.tables.get(right_col).is_some_and(|sch| {
-            sch.columns.iter().all(|c| {
-                c.name != to_field || !matches!(c.kind, crate::disk::DiskColKind::Int64)
-            })
+            sch.columns
+                .iter()
+                .all(|c| c.name != to_field || !matches!(c.kind, crate::disk::DiskColKind::Int64))
         });
     if can_use_text_eq {
         let pred = Pred::Cmp {
@@ -797,22 +789,19 @@ fn next_disk_join(store: &Store, cur: &mut DiskJoinCursor) -> Option<Result<Row,
         // Non-id foreign key: match `cell_key_ref` (`Text` / `SmallText` / `Int`).
         let right_on_disk = store.is_disk_backed(&cur.right_col);
         if !right_on_disk {
-            let hit_idxs: &[usize] = match cur
-                .on_slot
-                .get(&left)
-                .and_then(crate::exec::cell_key_ref)
-            {
-                None => &[],
-                Some(k_cow) => {
-                    let idx_map = cur.hot_right_index.get_or_insert_with(|| {
-                        build_hot_right_index(store, &cur.right_col, &cur.to_field)
-                    });
-                    idx_map
-                        .get(k_cow.as_ref())
-                        .map(SmallVec::as_slice)
-                        .unwrap_or(&[])
-                }
-            };
+            let hit_idxs: &[usize] =
+                match cur.on_slot.get(&left).and_then(crate::exec::cell_key_ref) {
+                    None => &[],
+                    Some(k_cow) => {
+                        let idx_map = cur.hot_right_index.get_or_insert_with(|| {
+                            build_hot_right_index(store, &cur.right_col, &cur.to_field)
+                        });
+                        idx_map
+                            .get(k_cow.as_ref())
+                            .map(SmallVec::as_slice)
+                            .unwrap_or(&[])
+                    }
+                };
             if hit_idxs.is_empty() {
                 if cur.left_join {
                     cur.emitted += 1;
@@ -1294,9 +1283,7 @@ impl<'a> QueryCursor<'a> {
                         })
             }
             CursorState::DiskIds(ids) => {
-                ids.take_left == Some(0)
-                    || ids.resolved_left == Some(0)
-                    || ids.pos >= ids.ids.len()
+                ids.take_left == Some(0) || ids.resolved_left == Some(0) || ids.pos >= ids.ids.len()
             }
             CursorState::DiskStream(s) => s.take_left == Some(0),
             CursorState::DiskJoin(j) => j.take_left == Some(0),
@@ -1313,7 +1300,10 @@ impl<'a> QueryCursor<'a> {
             CursorState::DiskStream(s) => s.project.as_ref().map(|v| v.clone().into()),
             #[cfg(feature = "gpu")]
             CursorState::GpuStream(s) => s.project.clone(),
-            _ => self.last_proj_schema.as_ref().map(|(_, names)| Arc::clone(names)),
+            _ => self
+                .last_proj_schema
+                .as_ref()
+                .map(|(_, names)| Arc::clone(names)),
         }
     }
 
@@ -1339,7 +1329,10 @@ impl<'a> QueryCursor<'a> {
     }
 
     /// Pull up to `max_rows` rows directly as a columnar [`crate::batch::RecordBatch`] (`LIN-0645`).
-    pub fn fetch_record_batch(&mut self, max_rows: usize) -> Result<crate::batch::RecordBatch, Error> {
+    pub fn fetch_record_batch(
+        &mut self,
+        max_rows: usize,
+    ) -> Result<crate::batch::RecordBatch, Error> {
         let proj = self.projected_schema_names();
         let rows = self.fetch_batch(max_rows)?;
         if rows.is_empty()
@@ -1445,11 +1438,9 @@ impl<'a> QueryCursor<'a> {
     pub fn stats(&self) -> CursorStats {
         let retained_bytes = match &self.state {
             CursorState::Done => 0,
-            CursorState::Buffered(it) => it
-                .as_slice()
-                .iter()
-                .map(crate::store::row_byte_size)
-                .sum(),
+            CursorState::Buffered(it) => {
+                it.as_slice().iter().map(crate::store::row_byte_size).sum()
+            }
             CursorState::Lazy(lazy) => match &lazy.source {
                 RowSource::Idxs(idxs) => idxs.capacity() * std::mem::size_of::<usize>(),
                 RowSource::Scan { .. } => 0,
@@ -1473,23 +1464,24 @@ impl<'a> QueryCursor<'a> {
                     + join.disk_right_memo.len() * 64
                     + join.multi_right_memo.len() * 64
             }
-            CursorState::DiskStream(s) => {
-                s.pending.iter().map(crate::store::row_byte_size).sum()
-            }
+            CursorState::DiskStream(s) => s.pending.iter().map(crate::store::row_byte_size).sum(),
             CursorState::DiskIds(ids) => ids.ids.capacity() * std::mem::size_of::<Arc<str>>(),
             CursorState::DiskJoin(join) => {
                 join.pending
                     .iter()
                     .map(crate::store::row_byte_size)
                     .sum::<usize>()
-                    + join.left.pending.iter().map(crate::store::row_byte_size).sum::<usize>()
+                    + join
+                        .left
+                        .pending
+                        .iter()
+                        .map(crate::store::row_byte_size)
+                        .sum::<usize>()
                     + join.memo.len() * 64
                     + join.multi_memo.len() * 64
             }
             #[cfg(feature = "gpu")]
-            CursorState::GpuStream(s) => {
-                s.pending.iter().map(crate::store::row_byte_size).sum()
-            }
+            CursorState::GpuStream(s) => s.pending.iter().map(crate::store::row_byte_size).sum(),
         };
         CursorStats {
             consumed_rows: self.consumed_rows,
@@ -1565,7 +1557,9 @@ impl<'a> QueryCursor<'a> {
             || matches!(&self.state, CursorState::GpuStream(stream) if stream.project.is_some());
         if !native {
             let item = self.next()?;
-            return Some(item.map(|row| ProjectedRow::from_row_cached(row, &mut self.last_proj_schema)));
+            return Some(
+                item.map(|row| ProjectedRow::from_row_cached(row, &mut self.last_proj_schema)),
+            );
         }
 
         let (store, _) = self.db.store_catalog();
@@ -2287,6 +2281,9 @@ fn try_lazy_hop<'a>(db: &CursorDb<'a>, q: &Query) -> Result<Option<CursorState<'
     let Source::Collection(name) = &q.source else {
         return Ok(None);
     };
+    if db.inner().has_active_graph_rls(name) || db.inner().capability_policy.is_some() {
+        return Ok(None);
+    }
     let mut filter: Option<&Pred> = None;
     let mut hop_rel: Option<(&str, i64)> = None;
     let mut project: Option<Vec<String>> = None;
@@ -2717,7 +2714,12 @@ impl<'a> LazyJoinSoa<'a> {
 
         let mut k = 0usize;
 
-        match (&self.source, self.skip_left == 0, self.left_join, self.total_gt) {
+        match (
+            &self.source,
+            self.skip_left == 0,
+            self.left_join,
+            self.total_gt,
+        ) {
             (RowSource::Scan { len }, true, false, None) => {
                 let end = (*len).min(n);
                 let mut pos = self.pos;
@@ -2881,10 +2883,7 @@ fn next_lazy_join_soa(join: &mut LazyJoinSoa<'_>) -> Option<Result<Row, Error>> 
         cell_from_arc_inline(unsafe { join.users_email.get_unchecked(ui as usize) })
     };
     // Sorted key order: "id" < "total" < "users.email".
-    let row = Row::from_parts(
-        Arc::clone(&join.out_shape),
-        [id_cell, total, email_cell],
-    );
+    let row = Row::from_parts(Arc::clone(&join.out_shape), [id_cell, total, email_cell]);
     Some(Ok(row))
 }
 

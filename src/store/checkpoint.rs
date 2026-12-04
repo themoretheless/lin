@@ -14,10 +14,10 @@ use crate::disk::{
     TOMBSTONES_FILE, WAL_FILE, infer_schema_from_rows, is_disk_dir,
 };
 use crate::error::Error;
-pub use crate::persist::{CheckpointMetrics, CheckpointStageError, RecoveryProgress};
 use crate::persist::{
     self, ColSnap, Head, IndexSnap, LogRecord, OpenMemOpts, Pack, Persist, Snapshot, SnapshotRef,
 };
+pub use crate::persist::{CheckpointMetrics, CheckpointStageError, RecoveryProgress};
 
 use super::columnar::DictColumn;
 use super::value::next_docs_epoch;
@@ -666,11 +666,10 @@ impl Store {
             .fault_fs
             .clone()
             .or_else(|| persist::fault_fs::lookup_fault_fs_for_path(dir));
-        if had_existing_files
-            && let Some(ref fs) = active_fault
-        {
-            fs.check_op(persist::FaultOp::Reopen, dir, 0)
-                .map_err(|k| persist::io_err_from_os(k.into_io_error(persist::FaultOp::Reopen, dir)))?;
+        if had_existing_files && let Some(ref fs) = active_fault {
+            fs.check_op(persist::FaultOp::Reopen, dir, 0).map_err(|k| {
+                persist::io_err_from_os(k.into_io_error(persist::FaultOp::Reopen, dir))
+            })?;
         }
         let (lock, lock_lease) =
             persist::acquire_writer_lock_with_fault(dir, active_fault.as_ref())?;
@@ -1066,12 +1065,14 @@ impl Store {
             let eng = DiskEngine::open_read_only(dir)?;
             attach_cold_disk_engine(&mut store, eng, dir, &s.cold_collections)?;
         }
-        // Re-attach cold `mmap` graph segment (`cold/graph.seg`) if persisted on checkpoint:
+        // Re-attach cold `mmap` graph segment (`cold/graph.seg`) if persisted on checkpoint
+        // AND its exact edge multiset matches `store.edges`:
         let cold_graph_path = dir.join("cold").join("graph.seg");
         if !store.edges.is_empty()
             && cold_graph_path.exists()
             && let Ok(seg) = super::DiskGraphSegment::open_mmap(&cold_graph_path)
             && seg.total_edges() == store.edges.len()
+            && seg.matches_edges(&store.edges)
         {
             store.edges.clear();
             store.edges.shrink_to_fit();
@@ -1169,9 +1170,7 @@ impl Store {
                     }
                     if !existing.fields.contains_key(fname) {
                         let expr = TypeExpr::from_schema_snap_str(tname);
-                        if let Ok(finfo) =
-                            crate::catalog::field_info_from_type_expr(fname, &expr)
-                        {
+                        if let Ok(finfo) = crate::catalog::field_info_from_type_expr(fname, &expr) {
                             existing.fields.insert(fname.clone(), finfo);
                         }
                     }
@@ -1289,7 +1288,11 @@ impl Store {
         self.durable_commit_prepared(persist, pack, None)
     }
 
-    pub(crate) fn durable_commit_ref(&self, persist: &mut Persist, pack: &Pack) -> Result<(), Error> {
+    pub(crate) fn durable_commit_ref(
+        &self,
+        persist: &mut Persist,
+        pack: &Pack,
+    ) -> Result<(), Error> {
         let prev_log_bytes = persist.log_bytes;
         let rec_gen = self.r#gen.saturating_add(1);
         {
@@ -1426,16 +1429,17 @@ impl Store {
                 est = est.saturating_add(chunk_hdr);
                 continue;
             }
-            if name == "facts" && rows.is_empty() && self.facts_rows_stale && !self.facts_s.is_empty()
+            if name == "facts"
+                && rows.is_empty()
+                && self.facts_rows_stale
+                && !self.facts_s.is_empty()
             {
                 let n = self.facts_s.len();
                 let sample_n = n.min(16);
                 let mut sample_bytes = 0usize;
                 for i in 0..sample_n {
-                    sample_bytes += self.facts_s[i].len()
-                        + self.facts_p[i].len()
-                        + self.facts_o[i].len()
-                        + 18;
+                    sample_bytes +=
+                        self.facts_s[i].len() + self.facts_p[i].len() + self.facts_o[i].len() + 18;
                 }
                 let avg = (sample_bytes / sample_n).max(24) as u64;
                 let chunks = n.div_ceil(512).max(1) as u64;
@@ -1509,15 +1513,19 @@ impl Store {
     }
 
     fn write_snapshot_staged(&mut self, persist: &mut Persist) -> Result<(usize, usize), Error> {
-        let stage_err = |stage: &'static str| move |e: Error| CheckpointStageError::new(stage, e).into_error();
+        let stage_err =
+            |stage: &'static str| move |e: Error| CheckpointStageError::new(stage, e).into_error();
 
         // Exclude open_read processes while publishing snapshot + compacting log.
-        let _fence = persist::acquire_fence_exclusive(&persist.dir)
-            .map_err(stage_err("fence_acquire"))?;
+        let _fence =
+            persist::acquire_fence_exclusive(&persist.dir).map_err(stage_err("fence_acquire"))?;
         // While we hold the fence exclusively, readers are excluded; let the disk engine
         // remove obsolete segment dirs without re-probing the lock we already hold.
         // Declared after `_fence`, so the flag clears before the fence is released.
-        let _fence_held = self.disk.as_ref().map(|d| d.engine.mark_fence_exclusive_held());
+        let _fence_held = self
+            .disk
+            .as_ref()
+            .map(|d| d.engine.mark_fence_exclusive_held());
         persist::sync_file_durable(&persist.log)
             .map_err(persist::io_err_from_os)
             .map_err(stage_err("wal_sync"))?;
@@ -1620,7 +1628,8 @@ impl Store {
                     for (tname, schema, segs) in preserved_disk_tables {
                         if untouched_disk.contains(&tname) {
                             for meta in segs {
-                                let _ = eng.attach_registered_segment(&tname, schema.clone(), meta)?;
+                                let _ =
+                                    eng.attach_registered_segment(&tname, schema.clone(), meta)?;
                             }
                         }
                     }
@@ -1648,7 +1657,8 @@ impl Store {
                     apply_cluster_keys(&mut eng);
 
                     // Drop any stale table from DiskEngine that is no longer cold or was promoted & modified in RAM.
-                    let existing_tables: Vec<String> = eng.manifest.tables.keys().cloned().collect();
+                    let existing_tables: Vec<String> =
+                        eng.manifest.tables.keys().cloned().collect();
                     for t in existing_tables {
                         if !untouched_disk.contains(&t) {
                             eng.drop_table(&t)?;
@@ -1679,7 +1689,8 @@ impl Store {
                         if name == "docs" && !schema.indexed_fields.iter().any(|f| f == "uri") {
                             schema.indexed_fields.push("uri".to_string());
                         }
-                        if name == "orders" && !schema.indexed_fields.iter().any(|f| f == "user_id") {
+                        if name == "orders" && !schema.indexed_fields.iter().any(|f| f == "user_id")
+                        {
                             schema.indexed_fields.push("user_id".to_string());
                         }
                         for idx_snap in self.extra_indexes.values() {
@@ -1693,7 +1704,9 @@ impl Store {
                         }
                         let cluster_key = cluster_keys
                             .get(name)
-                            .filter(|k| !k.is_empty() && schema.columns.iter().any(|c| &c.name == *k))
+                            .filter(|k| {
+                                !k.is_empty() && schema.columns.iter().any(|c| &c.name == *k)
+                            })
                             .cloned();
                         schema.cluster_by = cluster_key.clone();
                         eng.manifest.tables.insert(name.clone(), schema);
@@ -1707,7 +1720,9 @@ impl Store {
                                 let mut chunk: Vec<crate::Row> = Vec::new();
                                 for positions in order.chunks(65_536) {
                                     chunk.clear();
-                                    chunk.extend(positions.iter().map(|&i| rows[i as usize].clone()));
+                                    chunk.extend(
+                                        positions.iter().map(|&i| rows[i as usize].clone()),
+                                    );
                                     eng.write_bulk_segment(name, &chunk)?;
                                 }
                             }
@@ -1723,7 +1738,11 @@ impl Store {
                     // Requested compactions: reclaim dead rows and merge segments; a clustered
                     // table comes out globally ordered by its key.
                     for t in std::mem::take(&mut self.disk_compact_requests) {
-                        let key = eng.manifest.tables.get(&t).and_then(|s| s.cluster_by.clone());
+                        let key = eng
+                            .manifest
+                            .tables
+                            .get(&t)
+                            .and_then(|s| s.cluster_by.clone());
                         if eng.manifest.tables.contains_key(&t) {
                             match key {
                                 Some(key) => eng.compact_table_clustered(&t, &key)?,
@@ -1853,10 +1872,8 @@ impl Store {
             )
             .map_err(stage_err("snapshot_write"))?;
         }
-        persist::write_head_no_dir_sync(&persist.dir, &head)
-            .map_err(stage_err("head_write"))?;
-        persist::sync_dir_checked(&persist.dir)
-            .map_err(stage_err("dir_sync"))?;
+        persist::write_head_no_dir_sync(&persist.dir, &head).map_err(stage_err("head_write"))?;
+        persist::sync_dir_checked(&persist.dir).map_err(stage_err("dir_sync"))?;
         if defer_cleanup_disk && is_disk_dir(&persist.dir) {
             cleanup_disk_files(&persist.dir);
         }
@@ -1865,8 +1882,7 @@ impl Store {
             persist::archive_active_log_before_compact(&persist.dir, archive_cfg, persist.sync)
                 .map_err(stage_err("wal_archive"))?;
         }
-        persist::compact_log(&mut persist.log)
-            .map_err(stage_err("log_compact"))?;
+        persist::compact_log(&mut persist.log).map_err(stage_err("log_compact"))?;
         persist.writes_since_snapshot = 0;
         persist.log_bytes = 0;
         persist.wal_index.clear();
@@ -1945,9 +1961,7 @@ impl Store {
                 self.col_counts.insert(tname, nrows);
             }
         }
-        if touches_edges
-            && let Some(ref dir) = self.data_dir
-        {
+        if touches_edges && let Some(ref dir) = self.data_dir {
             let edges_path = dir.join("edges.seg");
             if !self.has_any_edges() {
                 let _ = std::fs::remove_file(&edges_path);
@@ -2254,9 +2268,8 @@ fn write_snapshot_stubbing_cold(
     let cold_set: FxHashSet<&str> = cold_names.iter().map(String::as_str).collect();
     let tmp = path.with_extension("bin.tmp");
     let result = (|| -> Result<(), Error> {
-        let _lease =
-            persist::fault_fs::check_open_path(persist::FaultOp::Open, &tmp, None)
-                .map_err(persist::io_err_from_os)?;
+        let _lease = persist::fault_fs::check_open_path(persist::FaultOp::Open, &tmp, None)
+            .map_err(persist::io_err_from_os)?;
         persist::fault_fs::check_path_op(persist::FaultOp::Write, &tmp, 64)
             .map_err(persist::io_err_from_os)?;
         let file = std::fs::OpenOptions::new()
@@ -2348,7 +2361,10 @@ fn write_snapshot_stubbing_cold(
                 #[cfg(feature = "parallel")]
                 {
                     use rayon::prelude::*;
-                    chunk_defs.par_iter().map(|c| encode_chunk(c.rows)).collect()
+                    chunk_defs
+                        .par_iter()
+                        .map(|c| encode_chunk(c.rows))
+                        .collect()
                 }
                 #[cfg(not(feature = "parallel"))]
                 {
@@ -2674,8 +2690,7 @@ impl ReplayOrder {
         if generation != expected {
             return Err(Error::runtime(format!(
                 "corrupt log: generation gap, expected {expected} after {}, found {}",
-                self.applied,
-                generation
+                self.applied, generation
             )));
         }
         self.applied = generation;

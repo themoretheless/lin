@@ -95,7 +95,9 @@ pub(crate) fn pack_has_schema(pack: &Pack) -> bool {
         | Pack::SchemaRel { .. }
         | Pack::SchemaIndex { .. }
         | Pack::SchemaFilter { .. }
-        | Pack::SchemaOwned { .. } => true,
+        | Pack::SchemaOwned { .. }
+        | Pack::SchemaConstraint { .. }
+        | Pack::DropConstraint { .. } => true,
         Pack::Batch { packs } => packs.iter().any(pack_has_schema),
         _ => false,
     }
@@ -186,12 +188,9 @@ impl Db {
                 )
             });
         let need_full_hash_snap = need_snap
-            && stmts.iter().any(|s| {
-                matches!(
-                    s,
-                    Stmt::Restore { .. } | Stmt::Unpin { .. } | Stmt::IdbPush
-                )
-            });
+            && stmts
+                .iter()
+                .any(|s| matches!(s, Stmt::Restore { .. } | Stmt::Unpin { .. } | Stmt::IdbPush));
         let mut ctx = PackCtx {
             track_written: need_snap,
             allow_preencode: allow_preencode && stmts.len() == 1 && self.is_durable(),
@@ -413,8 +412,7 @@ impl Db {
                     Vec::new()
                 };
                 for e in edges {
-                    let (from_s, to_s, changed) =
-                        self.append_edge(&e.rel, &e.from, &e.to, now);
+                    let (from_s, to_s, changed) = self.append_edge(&e.rel, &e.from, &e.to, now);
                     if ctx.want_rows {
                         rows.push(edge_row(&e.rel, &from_s, &to_s));
                     }
@@ -746,7 +744,13 @@ impl Db {
     }
 
     #[inline]
-    fn append_edge(&mut self, rel: &str, from: &Value, to: &Value, now: i64) -> (String, String, bool) {
+    fn append_edge(
+        &mut self,
+        rel: &str,
+        from: &Value,
+        to: &Value,
+        now: i64,
+    ) -> (String, String, bool) {
         let from = value_text(from, now);
         let to = value_text(to, now);
         let changed = self.store.append_edge_parts(rel, &from, &to);
@@ -863,7 +867,11 @@ impl Db {
     /// Refuse to delete rows a foreign key still points at. `deleting` are the rows about
     /// to leave `collection`; a referencing row that is itself being deleted (a key into
     /// its own collection) does not count.
-    pub(crate) fn ensure_not_referenced(&self, collection: &str, deleting: &[Row]) -> Result<(), Error> {
+    pub(crate) fn ensure_not_referenced(
+        &self,
+        collection: &str,
+        deleting: &[Row],
+    ) -> Result<(), Error> {
         self.ensure_not_referenced_iter(collection, || deleting.iter())
     }
 
@@ -1065,7 +1073,11 @@ impl Db {
                 .any(|(_, pl)| !pl.is_empty());
         }
         if to_col == "orders" && to_field == "user_id" && self.store.orders_soa_ready() {
-            return self.store.orders_user_id().iter().any(|u| u.as_ref() == val);
+            return self
+                .store
+                .orders_user_id()
+                .iter()
+                .any(|u| u.as_ref() == val);
         }
         if to_col == "users" && to_field == "email" && self.store.users_soa_ready() {
             return self.store.users_email().iter().any(|e| e.as_ref() == val);
@@ -1178,6 +1190,9 @@ impl Db {
                     super::tx::is_db_in_explicit_tx(self),
                     now,
                 )?;
+            }
+            if self.enforces_dml_rls(collection) {
+                self.check_row_dml_rls(collection, &row, now)?;
             }
             if needs_embed {
                 self.maybe_embed_rows(collection, std::slice::from_mut(&mut row))?;
@@ -1293,6 +1308,7 @@ impl Db {
         let store_empty = col_len == 0;
         let has_fks = self.catalog.fks.iter().any(|fk| fk.from_col == collection);
         let has_ext_checks = !self.catalog.constraints.is_empty()
+            || self.enforces_dml_rls(collection)
             || self
                 .catalog
                 .collection(collection)
@@ -1436,6 +1452,17 @@ impl Db {
                     now,
                 )?;
             }
+            if self.enforces_dml_rls(collection) {
+                let rls_now = if now != 0 { now } else { now_ms() };
+                for row in &built {
+                    self.check_row_dml_rls(collection, row, rls_now)?;
+                }
+            }
+        } else if self.enforces_dml_rls(collection) {
+            let rls_now = if now != 0 { now } else { now_ms() };
+            for row in &built {
+                self.check_row_dml_rls(collection, row, rls_now)?;
+            }
         }
         if !all_embedded {
             self.maybe_embed_rows(collection, &mut built)?;
@@ -1570,9 +1597,9 @@ impl Db {
                             &mut encode_buf,
                         )
                     });
-                    let checksum = res
-                        .as_ref()
-                        .map(|(magic, _)| crate::persist::compute_frame_checksum(magic, &encode_buf));
+                    let checksum = res.as_ref().map(|(magic, _)| {
+                        crate::persist::compute_frame_checksum(magic, &encode_buf)
+                    });
                     (res, checksum, encode_buf)
                 },
                 || self.maintain_insert_slab(collection, start, built_ref),
@@ -1635,70 +1662,90 @@ impl Db {
         pred: Option<&Pred>,
         now: i64,
     ) -> smallvec::SmallVec<[usize; 2]> {
-        if let Some(pred) = pred
+        let rls_active = self.enforces_dml_rls(collection);
+        let rls_now = if rls_active && now == 0 {
+            now_ms()
+        } else {
+            now
+        };
+        let mut out: smallvec::SmallVec<[usize; 2]> = if let Some(pred) = pred
             && let Some((field, key)) = point_key(pred)
             && (field == "id" || (field == "uri" && collection == "docs"))
         {
             if matches!(pred, Pred::Cmp { .. }) {
-                return self
-                    .store
+                self.store
                     .point_index(collection, field, key)
                     .into_iter()
-                    .collect();
+                    .collect()
+            } else {
+                self.store
+                    .point_index(collection, field, key)
+                    .into_iter()
+                    .filter(|&i| {
+                        self.store
+                            .get_by_idx(collection, i)
+                            .is_some_and(|row| eval_pred(pred, row, now))
+                    })
+                    .collect()
             }
-            return self
-                .store
-                .point_index(collection, field, key)
-                .into_iter()
-                .filter(|&i| {
-                    self.store
-                        .get_by_idx(collection, i)
-                        .is_some_and(|row| eval_pred(pred, row, now))
-                })
-                .collect();
-        }
-        if let Some(pred) = pred
+        } else if let Some(pred) = pred
             && !self.store.is_disk_backed(collection)
         {
             if let Some(idxs) = self.interval_index_select(collection, pred, now) {
                 let mut slots = super::eval::PredSlots::new(pred);
-                return idxs
-                    .into_iter()
+                idxs.into_iter()
                     .filter(|&i| {
                         self.store
                             .get_by_idx(collection, i)
                             .is_some_and(|row| slots.eval(row, now))
                     })
-                    .collect();
-            }
-            if let Some((uses, covered)) =
+                    .collect()
+            } else if let Some((uses, covered)) =
                 crate::index::pick_index_with_coverage(&self.catalog, collection, pred)
                 && let Some(idxs) = self.store.index_seek(collection, &uses, now)
             {
                 if covered {
-                    return idxs.into_iter().collect();
+                    idxs.into_iter().collect()
+                } else {
+                    let mut slots = super::eval::PredSlots::new(pred);
+                    idxs.into_iter()
+                        .filter(|&i| {
+                            self.store
+                                .get_by_idx(collection, i)
+                                .is_some_and(|row| slots.eval(row, now))
+                        })
+                        .collect()
                 }
-                let mut slots = super::eval::PredSlots::new(pred);
-                return idxs
-                    .into_iter()
-                    .filter(|&i| {
-                        self.store
-                            .get_by_idx(collection, i)
-                            .is_some_and(|row| slots.eval(row, now))
+            } else if let Some(idxs) = self.mirror_select(collection, pred, now) {
+                idxs.into_iter().collect()
+            } else {
+                let mut slots = Some(super::eval::PredSlots::new(pred));
+                self.store
+                    .collection(collection)
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, row)| {
+                        slots.as_mut().is_none_or(|s| s.eval(row, now)).then_some(i)
                     })
-                    .collect();
+                    .collect()
             }
-            if let Some(idxs) = self.mirror_select(collection, pred, now) {
-                return idxs.into_iter().collect();
-            }
+        } else {
+            let mut slots = pred.map(super::eval::PredSlots::new);
+            self.store
+                .collection(collection)
+                .iter()
+                .enumerate()
+                .filter_map(|(i, row)| slots.as_mut().is_none_or(|s| s.eval(row, now)).then_some(i))
+                .collect()
+        };
+        if rls_active {
+            let rows = self.store.collection(collection);
+            out.retain(|i| {
+                rows.get(*i)
+                    .is_some_and(|row| self.row_passes_col_filter(collection, row, rls_now))
+            });
         }
-        let mut slots = pred.map(super::eval::PredSlots::new);
-        self.store
-            .collection(collection)
-            .iter()
-            .enumerate()
-            .filter_map(|(i, row)| slots.as_mut().is_none_or(|s| s.eval(row, now)).then_some(i))
-            .collect()
+        out
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1763,6 +1810,7 @@ impl Db {
         };
 
         let has_ext_checks = !self.catalog.constraints.is_empty()
+            || self.enforces_dml_rls(collection)
             || self
                 .catalog
                 .collection(collection)
@@ -1807,6 +1855,12 @@ impl Db {
                     now,
                 )?;
             }
+            if self.enforces_dml_rls(collection) {
+                let rls_now = if now != 0 { now } else { now_ms() };
+                for cand in &candidates {
+                    self.check_row_dml_rls(collection, cand, rls_now)?;
+                }
+            }
             candidates.into_iter()
         } else {
             Vec::new().into_iter()
@@ -1814,7 +1868,9 @@ impl Db {
 
         for i in idxs {
             let updated = if has_ext_checks {
-                candidates.next().expect("one patched candidate per position")
+                candidates
+                    .next()
+                    .expect("one patched candidate per position")
             } else {
                 let before_ref = &self.store.collection(collection)[i];
                 if has_guards {
@@ -2301,7 +2357,8 @@ fn check_batch_unique_rows(
             let text = |slot| cells.get(slot).and_then(Cell::text);
             let Some(id) = text(id_slot) else { break };
             let key = (id.len(), id);
-            if id.is_empty() || previous_id.is_some_and(|prev| prev >= key)
+            if id.is_empty()
+                || previous_id.is_some_and(|prev| prev >= key)
                 || hash_slot_opt.is_some_and(|slot| text(slot).is_none())
             {
                 break;
@@ -2320,16 +2377,23 @@ fn check_batch_unique_rows(
         if prefix == rows.len() {
             return Ok(true);
         }
-        if (rows.len() - prefix).saturating_mul(prefix.checked_ilog2().unwrap_or(0) as usize + 1) > prefix {
+        if (rows.len() - prefix).saturating_mul(prefix.checked_ilog2().unwrap_or(0) as usize + 1)
+            > prefix
+        {
             prefix = 0;
         }
     }
     let (ordered, rows) = rows.split_at(prefix);
     let in_prefix = |slot: usize, value: &str| {
-        !ordered.is_empty() && ordered.binary_search_by(|row| {
-            let text = row.cells_slice()[slot].text().expect("validated ordered prefix");
-            (text.len(), text).cmp(&(value.len(), value))
-        }).is_ok()
+        !ordered.is_empty()
+            && ordered
+                .binary_search_by(|row| {
+                    let text = row.cells_slice()[slot]
+                        .text()
+                        .expect("validated ordered prefix");
+                    (text.len(), text).cmp(&(value.len(), value))
+                })
+                .is_ok()
     };
     BATCH_DEDUP_SETS.with(|cell| {
         let mut clear_guard = DedupSetsClearGuard {
@@ -2359,7 +2423,8 @@ fn check_batch_unique_rows(
                 // SAFETY: `clear_guard` clears `batch_ids` and `batch_uris` before `rows`
                 // can go out of scope, even on panic/unwind.
                 let id_static: &'static str = unsafe { std::mem::transmute(id) };
-                if in_prefix(id_slot, id) || !batch_ids.insert(id_static)
+                if in_prefix(id_slot, id)
+                    || !batch_ids.insert(id_static)
                     || existing_ids.is_some_and(|m| m.get(id).is_some_and(|&i| i < col_len))
                 {
                     res = Err(Error::runtime(format!("duplicate id: {id}")));
@@ -2372,7 +2437,8 @@ fn check_batch_unique_rows(
             if let Some(u_pos) = uri_slot_opt {
                 if let Some(uri) = cells.get(u_pos).and_then(Cell::text) {
                     let uri_static: &'static str = unsafe { std::mem::transmute(uri) };
-                    if in_prefix(u_pos, uri) || !batch_uris.insert(uri_static)
+                    if in_prefix(u_pos, uri)
+                        || !batch_uris.insert(uri_static)
                         || (col_len > 0 && docs_by_uri.get(uri).is_some_and(|&i| i < col_len))
                     {
                         res = Err(Error::runtime(format!("duplicate uri: {uri}")));
@@ -2420,9 +2486,9 @@ pub(crate) fn build_batch_insert_rows(
     };
     let col_all_nonempty_text = |idx: usize| -> bool {
         match &batch.cols[idx] {
-            Column::Text {
-                offsets, valid, ..
-            } => valid.null_count() == 0 && offsets.windows(2).all(|w| w[1] > w[0]),
+            Column::Text { offsets, valid, .. } => {
+                valid.null_count() == 0 && offsets.windows(2).all(|w| w[1] > w[0])
+            }
             Column::Dict {
                 values,
                 codes,
@@ -2567,8 +2633,7 @@ pub(crate) fn build_batch_insert_rows(
         if cfg!(target_arch = "aarch64") && n <= 1024 {
             cpu_budget = std::num::NonZeroU8::new(threads.min(8) as u8);
         }
-        let threads = threads.min(8)
-            .min((n + min_chunk - 1) / min_chunk);
+        let threads = threads.min(8).min((n + min_chunk - 1) / min_chunk);
         if threads > 1 {
             #[cfg(not(target_arch = "aarch64"))]
             let chunk_size = (n + threads - 1) / threads;
@@ -2692,8 +2757,7 @@ fn run_build_chunks(task: &BuildTask, is_caller: bool) {
                 if self.2 {
                     self.0.panicked.store(true, Ordering::Release);
                 }
-                if self.0.done_chunks.fetch_add(1, Ordering::AcqRel) + 1
-                    == self.0.total_chunks
+                if self.0.done_chunks.fetch_add(1, Ordering::AcqRel) + 1 == self.0.total_chunks
                     && !self.1
                 {
                     self.0.finished.store(true, Ordering::Release);
@@ -2745,8 +2809,7 @@ fn insert_build_workers() -> &'static [std::sync::mpsc::SyncSender<Arc<BuildTask
         let num_workers = threads - 1;
         let mut txs = Vec::with_capacity(num_workers);
         for idx in 0..num_workers {
-            let (tx, rx) =
-                std::sync::mpsc::sync_channel::<std::sync::Arc<BuildTask>>(16);
+            let (tx, rx) = std::sync::mpsc::sync_channel::<std::sync::Arc<BuildTask>>(16);
             if std::thread::Builder::new()
                 .name(format!("lin-build-{idx}"))
                 .spawn(move || {
@@ -2848,7 +2911,9 @@ fn build_insert_rows(
             let mut all_uniform = (neg & 1) == 0;
             let all_embedded = (neg & 2) == 0;
             let mut lossless_cols = (neg & 4) == 0;
-            if (all_uniform || lossless_cols) && let Some(fs) = rows[0].shape_arc() {
+            if (all_uniform || lossless_cols)
+                && let Some(fs) = rows[0].shape_arc()
+            {
                 let first_cells = rows[0].cells_slice();
                 let first_fields = &records[0].fields;
                 for c in 1..total_chunks {

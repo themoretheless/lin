@@ -18,6 +18,7 @@ fn spawn_test_node(node_id: &str, max_entries: usize) -> (CacheNode, String) {
         raft_replication: true,
         gossip_interval_ms: 100,
         node_timeout_ms: 5_000,
+        auth_token: None,
     };
     let node = CacheNode::new_in_memory(cfg).unwrap();
     let srv = node.clone();
@@ -88,8 +89,7 @@ fn test_data_structures_and_lin_integration() {
     );
 
     // 5. Native Lin query over `cache_kv` and `docs`
-    let CacheResponse::Text(lin_out) =
-        client.execute_line("LIN cache_kv | { k, vtype }").unwrap()
+    let CacheResponse::Text(lin_out) = client.execute_line("LIN cache_kv | { k, vtype }").unwrap()
     else {
         panic!("expected text from LIN query");
     };
@@ -275,6 +275,7 @@ fn concurrent_read_modify_write_commands_do_not_lose_updates() {
         raft_replication: false,
         gossip_interval_ms: 100,
         node_timeout_ms: 5_000,
+        auth_token: None,
     };
     let node = CacheNode::new_in_memory(cfg).unwrap();
     const THREADS: usize = 8;
@@ -315,8 +316,8 @@ fn concurrent_read_modify_write_commands_do_not_lose_updates() {
 
 #[test]
 fn slab_lru_slot_recycling_second_chance_and_exact_byte_accounting() {
-    use std::sync::atomic::Ordering;
     use super::store::NUM_SHARDS;
+    use std::sync::atomic::Ordering;
 
     let cfg = CacheConfig {
         node_id: "node-slab".to_string(),
@@ -329,6 +330,7 @@ fn slab_lru_slot_recycling_second_chance_and_exact_byte_accounting() {
         raft_replication: false,
         gossip_interval_ms: 100,
         node_timeout_ms: 5_000,
+        auth_token: None,
     };
     let node = CacheNode::new_in_memory(cfg).unwrap();
 
@@ -440,14 +442,20 @@ fn slab_lru_slot_recycling_second_chance_and_exact_byte_accounting() {
         assert_eq!(sh.used_bytes, shard_sum);
         expected_bytes += shard_sum;
     }
-    assert_eq!(node.store.total_entries.load(Ordering::Acquire), expected_entries);
-    assert_eq!(node.store.used_bytes.load(Ordering::Acquire), expected_bytes);
+    assert_eq!(
+        node.store.total_entries.load(Ordering::Acquire),
+        expected_entries
+    );
+    assert_eq!(
+        node.store.used_bytes.load(Ordering::Acquire),
+        expected_bytes
+    );
 }
 
 #[test]
 fn sharded_64_concurrent_mixed_reads_writes_and_evictions() {
-    use std::sync::atomic::Ordering;
     use super::store::NUM_SHARDS;
+    use std::sync::atomic::Ordering;
 
     let cfg = CacheConfig {
         node_id: "node-64shard".to_string(),
@@ -460,6 +468,7 @@ fn sharded_64_concurrent_mixed_reads_writes_and_evictions() {
         raft_replication: false,
         gossip_interval_ms: 100,
         node_timeout_ms: 5_000,
+        auth_token: None,
     };
     let node = CacheNode::new_in_memory(cfg).unwrap();
 

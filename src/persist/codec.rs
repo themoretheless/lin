@@ -195,7 +195,8 @@ pub(super) fn use_sparse_vectors(rows: &[Option<std::sync::Arc<[f32]>>]) -> bool
             let deficit = sparse_so_far - dense_so_far;
             let remaining_rows = n - 1 - i;
             let dense_remaining = dense.saturating_sub(dense_so_far);
-            let max_future_savings = dense_remaining.saturating_sub(remaining_rows.saturating_mul(4));
+            let max_future_savings =
+                dense_remaining.saturating_sub(remaining_rows.saturating_mul(4));
             if remaining_rows > 0 && deficit >= max_future_savings {
                 return false;
             }
@@ -308,7 +309,11 @@ pub(super) fn append_sparse_iter_scalar<'a>(
                         #[cfg(not(target_endian = "little"))]
                         {
                             std::ptr::copy_nonoverlapping(index.to_le_bytes().as_ptr(), cur, 4);
-                            std::ptr::copy_nonoverlapping(bits.to_le_bytes().as_ptr(), cur.add(4), 4);
+                            std::ptr::copy_nonoverlapping(
+                                bits.to_le_bytes().as_ptr(),
+                                cur.add(4),
+                                4,
+                            );
                         }
                         cur = cur.add(8);
                         count += 1;
@@ -449,14 +454,17 @@ pub(super) unsafe fn append_sparse_iter_avx2<'a, const WIDE: bool>(
                 let mut mask = if values.len() == width {
                     let first = vector_mask(values);
                     if WIDE {
-                        first | (vector_mask(&values[8..]) << 8)
+                        first
+                            | (vector_mask(&values[8..]) << 8)
                             | (vector_mask(&values[16..]) << 16)
                             | (vector_mask(&values[24..]) << 24)
                     } else {
                         first
                     }
                 } else {
-                    values.iter().enumerate()
+                    values
+                        .iter()
+                        .enumerate()
                         .fold(0u32, |m, (i, x)| m | (u32::from(x.to_bits() != 0) << i))
                 };
                 let base_idx = (block * width) as u32;
@@ -897,9 +905,8 @@ fn encode_insert_cols_v2_at(
         match col {
             ColData::Vec(v) => {
                 if let Some(first_v) = v.iter().find_map(|opt| opt.as_deref()) {
-                    let sparse_est = 8usize.saturating_add(
-                        count_non_zero_floats(first_v).saturating_mul(8),
-                    );
+                    let sparse_est =
+                        8usize.saturating_add(count_non_zero_floats(first_v).saturating_mul(8));
                     let dense_est = 8usize.saturating_add(first_v.len().saturating_mul(4));
                     est_per_row = est_per_row.saturating_add(sparse_est.min(dense_est));
                 }
@@ -943,9 +950,8 @@ fn encode_insert_cols_v2_at(
                 #[cfg(target_endian = "little")]
                 {
                     // SAFETY: `[i64]` on LE targets has exact 8-byte little-endian layout.
-                    let raw = unsafe {
-                        std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 8)
-                    };
+                    let raw =
+                        unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 8) };
                     buf.extend_from_slice(raw);
                 }
                 #[cfg(not(target_endian = "little"))]
@@ -958,9 +964,8 @@ fn encode_insert_cols_v2_at(
                 #[cfg(target_endian = "little")]
                 {
                     // SAFETY: `[f64]` on LE targets has exact IEEE-754 little-endian layout.
-                    let raw = unsafe {
-                        std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 8)
-                    };
+                    let raw =
+                        unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 8) };
                     buf.extend_from_slice(raw);
                 }
                 #[cfg(not(target_endian = "little"))]
@@ -980,9 +985,8 @@ fn encode_insert_cols_v2_at(
                 #[cfg(target_endian = "little")]
                 {
                     // SAFETY: `[i64]` on LE targets has exact 8-byte little-endian layout.
-                    let raw = unsafe {
-                        std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 8)
-                    };
+                    let raw =
+                        unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 8) };
                     buf.extend_from_slice(raw);
                 }
                 #[cfg(not(target_endian = "little"))]
@@ -1000,9 +1004,8 @@ fn encode_insert_cols_v2_at(
                             if emb.is_empty() {
                                 has_empty = true;
                             }
-                            dense = dense.saturating_add(
-                                4usize.saturating_add(emb.len().saturating_mul(4)),
-                            );
+                            dense = dense
+                                .saturating_add(4usize.saturating_add(emb.len().saturating_mul(4)));
                         }
                     }
                 }
@@ -1324,7 +1327,11 @@ fn collect_nz_and_dict_scalar<A: smallvec::Array<Item = (u32, u32)>>(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-fn collect_nz_and_dict_avx2<const SIMD_LOOKUP: bool, const WIDTH: usize, A: smallvec::Array<Item = (u32, u32)>>(
+fn collect_nz_and_dict_avx2<
+    const SIMD_LOOKUP: bool,
+    const WIDTH: usize,
+    A: smallvec::Array<Item = (u32, u32)>,
+>(
     emb: &[f32],
     nz: &mut smallvec::SmallVec<A>,
     dictionary: &mut [u32; DICTIONARY_MAX_VALUES],
@@ -1344,7 +1351,8 @@ fn collect_nz_and_dict_avx2<const SIMD_LOOKUP: bool, const WIDTH: usize, A: smal
         let mut mask = if values.len() == WIDTH {
             let first = mask8(values);
             if WIDTH == 64 {
-                first | (mask8(&values[8..]) << 8)
+                first
+                    | (mask8(&values[8..]) << 8)
                     | (mask8(&values[16..]) << 16)
                     | (mask8(&values[24..]) << 24)
                     | (mask8(&values[32..]) << 32)
@@ -1352,7 +1360,8 @@ fn collect_nz_and_dict_avx2<const SIMD_LOOKUP: bool, const WIDTH: usize, A: smal
                     | (mask8(&values[48..]) << 48)
                     | (mask8(&values[56..]) << 56)
             } else if WIDTH == 32 {
-                first | (mask8(&values[8..]) << 8)
+                first
+                    | (mask8(&values[8..]) << 8)
                     | (mask8(&values[16..]) << 16)
                     | (mask8(&values[24..]) << 24)
             } else {
@@ -1375,19 +1384,24 @@ fn collect_nz_and_dict_avx2<const SIMD_LOOKUP: bool, const WIDTH: usize, A: smal
                     // SAFETY: the initialized dictionary has exactly sixteen u32 values.
                     let (first, second) = unsafe {
                         let ptr = dictionary.as_ptr();
-                        (_mm256_loadu_si256(ptr.cast()), _mm256_loadu_si256(ptr.add(8).cast()))
+                        (
+                            _mm256_loadu_si256(ptr.cast()),
+                            _mm256_loadu_si256(ptr.add(8).cast()),
+                        )
                     };
-                    let low = _mm256_movemask_ps(_mm256_castsi256_ps(
-                        _mm256_cmpeq_epi32(first, needle),
-                    )) as u32;
-                    let high = _mm256_movemask_ps(_mm256_castsi256_ps(
-                        _mm256_cmpeq_epi32(second, needle),
-                    )) as u32;
+                    let low =
+                        _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(first, needle)))
+                            as u32;
+                    let high =
+                        _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(second, needle)))
+                            as u32;
                     let index = (low | (high << 8)).trailing_zeros() as usize;
                     // Only the prefix belongs to this row.
                     (index < distinct).then_some(index)
                 } else {
-                    dictionary[..distinct].iter().position(|&value| value == bits)
+                    dictionary[..distinct]
+                        .iter()
+                        .position(|&value| value == bits)
                 };
                 if let Some(index) = found {
                     index
@@ -1445,24 +1459,26 @@ pub(super) fn append_dictionary_rows_counted<'a>(
         #[cfg(target_arch = "x86_64")]
         let (d, raw) = if use_avx2 {
             // SAFETY: guarded by runtime AVX2 detection above.
-            unsafe {
-                collect_nz_and_dict_avx2::<true, 64, _>(emb, &mut nz, &mut dictionary)
-            }
+            unsafe { collect_nz_and_dict_avx2::<true, 64, _>(emb, &mut nz, &mut dictionary) }
         } else {
             collect_nz_and_dict_scalar(emb, &mut nz, &mut dictionary)
         };
         #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
         let (d, raw) = collect_nz_and_dict_scalar(emb, &mut nz, &mut dictionary);
         let count = nz.len() as u32;
-        exact_sparse_bytes = exact_sparse_bytes
-            .saturating_add(8usize.saturating_add(nz.len().saturating_mul(8)));
+        exact_sparse_bytes =
+            exact_sparse_bytes.saturating_add(8usize.saturating_add(nz.len().saturating_mul(8)));
         out.extend_from_slice(&code.to_le_bytes());
         out.extend_from_slice(&count.to_le_bytes());
         if raw {
             out.push(0);
             out.reserve(nz.len() * 8);
             for &(index, entry) in &nz {
-                let bits = if use_avx2 { emb[index as usize].to_bits() } else { entry };
+                let bits = if use_avx2 {
+                    emb[index as usize].to_bits()
+                } else {
+                    entry
+                };
                 out.extend_from_slice(&index.to_le_bytes());
                 out.extend_from_slice(&bits.to_le_bytes());
             }
@@ -1517,12 +1533,12 @@ pub(super) fn append_dictionary_rows_range(
     end_row: usize,
     buf: &mut Vec<u8>,
 ) -> Result<usize, Error> {
-    let iter = rows[start_row..end_row].iter().map(|r| {
-        match r.cells_slice().get(fi) {
+    let iter = rows[start_row..end_row]
+        .iter()
+        .map(|r| match r.cells_slice().get(fi) {
             Some(Cell::Vec(emb)) => Some(emb.as_ref()),
             _ => None,
-        }
-    });
+        });
     let (_, exact_sparse_bytes) = append_dictionary_rows_counted(iter, buf, usize::MAX)?;
     Ok(exact_sparse_bytes)
 }
@@ -1535,12 +1551,12 @@ pub(super) fn append_sparse_rows_range(
     end_row: usize,
     buf: &mut Vec<u8>,
 ) -> Result<(), Error> {
-    let iter = rows[start_row..end_row].iter().map(|r| {
-        match r.cells_slice().get(fi) {
+    let iter = rows[start_row..end_row]
+        .iter()
+        .map(|r| match r.cells_slice().get(fi) {
             Some(Cell::Vec(emb)) => Some(emb.as_ref()),
             _ => None,
-        }
-    });
+        });
     append_sparse_iter_serial(iter, buf)
 }
 
@@ -1603,9 +1619,8 @@ fn run_vec_encode_chunks(task: &VecEncodeTask, is_caller: bool) {
             armed: true,
         };
         if !task.aborted.load(Ordering::Relaxed) {
-            let rows = unsafe {
-                std::slice::from_raw_parts(task.rows_ptr as *const Row, task.rows_len)
-            };
+            let rows =
+                unsafe { std::slice::from_raw_parts(task.rows_ptr as *const Row, task.rows_len) };
             let start = c * task.chunk_size;
             let end = (start + task.chunk_size).min(task.rows_len);
             let mut cbuf = Vec::with_capacity((end - start) * 64);
@@ -1652,12 +1667,12 @@ fn append_vec_rows_field_parallel(
     if num_rows < 128 || short_serial || short_dictionary_serial {
         if dict_mode {
             let payload_start = buf.len();
-            let iter = rows[..num_rows].iter().map(|r| {
-                match r.cells_slice().get(fi) {
+            let iter = rows[..num_rows]
+                .iter()
+                .map(|r| match r.cells_slice().get(fi) {
                     Some(Cell::Vec(emb)) => Some(emb.as_ref()),
                     _ => None,
-                }
-            });
+                });
             return append_dictionary_rows_counted(
                 iter,
                 buf,
@@ -1666,13 +1681,13 @@ fn append_vec_rows_field_parallel(
         }
         let payload_start = buf.len();
         #[cfg(target_arch = "x86_64")]
-        if short_serial
-            && std::arch::is_x86_feature_detected!("avx2")
-        {
-            let iter = rows[..num_rows].iter().map(|row| match row.cells_slice().get(fi) {
-                Some(Cell::Vec(vector)) => Some(vector.as_ref()),
-                _ => None,
-            });
+        if short_serial && std::arch::is_x86_feature_detected!("avx2") {
+            let iter = rows[..num_rows]
+                .iter()
+                .map(|row| match row.cells_slice().get(fi) {
+                    Some(Cell::Vec(vector)) => Some(vector.as_ref()),
+                    _ => None,
+                });
             // SAFETY: the detected feature covers full eight-element loads.
             unsafe {
                 append_sparse_iter_avx2::<true>(iter, buf)?;
@@ -1689,9 +1704,14 @@ fn append_vec_rows_field_parallel(
         Vec<std::sync::mpsc::SyncSender<std::sync::Arc<VecEncodeTask>>>,
     > = std::sync::OnceLock::new();
     let workers = POOL.get_or_init(|| {
-        let threads = INSERT_CPU_BUDGET.get().map(|n| usize::from(n.get())).unwrap_or_else(|| {
-            std::thread::available_parallelism().map(|p| p.get()).unwrap_or(1)
-        })
+        let threads = INSERT_CPU_BUDGET
+            .get()
+            .map(|n| usize::from(n.get()))
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .map(|p| p.get())
+                    .unwrap_or(1)
+            })
             .min(8);
         if threads <= 1 {
             return Vec::new();
@@ -1718,12 +1738,12 @@ fn append_vec_rows_field_parallel(
     if workers.is_empty() {
         if dict_mode {
             let payload_start = buf.len();
-            let iter = rows[..num_rows].iter().map(|r| {
-                match r.cells_slice().get(fi) {
+            let iter = rows[..num_rows]
+                .iter()
+                .map(|r| match r.cells_slice().get(fi) {
                     Some(Cell::Vec(emb)) => Some(emb.as_ref()),
                     _ => None,
-                }
-            });
+                });
             return append_dictionary_rows_counted(
                 iter,
                 buf,
@@ -1970,7 +1990,9 @@ fn encode_insert_rows_direct_at(
                 + 68
                 + collection.len()
                 + fields_meta_bytes
-                + rows.len().saturating_mul(est_per_row.saturating_add(num_fields * 2)),
+                + rows
+                    .len()
+                    .saturating_mul(est_per_row.saturating_add(num_fields * 2)),
         );
     }
     if start_off > 0 {
@@ -2089,9 +2111,8 @@ fn encode_insert_rows_direct_at(
                             if emb.is_empty() {
                                 has_empty = true;
                             }
-                            dense = dense.saturating_add(
-                                4usize.saturating_add(emb.len().saturating_mul(4)),
-                            );
+                            dense = dense
+                                .saturating_add(4usize.saturating_add(emb.len().saturating_mul(4)));
                         }
                         _ => return None,
                     }
@@ -2228,7 +2249,6 @@ fn encode_insert_rows_direct_at(
         fields,
     ))
 }
-
 
 pub(super) fn take_u32(buf: &[u8], i: &mut usize) -> Result<u32, ()> {
     if *i + 4 > buf.len() {
@@ -2547,11 +2567,12 @@ pub(super) fn decode_column_record_mode(
             let collection = take_str(buf, &mut i)?;
             let n = take_u32(buf, &mut i)?;
             let nf = take_u32(buf, &mut i)? as usize;
-            if allow_sparse
-                && (nf > buf.len().saturating_sub(i) / 5
-                    || (n as usize)
-                        .checked_mul(std::mem::size_of::<Option<Vec<f32>>>())
-                        .is_none_or(|bytes| bytes > MAX_SPARSE_DECODED_BYTES))
+            if nf > buf.len().saturating_sub(i) / 5
+                || (n as usize)
+                    .checked_mul(
+                        std::mem::size_of::<Row>().max(std::mem::size_of::<Option<Vec<f32>>>()),
+                    )
+                    .is_none_or(|bytes| bytes > MAX_SPARSE_DECODED_BYTES)
             {
                 return Err(());
             }
@@ -2773,7 +2794,6 @@ pub(super) fn decode_column_record_mode(
     }
     Ok(record)
 }
-
 
 /// Build columnar insert pack in one pass (field set from first row + union).
 /// WAL pack for freshly inserted rows that replays to exactly those rows.
@@ -3120,10 +3140,9 @@ pub(super) fn decode_lcol_to_rows(
     let _collection = take_str_ref(buf, &mut i)?;
     let n = take_u32(buf, &mut i)? as usize;
     let nf = take_u32(buf, &mut i)? as usize;
-    if allow_sparse
-        && (nf > buf.len().saturating_sub(i) / 5
-            || n.checked_mul(std::mem::size_of::<Option<Vec<f32>>>())
-                .is_none_or(|bytes| bytes > MAX_SPARSE_DECODED_BYTES))
+    if nf > buf.len().saturating_sub(i) / 5
+        || n.checked_mul(std::mem::size_of::<Row>().max(std::mem::size_of::<Option<Vec<f32>>>()))
+            .is_none_or(|bytes| bytes > MAX_SPARSE_DECODED_BYTES)
     {
         return Err(());
     }
@@ -3153,12 +3172,18 @@ pub(super) fn decode_lcol_to_rows(
             1 => {
                 for _ in 0..n {
                     let slen = take_u32(buf, &mut i)? as usize;
-                    i = i.checked_add(slen).filter(|&end| end <= buf.len()).ok_or(())?;
+                    i = i
+                        .checked_add(slen)
+                        .filter(|&end| end <= buf.len())
+                        .ok_or(())?;
                 }
             }
             2 | 3 | 5 => {
                 let bytes = n.checked_mul(8).ok_or(())?;
-                i = i.checked_add(bytes).filter(|&end| end <= buf.len()).ok_or(())?;
+                i = i
+                    .checked_add(bytes)
+                    .filter(|&end| end <= buf.len())
+                    .ok_or(())?;
             }
             4 => {
                 i = i.checked_add(n).filter(|&end| end <= buf.len()).ok_or(())?;
@@ -3294,7 +3319,15 @@ pub(super) fn decode_lcol_to_rows(
                 // All other short strings (`<= 22B`, e.g. `hash`, `room`, tags) use inline `SmallText`.
                 let needs_arc = matches!(
                     fname,
-                    "id" | "uri" | "title" | "layer" | "wing" | "user_id" | "email" | "s" | "p" | "o"
+                    "id" | "uri"
+                        | "title"
+                        | "layer"
+                        | "wing"
+                        | "user_id"
+                        | "email"
+                        | "s"
+                        | "p"
+                        | "o"
                 );
                 if needs_arc {
                     let mut recent: [Option<Arc<str>>; 4] = [None, None, None, None];
@@ -3322,10 +3355,8 @@ pub(super) fn decode_lcol_to_rows(
                             }
                             _ => {
                                 if slen <= 64
-                                    && let Some(hit) = recent
-                                        .iter()
-                                        .flatten()
-                                        .find(|prev| prev.as_ref() == s_ref)
+                                    && let Some(hit) =
+                                        recent.iter().flatten().find(|prev| prev.as_ref() == s_ref)
                                 {
                                     Arc::clone(hit)
                                 } else {
@@ -3366,14 +3397,18 @@ pub(super) fn decode_lcol_to_rows(
                 }
             }
             2 => {
-                for (row, chunk) in rows.iter_mut().zip(buf[col_i..col_i + n * 8].chunks_exact(8))
+                for (row, chunk) in rows
+                    .iter_mut()
+                    .zip(buf[col_i..col_i + n * 8].chunks_exact(8))
                 {
                     row.cells_mut()[slot] =
                         Cell::Int(i64::from_le_bytes(chunk.try_into().unwrap()));
                 }
             }
             3 => {
-                for (row, chunk) in rows.iter_mut().zip(buf[col_i..col_i + n * 8].chunks_exact(8))
+                for (row, chunk) in rows
+                    .iter_mut()
+                    .zip(buf[col_i..col_i + n * 8].chunks_exact(8))
                 {
                     row.cells_mut()[slot] =
                         Cell::Float(f64::from_le_bytes(chunk.try_into().unwrap()));
@@ -3385,7 +3420,9 @@ pub(super) fn decode_lcol_to_rows(
                 }
             }
             5 => {
-                for (row, chunk) in rows.iter_mut().zip(buf[col_i..col_i + n * 8].chunks_exact(8))
+                for (row, chunk) in rows
+                    .iter_mut()
+                    .zip(buf[col_i..col_i + n * 8].chunks_exact(8))
                 {
                     row.cells_mut()[slot] =
                         Cell::Time(i64::from_le_bytes(chunk.try_into().unwrap()));
@@ -3474,10 +3511,7 @@ pub fn cols_to_rows(fields: &[String], cols: &[ColData], n: usize) -> Vec<crate:
                             }))
                         })
                         .collect();
-                    handles
-                        .into_iter()
-                        .filter_map(|h| h.join().ok())
-                        .collect()
+                    handles.into_iter().filter_map(|h| h.join().ok()).collect()
                 });
                 let total_built: usize = chunks.iter().map(Vec::len).sum();
                 if total_built == n {
@@ -3500,7 +3534,8 @@ pub fn cols_to_rows(fields: &[String], cols: &[ColData], n: usize) -> Vec<crate:
     }
     let shape = crate::store::Row::shape_of(fields);
     if shape.names().len() == nf {
-        let mut sorted_to_fi: smallvec::SmallVec<[usize; 16]> = smallvec::SmallVec::with_capacity(nf);
+        let mut sorted_to_fi: smallvec::SmallVec<[usize; 16]> =
+            smallvec::SmallVec::with_capacity(nf);
         for name in shape.names() {
             if let Some(fi) = fields.iter().position(|f| f == name) {
                 sorted_to_fi.push(fi);
@@ -3711,8 +3746,8 @@ pub fn exact_dense_v2_wal_frame_size(collection: &str, rows: &[Row]) -> Option<u
                 for r in rows {
                     match &r.cells_slice()[fi] {
                         Cell::Vec(emb) if !emb.is_empty() => {
-                            col_bytes =
-                                col_bytes.checked_add(4usize.checked_add(emb.len().checked_mul(4)?)?)?;
+                            col_bytes = col_bytes
+                                .checked_add(4usize.checked_add(emb.len().checked_mul(4)?)?)?;
                         }
                         _ => return None,
                     }
@@ -3813,4 +3848,3 @@ pub fn encode_row_wal_presized(
     debug_assert_eq!(buf.len(), expected);
     Ok((buf, reallocs))
 }
-

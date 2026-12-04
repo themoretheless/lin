@@ -62,7 +62,10 @@ pub trait Embedder: Send + Sync {
     }
 
     /// Fallible strict batch embedding used when strict remote failure handling is enabled (`LIN-1111`).
-    fn try_embed_batch_strict(&self, texts: &[&str]) -> Result<Vec<Arc<[f32]>>, crate::error::Error> {
+    fn try_embed_batch_strict(
+        &self,
+        texts: &[&str],
+    ) -> Result<Vec<Arc<[f32]>>, crate::error::Error> {
         let mut out = Vec::with_capacity(texts.len());
         for t in texts {
             out.push(self.try_embed_strict(t)?);
@@ -74,6 +77,12 @@ pub trait Embedder: Send + Sync {
     /// and roll back instead of substituting zero vectors (`LIN-1111`).
     fn is_strict_remote(&self) -> bool {
         false
+    }
+
+    /// Optional network model provider identifier checked against
+    /// [`crate::security::CapabilityPolicy::check_network_model_allowed`] (`A-11`).
+    fn network_provider(&self) -> Option<&str> {
+        None
     }
 }
 
@@ -1335,7 +1344,9 @@ pub struct HnswConnectivityReport {
 }
 
 /// Vector similarity / closeness metric (`LIN-1097`..`LIN-1099`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
+)]
 pub enum DistanceMetric {
     #[default]
     Cosine,
@@ -1581,7 +1592,9 @@ impl<T: HnswScalar> HnswGraph<T> {
             id.hash(&mut h);
             h.finish()
         } else {
-            let mut z = self.seed.wrapping_add((id as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            let mut z = self
+                .seed
+                .wrapping_add((id as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
             z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
             z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
             z ^ (z >> 31)
@@ -1653,7 +1666,8 @@ impl<T: HnswScalar> HnswGraph<T> {
             let mut candidates =
                 self.search_layer(&vector, q_ctx, &entry_points, self.ef_construction, level);
             let max_conn = if level == 0 { self.m0 } else { self.m };
-            candidates.sort_unstable_by(|a, b| b.sim.partial_cmp(&a.sim).unwrap_or(Ordering::Equal));
+            candidates
+                .sort_unstable_by(|a, b| b.sim.partial_cmp(&a.sim).unwrap_or(Ordering::Equal));
             selected.clear();
             selected.extend(candidates.iter().take(max_conn).map(|n| n.idx));
 
@@ -1969,9 +1983,8 @@ impl HnswGraph<f32> {
         });
 
         let mut results = candidates;
-        let cmp_hit = |a: &(usize, f32), b: &(usize, f32)| {
-            b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
-        };
+        let cmp_hit =
+            |a: &(usize, f32), b: &(usize, f32)| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0));
         if results.len() > k {
             results.select_nth_unstable_by(k - 1, cmp_hit);
             results.truncate(k);
@@ -2517,11 +2530,7 @@ impl FlatVecMatrix {
         self.len = new_len;
     }
 
-    pub fn build<'a>(
-        len: usize,
-        dim: usize,
-        get_vec: impl Fn(usize) -> Option<&'a [f32]>,
-    ) -> Self {
+    pub fn build<'a>(len: usize, dim: usize, get_vec: impl Fn(usize) -> Option<&'a [f32]>) -> Self {
         if len == 0 {
             return Self::new(dim);
         }
@@ -2635,12 +2644,7 @@ impl FlatVecMatrix {
     ) -> Vec<(f64, usize)> {
         let dim = self.dim;
         let inner = &*self.inner;
-        if k == 0
-            || self.len == 0
-            || dim == 0
-            || query.len() != dim
-            || inner.valid_count == 0
-        {
+        if k == 0 || self.len == 0 || dim == 0 || query.len() != dim || inner.valid_count == 0 {
             return Vec::new();
         }
         let q_norm = l2_norm_f64(query);
@@ -2873,7 +2877,8 @@ impl EmbedConcurrencyLimiter {
     }
 
     pub fn active_in_flight(&self) -> usize {
-        self.active_atomic.load(std::sync::atomic::Ordering::Acquire)
+        self.active_atomic
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub fn peak_in_flight(&self) -> usize {
@@ -2884,10 +2889,7 @@ impl EmbedConcurrencyLimiter {
         &'a self,
         timeout: Option<std::time::Duration>,
     ) -> Result<EmbedPermitGuard<'a>, crate::error::Error> {
-        let mut g = self
-            .in_flight
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut g = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
         if *g >= self.limit {
             if let Some(dur) = timeout {
                 let deadline = std::time::Instant::now() + dur;
@@ -3298,7 +3300,10 @@ impl<E: Embedder> Embedder for SafeEmbedderWrapper<E> {
         SafeEmbedderWrapper::try_embed_strict(self, text)
     }
 
-    fn try_embed_batch_strict(&self, texts: &[&str]) -> Result<Vec<Arc<[f32]>>, crate::error::Error> {
+    fn try_embed_batch_strict(
+        &self,
+        texts: &[&str],
+    ) -> Result<Vec<Arc<[f32]>>, crate::error::Error> {
         SafeEmbedderWrapper::try_embed_batch_strict(self, texts)
     }
 

@@ -5,18 +5,17 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
 use crate::ast::{
-    AggFunc, AggSpec, BinStep, CmpOp, Field, GroupExpr, GroupKey, Pred, Query, Source, Step,
-    Value,
+    AggFunc, AggSpec, BinStep, CmpOp, Field, GroupExpr, GroupKey, Pred, Query, Source, Step, Value,
 };
 use crate::catalog::Type;
 use crate::error::Error;
-use crate::store::{Cell, Row};
 use crate::persist::spill::Spillable;
+use crate::store::{Cell, Row};
 
 use super::Db;
 use super::eval::{PredSlots, cmp_sort, eval_pred, pred_has_param, pred_needs_now};
-use crate::store::row::FieldSlot;
 use super::prepared::{AggKind, AggPlan, AggTail};
+use crate::store::row::FieldSlot;
 
 static SPILL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static NULL_CELL: Cell = Cell::Null;
@@ -43,10 +42,7 @@ pub(crate) fn pair_entries_to_rows<V>(
             .into_iter()
             .map(|(c0, v)| {
                 let c1 = to_cell(v);
-                Row::from_parts(
-                    Arc::clone(&shape),
-                    if swap { [c1, c0] } else { [c0, c1] },
-                )
+                Row::from_parts(Arc::clone(&shape), if swap { [c1, c0] } else { [c0, c1] })
             })
             .collect();
     }
@@ -96,13 +92,35 @@ where
     const SPILL_IO_BUF: usize = 64 * 1024;
 
     let temp_dir = std::env::temp_dir();
+    let pid = std::process::id();
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0u128, |d| d.as_nanos());
     let run_id = SPILL_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut partition_paths = Vec::with_capacity(NUM_PARTITIONS);
     let mut partition_files = Vec::with_capacity(NUM_PARTITIONS);
 
     for p in 0..NUM_PARTITIONS {
-        let path = temp_dir.join(format!("lin_spill_{tag}_{run_id}_{p}.bin"));
-        let file = std::fs::File::create(&path).map_err(|e| Error::runtime(e.to_string()))?;
+        let mut attempt = 0u32;
+        let (path, file) = loop {
+            let candidate = temp_dir.join(format!(
+                "lin_spill_{tag}_{pid}_{nonce:x}_{run_id}_{p}_{attempt}.bin"
+            ));
+            let mut opts = std::fs::OpenOptions::new();
+            opts.read(true).write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(&candidate) {
+                Ok(f) => break (candidate, f),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 16 => {
+                    attempt += 1;
+                }
+                Err(e) => return Err(Error::runtime(e.to_string())),
+            }
+        };
         partition_paths.push(path);
         partition_files.push(std::io::BufWriter::with_capacity(SPILL_IO_BUF, file));
     }
@@ -130,7 +148,9 @@ where
         let mut part_map: FxHashMap<Cell, S> = FxHashMap::default();
         let mut reader = std::io::BufReader::with_capacity(SPILL_IO_BUF, file);
         loop {
-            let buf = reader.fill_buf().map_err(|e| Error::runtime(e.to_string()))?;
+            let buf = reader
+                .fill_buf()
+                .map_err(|e| Error::runtime(e.to_string()))?;
             if buf.is_empty() {
                 break;
             }
@@ -336,7 +356,13 @@ pub(crate) fn spill_agg_avg<'a>(
             group_col,
             &fk,
             entries,
-            |(sum, count)| Cell::Float(if count > 0 { sum.value() / count as f64 } else { 0.0 }),
+            |(sum, count)| {
+                Cell::Float(if count > 0 {
+                    sum.value() / count as f64
+                } else {
+                    0.0
+                })
+            },
         ));
     }
     let shape = Row::shape_of(&[fk.as_str()]);
@@ -382,8 +408,9 @@ fn chunked_group_fold<V: Send + Default>(
     add: impl Fn(&mut V, Option<&Cell>) + Sync,
     merge: impl Fn(&mut V, V),
 ) -> Option<FxHashMap<Cell, V>> {
-    let fold_chunk = |chunk: &[Row]| -> FxHashMap<Cell, V> {
+    let fold_chunk = |chunk: &[Row]| -> Option<FxHashMap<Cell, V>> {
         let mut map: FxHashMap<Cell, V> = FxHashMap::default();
+        let mut local_bytes = 0usize;
         let mut flt = filter.map(PredSlots::new);
         let mut key_slot = FieldSlot::new(key);
         let mut value_slot = value.map(FieldSlot::new);
@@ -396,12 +423,20 @@ fn chunked_group_fold<V: Send + Default>(
             if let Some(acc) = map.get_mut(key_ref) {
                 add(acc, v);
             } else {
+                let key_size = match key_ref {
+                    Cell::Text(s) => s.len() + 32,
+                    _ => 16,
+                };
+                local_bytes = local_bytes.saturating_add(key_size + 64);
+                if local_bytes > max_bytes {
+                    return None;
+                }
                 let mut acc = V::default();
                 add(&mut acc, v);
                 map.insert(key_ref.clone_for_borrow(), acc);
             }
         }
-        map
+        Some(map)
     };
     let mut merged: FxHashMap<Cell, V> = FxHashMap::default();
     let mut state_bytes = 0usize;
@@ -427,9 +462,12 @@ fn chunked_group_fold<V: Send + Default>(
     #[cfg(feature = "parallel")]
     {
         use rayon::prelude::*;
-        let parts: Vec<FxHashMap<Cell, V>> =
-            rows.par_chunks(PAR_AGG_CHUNK_ROWS).map(fold_chunk).collect();
+        let parts: Vec<Option<FxHashMap<Cell, V>>> = rows
+            .par_chunks(PAR_AGG_CHUNK_ROWS)
+            .map(fold_chunk)
+            .collect();
         for part in parts {
+            let part = part?;
             if !merge_part(part) {
                 return None;
             }
@@ -438,7 +476,8 @@ fn chunked_group_fold<V: Send + Default>(
     #[cfg(not(feature = "parallel"))]
     {
         for chunk in rows.chunks(PAR_AGG_CHUNK_ROWS) {
-            if !merge_part(fold_chunk(chunk)) {
+            let part = fold_chunk(chunk)?;
+            if !merge_part(part) {
                 return None;
             }
         }
@@ -663,9 +702,7 @@ pub(crate) fn count_arc_map_to_rows(by: &str, map: BTreeMap<std::sync::Arc<str>,
 
 /// `field <range-op> value`, optionally AND-ed with `eq_field == "text"` (either order).
 #[allow(clippy::type_complexity)]
-fn disk_range_count_shape(
-    pred: &Pred,
-) -> Option<(&Field, CmpOp, &Value, Option<(&Field, &str)>)> {
+fn disk_range_count_shape(pred: &Pred) -> Option<(&Field, CmpOp, &Value, Option<(&Field, &str)>)> {
     fn range(p: &Pred) -> Option<(&Field, CmpOp, &Value)> {
         match p {
             Pred::Cmp { field, op, value }
@@ -1128,8 +1165,7 @@ pub(crate) fn agg_avg_filtered(
             let mut flt = filter.map(PredSlots::new);
             let mut value_slot = FieldSlot::new(&fk);
             for r in rows {
-                if flt.as_mut().is_none_or(|f| f.eval(r, now))
-                    && sum.add_numeric(value_slot.get(r))
+                if flt.as_mut().is_none_or(|f| f.eval(r, now)) && sum.add_numeric(value_slot.get(r))
                 {
                     count += 1;
                 }
@@ -1142,21 +1178,25 @@ pub(crate) fn agg_avg_filtered(
             // Chunk partials are added in chunk order: the result is deterministic.
             let partials: Vec<(crate::exact_sum::ExactSum, usize)> =
                 rows.par_chunks(PAR_AGG_CHUNK_ROWS).map(fold).collect();
-            partials.into_iter().fold((crate::exact_sum::ExactSum::default(), 0usize), |mut a, b| {
-                a.0.merge(b.0);
-                (a.0, a.1 + b.1)
-            })
+            partials.into_iter().fold(
+                (crate::exact_sum::ExactSum::default(), 0usize),
+                |mut a, b| {
+                    a.0.merge(b.0);
+                    (a.0, a.1 + b.1)
+                },
+            )
         } else {
             fold(rows)
         };
         #[cfg(not(feature = "parallel"))]
         let (sum, count) = if rows.len() >= PAR_AGG_MIN_ROWS {
-            rows.chunks(PAR_AGG_CHUNK_ROWS)
-                .map(fold)
-                .fold((crate::exact_sum::ExactSum::default(), 0usize), |mut a, b| {
+            rows.chunks(PAR_AGG_CHUNK_ROWS).map(fold).fold(
+                (crate::exact_sum::ExactSum::default(), 0usize),
+                |mut a, b| {
                     a.0.merge(b.0);
                     (a.0, a.1 + b.1)
-                })
+                },
+            )
         } else {
             fold(rows)
         };
@@ -1375,7 +1415,9 @@ impl Db {
             AggKind::Sum { field, .. }
             | AggKind::Avg { field, .. }
             | AggKind::Min { field, .. }
-            | AggKind::Max { field, .. } => field.leaf().map(crate::store::row::OwnedFieldSlot::new),
+            | AggKind::Max { field, .. } => {
+                field.leaf().map(crate::store::row::OwnedFieldSlot::new)
+            }
         };
         Some(AggPlan {
             collection: name,
@@ -1533,7 +1575,8 @@ impl Db {
                 }
                 Some(by_field) => {
                     if let Some(by_name) = by_field.leaf()
-                        && let Some(mut entries) = eng.sum_f64_by_col_entries(col, fname, by_name)?
+                        && let Some(mut entries) =
+                            eng.sum_f64_by_col_entries(col, fname, by_name)?
                     {
                         let state_bytes: usize = entries
                             .iter()
@@ -2547,7 +2590,16 @@ impl Db {
         let mut rows = if self.store.is_disk_backed(name)
             && let Some(eng) = self.store.disk_engine_read()
         {
-            agg_summarize_disk(&eng, name, filter, now, specs, by, &sum_f64_flags, max_bytes)?
+            agg_summarize_disk(
+                &eng,
+                name,
+                filter,
+                now,
+                specs,
+                by,
+                &sum_f64_flags,
+                max_bytes,
+            )?
         } else {
             let col = self.store.collection(name);
             if let Some(pred) = filter {
@@ -2641,7 +2693,9 @@ fn bin_cell(cell: &Cell, step: BinStep) -> Cell {
     }
     match step {
         BinStep::Duration(step_ms) => match cell {
-            Cell::Time(t) if step_ms > 0 => Cell::Time(t.div_euclid(step_ms).saturating_mul(step_ms)),
+            Cell::Time(t) if step_ms > 0 => {
+                Cell::Time(t.div_euclid(step_ms).saturating_mul(step_ms))
+            }
             _ => Cell::Null,
         },
         BinStep::Int(s) => match cell {
@@ -2828,7 +2882,12 @@ impl DCountAcc {
         self.finish_ref()
     }
 
-    fn merge(&mut self, other: DCountAcc, state_bytes: &mut usize, max_bytes: usize) -> Result<(), Error> {
+    fn merge(
+        &mut self,
+        other: DCountAcc,
+        state_bytes: &mut usize,
+        max_bytes: usize,
+    ) -> Result<(), Error> {
         match (self, other) {
             (this @ DCountAcc::Exact(_), DCountAcc::Exact(b)) => {
                 let mut iter = b.into_iter();
@@ -2946,8 +3005,7 @@ impl TDigest {
             return;
         }
         let k_of = |q: f64| -> f64 {
-            (TDIGEST_DELTA / (2.0 * std::f64::consts::PI))
-                * (2.0 * q.clamp(0.0, 1.0) - 1.0).asin()
+            (TDIGEST_DELTA / (2.0 * std::f64::consts::PI)) * (2.0 * q.clamp(0.0, 1.0) - 1.0).asin()
         };
         let (mut cur_m, mut cur_w) = self.centroids[0];
         let mut weight_so_far = 0.0f64;
@@ -3420,7 +3478,13 @@ impl MetricAcc {
                 *prefer_f64 |= o_pref;
                 Ok(())
             }
-            (MetricAcc::Avg { sum, count }, MetricAcc::Avg { sum: o_sum, count: o_cnt }) => {
+            (
+                MetricAcc::Avg { sum, count },
+                MetricAcc::Avg {
+                    sum: o_sum,
+                    count: o_cnt,
+                },
+            ) => {
                 sum.merge(o_sum);
                 *count = count.saturating_add(o_cnt);
                 Ok(())
@@ -3442,10 +3506,9 @@ impl MetricAcc {
                 Ok(())
             }
             (MetricAcc::DCount(a), MetricAcc::DCount(b)) => a.merge(b, state_bytes, max_bytes),
-            (
-                MetricAcc::Percentile { acc, .. },
-                MetricAcc::Percentile { acc: o_acc, .. },
-            ) => acc.merge(o_acc, state_bytes, max_bytes),
+            (MetricAcc::Percentile { acc, .. }, MetricAcc::Percentile { acc: o_acc, .. }) => {
+                acc.merge(o_acc, state_bytes, max_bytes)
+            }
             (
                 MetricAcc::ArgExtremumScalar { is_max, best },
                 MetricAcc::ArgExtremumScalar { best: o_best, .. },
@@ -3813,7 +3876,9 @@ fn fold_summarize_rows_seq(
                     let gkey: GroupTuple = smallvec::smallvec![raw.clone_for_borrow()];
                     state_bytes = state_bytes.saturating_add(group_key_bytes(&gkey, specs.len()));
                     check_agg_quota(state_bytes, max_bytes)?;
-                    groups.entry(gkey).or_insert_with(|| build_accs(specs, sum_f64_flags))
+                    groups
+                        .entry(gkey)
+                        .or_insert_with(|| build_accs(specs, sum_f64_flags))
                 }
             } else {
                 let kcell = eval_group_cell(&gk0.expr, raw);
@@ -3823,7 +3888,9 @@ fn fold_summarize_rows_seq(
                     let gkey: GroupTuple = smallvec::smallvec![kcell];
                     state_bytes = state_bytes.saturating_add(group_key_bytes(&gkey, specs.len()));
                     check_agg_quota(state_bytes, max_bytes)?;
-                    groups.entry(gkey).or_insert_with(|| build_accs(specs, sum_f64_flags))
+                    groups
+                        .entry(gkey)
+                        .or_insert_with(|| build_accs(specs, sum_f64_flags))
                 }
             };
             push_specs_from_row(r, accs, &mut spec_readers, &mut state_bytes, max_bytes)?;
@@ -3954,7 +4021,9 @@ fn agg_summarize_indexed(
                     let gkey: GroupTuple = smallvec::smallvec![raw.clone_for_borrow()];
                     state_bytes = state_bytes.saturating_add(group_key_bytes(&gkey, specs.len()));
                     check_agg_quota(state_bytes, max_bytes)?;
-                    groups.entry(gkey).or_insert_with(|| build_accs(specs, sum_f64_flags))
+                    groups
+                        .entry(gkey)
+                        .or_insert_with(|| build_accs(specs, sum_f64_flags))
                 }
             } else {
                 let kcell = eval_group_cell(&gk0.expr, raw);
@@ -3964,7 +4033,9 @@ fn agg_summarize_indexed(
                     let gkey: GroupTuple = smallvec::smallvec![kcell];
                     state_bytes = state_bytes.saturating_add(group_key_bytes(&gkey, specs.len()));
                     check_agg_quota(state_bytes, max_bytes)?;
-                    groups.entry(gkey).or_insert_with(|| build_accs(specs, sum_f64_flags))
+                    groups
+                        .entry(gkey)
+                        .or_insert_with(|| build_accs(specs, sum_f64_flags))
                 }
             };
             push_specs_from_row(r, accs, &mut spec_readers, &mut state_bytes, max_bytes)?;
@@ -4066,9 +4137,10 @@ fn fold_summarize_disk(
                     spec_pos.push(Some((p, None)));
                 }
                 AggFunc::ArgMax { order, value } | AggFunc::ArgMin { order, value } => {
-                    let (Some(p1), Some(p2)) =
-                        (push_field(&mut needed, order), push_field(&mut needed, value))
-                    else {
+                    let (Some(p1), Some(p2)) = (
+                        push_field(&mut needed, order),
+                        push_field(&mut needed, value),
+                    ) else {
                         all_leaf = false;
                         break;
                     };
@@ -4180,8 +4252,7 @@ fn agg_summarize_disk(
     sum_f64_flags: &[bool],
     max_bytes: usize,
 ) -> Result<Vec<Row>, Error> {
-    let state =
-        fold_summarize_disk(eng, table, filter, now, specs, by, sum_f64_flags, max_bytes)?;
+    let state = fold_summarize_disk(eng, table, filter, now, specs, by, sum_f64_flags, max_bytes)?;
     Ok(finish_partial_state(state, by, specs))
 }
 
@@ -4239,8 +4310,7 @@ pub(crate) fn agg_arg_extremum(
             }
             let raw = br0.get(r);
             let ord = order_reader.get(r);
-            if is_plain_field
-                && !matches!(raw, Cell::Float(f) if *f == 0.0 && f.is_sign_negative())
+            if is_plain_field && !matches!(raw, Cell::Float(f) if *f == 0.0 && f.is_sign_negative())
             {
                 if let Some(entry) = groups.get_mut(std::slice::from_ref(raw)) {
                     if arg_extremum_better(is_max, ord, &entry.0) {
@@ -4321,7 +4391,9 @@ fn read_u16_le(cur: &mut &[u8]) -> Result<u16, Error> {
 
 fn read_i128_le(cur: &mut &[u8]) -> Result<i128, Error> {
     let s = crate::batch::read_slice(cur, 16)?;
-    let arr: [u8; 16] = s.try_into().map_err(|_| Error::runtime("invalid i128 slice"))?;
+    let arr: [u8; 16] = s
+        .try_into()
+        .map_err(|_| Error::runtime("invalid i128 slice"))?;
     Ok(i128::from_le_bytes(arr))
 }
 
@@ -4549,7 +4621,9 @@ fn read_metric_acc(cur: &mut &[u8]) -> Result<MetricAcc, Error> {
             };
             Ok(MetricAcc::ArgExtremumScalar { is_max, best })
         }
-        other => Err(Error::runtime(format!("unknown LAGG metric tag {other:#04x}"))),
+        other => Err(Error::runtime(format!(
+            "unknown LAGG metric tag {other:#04x}"
+        ))),
     }
 }
 
@@ -4716,7 +4790,16 @@ pub(crate) fn eval_partial_summarize_on_reader(
             .disk
             .as_ref()
             .ok_or_else(|| Error::runtime("missing disk tier on disk-backed collection"))?;
-        fold_summarize_disk(&tier.engine, collection, filter, now, specs, by, &sum_flags, max_bytes)?
+        fold_summarize_disk(
+            &tier.engine,
+            collection,
+            filter,
+            now,
+            specs,
+            by,
+            &sum_flags,
+            max_bytes,
+        )?
     } else {
         let rows = store.collection(collection);
         fold_summarize_rows(&rows, filter, now, specs, by, &sum_flags, max_bytes)?
@@ -5294,10 +5377,8 @@ pub fn summarize_grouped_welford(
         (max_group_rows as f64) / (qualifying_rows as f64)
     };
 
-    let mut out: Vec<(Vec<Cell>, WelfordAcc)> = groups
-        .into_iter()
-        .map(|(k, (acc, _))| (k, acc))
-        .collect();
+    let mut out: Vec<(Vec<Cell>, WelfordAcc)> =
+        groups.into_iter().map(|(k, (acc, _))| (k, acc)).collect();
     out.sort_by(|(ka, _), (kb, _)| {
         for (ca, cb) in ka.iter().zip(kb.iter()) {
             let ord = cmp_sort(ca, cb);

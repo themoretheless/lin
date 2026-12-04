@@ -88,7 +88,7 @@ where
     });
     let dyn_sink: Arc<dyn OutboundSink> = sink.clone();
 
-    let (work_tx, work_rx) = mpsc::channel::<Value>();
+    let (work_tx, work_rx) = mpsc::sync_channel::<Value>(64);
     let worker_router = Arc::clone(&router);
     let worker_sink = Arc::clone(&dyn_sink);
     let worker_writer = Arc::clone(&sink);
@@ -112,7 +112,7 @@ fn read_loop<R: BufRead, W: Write + Send>(
     router: &Router<impl McpHandler>,
     sink: &StdioSink<W>,
     pending_client: &Mutex<HashMap<String, mpsc::Sender<Value>>>,
-    work_tx: &mpsc::Sender<Value>,
+    work_tx: &mpsc::SyncSender<Value>,
 ) -> io::Result<()> {
     let mut buf = Vec::with_capacity(4096);
     loop {
@@ -178,7 +178,7 @@ fn route_inbound_line<W: Write + Send>(
     router: &Router<impl McpHandler>,
     sink: &StdioSink<W>,
     pending_client: &Mutex<HashMap<String, mpsc::Sender<Value>>>,
-    work_tx: &mpsc::Sender<Value>,
+    work_tx: &mpsc::SyncSender<Value>,
 ) {
     let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
         sink.write_json(&jsonrpc_error(

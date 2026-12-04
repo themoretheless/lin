@@ -10,9 +10,7 @@ use crate::error::Error;
 use crate::exec::{Db, Prepared};
 use crate::store::Cell;
 
-use super::cluster::{
-    ConsistentHashRing, NodeMember, NodeRole, PubSubEvent, RaftCommand,
-};
+use super::cluster::{ConsistentHashRing, NodeMember, NodeRole, PubSubEvent, RaftCommand};
 use super::protocol::{CacheEntry, CacheResponse, CacheValue};
 use super::{CacheConfig, unix_ms};
 
@@ -278,7 +276,12 @@ impl DbState {
         if let Some(prep) = &self.kv_prep {
             let key_cell = Cell::from_arc_str(key);
             let hex_cell = Cell::from_text(&hex_val);
-            if self.db.store.point_index("cache_kv", "id", key.as_ref()).is_some() {
+            if self
+                .db
+                .store
+                .point_index("cache_kv", "id", key.as_ref())
+                .is_some()
+            {
                 let params = [
                     ("id", key_cell),
                     ("vtype", vt_cell),
@@ -325,7 +328,12 @@ impl DbState {
             return;
         }
         if let Some(prep) = &self.kv_prep {
-            if self.db.store.point_index("cache_kv", "id", key.as_ref()).is_some() {
+            if self
+                .db
+                .store
+                .point_index("cache_kv", "id", key.as_ref())
+                .is_some()
+            {
                 let _ = prep
                     .del_id
                     .execute_with(&mut self.db, &[("id", Cell::from_arc_str(key))]);

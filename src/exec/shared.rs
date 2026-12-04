@@ -147,10 +147,7 @@ impl WalSyncGroup {
         }
         let rolled_hi = g.written_seq;
         if rolled_hi > g.synced_seq || g.needs_recovery {
-            let err_lo = g
-                .last_error
-                .as_ref()
-                .map_or(g.synced_seq, |(lo, _, _)| *lo);
+            let err_lo = g.last_error.as_ref().map_or(g.synced_seq, |(lo, _, _)| *lo);
             let err_val = g
                 .last_error
                 .as_ref()
@@ -362,6 +359,7 @@ impl SharedDb {
         }
         let base_gen = guard.store.r#gen;
         let base_next_id = guard.store.next_id;
+        super::tx::mark_db_tx_open(&guard);
         Ok(SharedTransaction {
             shared: self,
             guard: Some(guard),
@@ -520,15 +518,10 @@ pub(crate) fn recover_wal_after_sync_failure(
     if let Some(p) = db.persist.as_mut() {
         // The rollback truncate must be durable, not a bare `set_len`: the same class
         // of crash that forced this recovery could otherwise lose the rollback itself
-        // and resurrect un-synced frames on the next replay. `truncate_log_with_sync`
-        // fsyncs the truncation and re-marks the fd's synced watermark in the
-        // fault-injection harness (`note_wal_fd_synced`).
-        crate::persist::truncate_log_with_sync(
-            &mut p.log,
-            durable_bytes,
-            crate::persist::SyncMode::Full,
-        )?;
-        p.log_bytes = durable_bytes;
+        // and resurrect un-synced frames on the next replay. `rollback_to_offset`
+        // fsyncs the truncation, syncs any Dual-WAL mirror + RS(K,2) FEC state, and
+        // re-marks the fd's synced watermark in the fault-injection harness.
+        p.rollback_to_offset(durable_bytes, crate::persist::SyncMode::Full)?;
     }
     let base_cat = crate::catalog::fixture();
     let snap_opt = crate::persist::read_snapshot(&dir)?;
@@ -576,7 +569,9 @@ pub(crate) fn recover_wal_after_sync_failure(
     }
     for g in saved_guards {
         if !live_cat.guards.iter().any(|existing| {
-            existing.collection == g.collection && existing.field == g.field && existing.pred == g.pred
+            existing.collection == g.collection
+                && existing.field == g.field
+                && existing.pred == g.pred
         }) {
             live_cat.guards.push(g);
         }
@@ -610,7 +605,10 @@ impl SharedDb {
     }
 
     /// Attach or remove a pluggable [`crate::persist::FaultFs`] I/O fault shim on the underlying writer.
-    pub fn set_fault_fs(&self, fault_fs: Option<Arc<crate::persist::FaultFs>>) -> Result<(), Error> {
+    pub fn set_fault_fs(
+        &self,
+        fault_fs: Option<Arc<crate::persist::FaultFs>>,
+    ) -> Result<(), Error> {
         let mut db = self.lock_db()?;
         let cur_bytes = db.persist.as_ref().map_or(0, |p| p.log_bytes);
         self.inner.sync_group.set_durable_log_bytes(cur_bytes);
@@ -738,12 +736,13 @@ pub struct SharedTransaction<'a> {
 
 impl SharedTransaction<'_> {
     #[inline]
-    fn take_into_tx<'b>(&mut self, db: &'b mut Db) -> Transaction<'b> {
+    fn take_into_tx<'b>(&mut self, db: &'b mut Db, suppress_close_mark: bool) -> Transaction<'b> {
         Transaction {
             db,
             base_gen: self.base_gen,
             base_next_id: self.base_next_id,
             committed: false,
+            suppress_close_mark,
             undo: std::mem::replace(&mut self.undo, Undo::None),
             cat_backup: self.cat_backup.take(),
             packs: std::mem::take(&mut self.packs),
@@ -758,7 +757,7 @@ impl SharedTransaction<'_> {
         let Some(mut guard) = self.guard.take() else {
             return Err(Error::runtime("transaction already finished"));
         };
-        let mut tmp = self.take_into_tx(&mut guard);
+        let mut tmp = self.take_into_tx(&mut guard, true);
         let out = f(&mut tmp);
         self.base_gen = tmp.base_gen;
         self.base_next_id = tmp.base_next_id;
@@ -827,6 +826,9 @@ impl SharedTransaction<'_> {
             return Ok(());
         };
         if self.shared.inner.sync_group.needs_recovery() {
+            let tmp = self.take_into_tx(&mut guard, false);
+            drop(tmp);
+            self.committed = true;
             recover_wal_after_sync_failure(&mut guard, &self.shared.inner.sync_group)?;
             self.shared
                 .inner
@@ -845,6 +847,9 @@ impl SharedTransaction<'_> {
         if will_auto_ckpt {
             self.shared.inner.sync_group.wait_idle();
             if self.shared.inner.sync_group.needs_recovery() {
+                let tmp = self.take_into_tx(&mut guard, false);
+                drop(tmp);
+                self.committed = true;
                 recover_wal_after_sync_failure(&mut guard, &self.shared.inner.sync_group)?;
                 self.shared
                     .inner
@@ -879,7 +884,7 @@ impl SharedTransaction<'_> {
             None
         };
 
-        let tmp = self.take_into_tx(&mut guard);
+        let tmp = self.take_into_tx(&mut guard, false);
         let commit_res = tmp.commit();
         if defer_sync && let Some(p) = guard.persist.as_mut() {
             p.sync = SyncMode::Full;
@@ -898,7 +903,11 @@ impl SharedTransaction<'_> {
                 } else {
                     let f = pre_cloned_log
                         .expect("pre_cloned_log must be present when defer_sync is true");
-                    let seq = self.shared.inner.sync_group.note_unsynced_write(p.log_bytes);
+                    let seq = self
+                        .shared
+                        .inner
+                        .sync_group
+                        .note_unsynced_write(p.log_bytes);
                     Some((seq, f))
                 }
             }
@@ -928,7 +937,7 @@ impl SharedTransaction<'_> {
         let Some(mut guard) = self.guard.take() else {
             return Err(Error::runtime("transaction already finished"));
         };
-        let tmp = self.take_into_tx(&mut guard);
+        let tmp = self.take_into_tx(&mut guard, false);
         self.committed = true;
         let res = tmp.rollback();
         self.shared
@@ -944,7 +953,7 @@ impl Drop for SharedTransaction<'_> {
         if !self.committed
             && let Some(mut guard) = self.guard.take()
         {
-            let tmp = self.take_into_tx(&mut guard);
+            let tmp = self.take_into_tx(&mut guard, false);
             drop(tmp);
             self.shared
                 .inner

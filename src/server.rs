@@ -376,7 +376,9 @@ fn read_opt_str_ref<'a>(cur: &mut &'a [u8]) -> Result<Option<&'a str>, Error> {
     match read_u8(cur)? {
         0 => Ok(None),
         1 => Ok(Some(read_str_ref(cur)?)),
-        other => Err(Error::runtime(format!("invalid optional string tag {other}"))),
+        other => Err(Error::runtime(format!(
+            "invalid optional string tag {other}"
+        ))),
     }
 }
 
@@ -502,7 +504,9 @@ fn read_frame_into(
             if remaining.is_zero() {
                 return Err(io_err("timed out waiting for first frame"));
             }
-            let _ = stream.set_read_timeout(Some(idle_slice.min(remaining.max(Duration::from_millis(1)))));
+            let _ = stream.set_read_timeout(Some(
+                idle_slice.min(remaining.max(Duration::from_millis(1))),
+            ));
         } else if shutdown.is_some() && read_hdr == 0 {
             let _ = stream.set_read_timeout(Some(idle_slice));
         }
@@ -574,8 +578,9 @@ fn read_frame_into(
                 return Err(io_err("timed out waiting for first frame"));
             }
             let want = (wire_tail_len - read_buf.len()).min(chunk.len());
-            let _ = stream
-                .set_read_timeout(Some(idle_slice.min(remaining.max(Duration::from_millis(1)))));
+            let _ = stream.set_read_timeout(Some(
+                idle_slice.min(remaining.max(Duration::from_millis(1))),
+            ));
             match stream.read(&mut chunk[..want]) {
                 Ok(0) => return Err(io_err("unexpected EOF in frame payload")),
                 Ok(n) => read_buf.extend_from_slice(&chunk[..n]),
@@ -592,7 +597,9 @@ fn read_frame_into(
         }
     } else if wire_tail_len <= (1 << 20) || read_buf.capacity() >= wire_tail_len {
         read_buf.resize(wire_tail_len, 0);
-        stream.read_exact(&mut read_buf[..wire_tail_len]).map_err(io_err)?;
+        stream
+            .read_exact(&mut read_buf[..wire_tail_len])
+            .map_err(io_err)?;
     } else {
         read_buf.clear();
         read_buf.reserve(1 << 20);
@@ -693,7 +700,11 @@ impl ServerState {
         self.current_gen.load(Ordering::Acquire)
     }
 
-    fn ensure_consistency(&self, consistency: Consistency, deadline: Instant) -> Result<(), (u8, String)> {
+    fn ensure_consistency(
+        &self,
+        consistency: Consistency,
+        deadline: Instant,
+    ) -> Result<(), (u8, String)> {
         let min_gen = match consistency {
             Consistency::Weak => return Ok(()),
             Consistency::Session => 0,
@@ -743,11 +754,12 @@ impl ServerState {
         let chosen = conn_name.or(req_name);
         match chosen {
             None | Some("default") | Some("") => Ok(&self.config.default_workload_group),
-            Some(name) => self
-                .config
-                .workload_groups
-                .get(name)
-                .ok_or_else(|| (ERR_WORKLOAD_LIMIT, format!("unknown workload group {name:?}"))),
+            Some(name) => self.config.workload_groups.get(name).ok_or_else(|| {
+                (
+                    ERR_WORKLOAD_LIMIT,
+                    format!("unknown workload group {name:?}"),
+                )
+            }),
         }
     }
 
@@ -1586,10 +1598,7 @@ fn dispatch_rpc(
     }
 
     if !session.authed {
-        return Err((
-            ERR_UNAUTHORIZED,
-            "connection not authenticated".to_string(),
-        ));
+        return Err((ERR_UNAUTHORIZED, "connection not authenticated".to_string()));
     }
 
     match op {
@@ -1607,7 +1616,10 @@ fn dispatch_rpc(
             if session.role != ServerRole::Admin {
                 return Err((
                     ERR_UNAUTHORIZED,
-                    format!("insert_batch requires an admin token (role {:?})", session.role),
+                    format!(
+                        "insert_batch requires an admin token (role {:?})",
+                        session.role
+                    ),
                 ));
             }
             handle_insert_batch(cur, state, session, ack_chan, out)
@@ -1624,6 +1636,16 @@ fn dispatch_rpc(
                         session.role
                     ),
                 ));
+            }
+            if let Some(ref base) = state.base_policy {
+                base.check_stmt_allowed("export_wal", None)
+                    .map_err(|e| (ERR_UNAUTHORIZED, e.to_string()))?;
+                if !base.per_collection.is_empty() {
+                    return Err((
+                        ERR_UNAUTHORIZED,
+                        "pull_sync denied: physical replication cannot be scoped to a per-collection capability policy".to_string(),
+                    ));
+                }
             }
             handle_pull_sync(cur, state, out)
         }
@@ -1737,7 +1759,8 @@ fn handle_execute(
         return finish_read_execute(t0, read_gen, batch, wg, out);
     }
 
-    let stmts = crate::parse::parse_program(linql).map_err(|e| (ERR_RUNTIME, e.to_string()))?;
+    let stmts = crate::parse::parse_program_with_limits(linql, MAX_FRAME_BYTES, 128)
+        .map_err(|e| (ERR_RUNTIME, e.to_string()))?;
     session
         .policy
         .check_stmts_allowed(&stmts)
@@ -1779,7 +1802,15 @@ fn handle_execute(
             ack_chan,
         )?;
         let elapsed_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
-        encode_execute_ok(out, ack.r#gen, ack.affected, elapsed_us, ack.group_size, None, None)
+        encode_execute_ok(
+            out,
+            ack.r#gen,
+            ack.affected,
+            elapsed_us,
+            ack.group_size,
+            None,
+            None,
+        )
     }
 }
 
@@ -1843,7 +1874,15 @@ fn handle_insert_batch(
         ack_chan,
     )?;
     let elapsed_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
-    encode_execute_ok(out, ack.r#gen, ack.affected, elapsed_us, ack.group_size, None, None)
+    encode_execute_ok(
+        out,
+        ack.r#gen,
+        ack.affected,
+        elapsed_us,
+        ack.group_size,
+        None,
+        None,
+    )
 }
 
 fn handle_partial_summarize(
@@ -1900,9 +1939,7 @@ fn handle_partial_summarize(
         let reader = state
             .get_reader_for_stmts(std::slice::from_ref(&stmt))
             .map_err(|e| (ERR_RUNTIME, e.to_string()))?;
-        let Stmt::Query(q) = stmt else {
-            unreachable!()
-        };
+        let Stmt::Query(q) = stmt else { unreachable!() };
         let bytes = eval_partial_summarize_query_on_reader(&reader, &q)
             .map_err(|e| (ERR_RUNTIME, e.to_string()))?;
         (reader.r#gen(), bytes)
@@ -2209,12 +2246,21 @@ impl ServerClient {
         push_str(&mut write_buf, self.opts.token.as_deref().unwrap_or(""))?;
         push_opt_str(&mut write_buf, self.opts.workload_group.as_deref())?;
         finish_and_write_frame(&mut stream, &mut write_buf)?;
-        match read_frame_into(&mut stream, None, self.opts.timeout, MAX_FRAME_BYTES, &mut read_buf, None)? {
+        match read_frame_into(
+            &mut stream,
+            None,
+            self.opts.timeout,
+            MAX_FRAME_BYTES,
+            &mut read_buf,
+            None,
+        )? {
             ReadFrameStatus::Frame(op) if op == OP_HELLO => {}
             ReadFrameStatus::Frame(op) => {
                 return Err(Error::runtime(format!("unexpected hello reply op {op}")));
             }
-            ReadFrameStatus::Eof => return Err(io_err("server closed connection during handshake")),
+            ReadFrameStatus::Eof => {
+                return Err(io_err("server closed connection during handshake"));
+            }
         }
         let mut cur = read_buf.as_slice();
         match read_u8(&mut cur)? {
@@ -2385,9 +2431,7 @@ impl ServerClient {
     }
 
     pub fn query(&self, linql: &str) -> Result<RecordBatch, Error> {
-        Ok(self
-            .query_with_consistency(linql, self.opts.consistency)?
-            .0)
+        Ok(self.query_with_consistency(linql, self.opts.consistency)?.0)
     }
 
     pub fn query_with_consistency(
@@ -2543,7 +2587,11 @@ fn decode_execute_resp(resp: &[u8]) -> Result<ExecutionReceipt, Error> {
             let wire = read_len_bytes(&mut cur)?;
             Some(RecordBatch::from_wire_bytes(wire)?)
         }
-        other => return Err(Error::runtime(format!("invalid batch presence tag {other}"))),
+        other => {
+            return Err(Error::runtime(format!(
+                "invalid batch presence tag {other}"
+            )));
+        }
     };
     let message = read_opt_str(&mut cur)?;
     Ok(ExecutionReceipt {
@@ -2629,14 +2677,18 @@ impl ReplicaPoolClient {
     }
 
     pub fn execute(&self, linql: &str) -> Result<ExecutionReceipt, Error> {
-        let is_read = crate::parse::parse_program(linql)
-            .is_ok_and(|stmts| !stmts.is_empty() && stmts.iter().all(|s| matches!(s, Stmt::Query(_))));
+        let is_read = crate::parse::parse_program(linql).is_ok_and(|stmts| {
+            !stmts.is_empty() && stmts.iter().all(|s| matches!(s, Stmt::Query(_)))
+        });
         if is_read {
-            let (batch, mut receipt) = self.query_with_consistency(linql, self.default_consistency)?;
+            let (batch, mut receipt) =
+                self.query_with_consistency(linql, self.default_consistency)?;
             receipt.batch = Some(batch);
             Ok(receipt)
         } else {
-            let receipt = self.primary.execute_with_consistency(linql, Consistency::Strong)?;
+            let receipt = self
+                .primary
+                .execute_with_consistency(linql, Consistency::Strong)?;
             self.advance_session_gen(receipt.r#gen);
             Ok(receipt)
         }
