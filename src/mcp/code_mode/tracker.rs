@@ -45,7 +45,10 @@ impl<H: McpHandler> ExecTracker<H> {
             .map(|t| (t.name.clone(), t))
             .collect();
         let started_at = Instant::now();
-        let deadline = started_at + Duration::from_millis(opts.timeout_ms);
+        let bounded_ms = opts.timeout_ms.min(3_600_000);
+        let deadline = started_at
+            .checked_add(Duration::from_millis(bounded_ms))
+            .unwrap_or(started_at + Duration::from_secs(3600));
         Self {
             handler,
             stash,

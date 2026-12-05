@@ -132,8 +132,8 @@ pub use server::{
     ServerRole, WorkloadGroup,
 };
 pub use ship::{
-    LiveServeOpts, PullOpts, ShipPullResult, ShipPullStatus, ShipReplicaStatus, ShipWalHub,
-    TlsClient, TlsServer,
+    LiveServeOpts, PullOpts, ReplicationQuorum, ShipPullResult, ShipPullStatus,
+    ShipReplicaStatus, ShipWalHub, TlsClient, TlsServer, ack_durable_gen, pull_apply_and_ack,
 };
 pub use embed::{
     Embedder, HashingEmbedder, HnswIndex, HnswIndexSq8, VectorIndex, cosine, dequantize_sq8,
@@ -158,14 +158,17 @@ pub use exec::{
 pub use fts::FuzzySearchConfig;
 pub use fts_engine::{
     Bm25fConfig, FtsDslAtom, FtsDslClause, FtsDslOccur, FtsEngineV3, FtsScoredHit,
-    FtsSegmentHealthReport, MmapFtsSegment, TrigramIndex, fts_seg_bak_path, fts_seg_path,
-    has_fts_v3_dsl, highlight_snippet, parse_fts_dsl, scrub_and_heal_fts_segment,
-    write_fts_v3_redundant,
+    FtsSegmentHealthReport, LsmFtsIndex, LsmFtsRun, MmapFtsSegment, TrigramIndex,
+    fts_seg_bak_path, fts_seg_path, has_fts_v3_dsl, highlight_snippet, parse_fts_dsl,
+    scrub_and_heal_fts_segment, streamvbyte_decode_deltas, streamvbyte_decode_u32,
+    streamvbyte_encode_deltas, streamvbyte_encode_u32, write_fts_v3_redundant,
 };
 pub use persist::{
-    ArchivedFrameEntry, WalArchiveConfig, WalArchiveIndex, WalChainAuditReport, WalHealReport,
-    WalRedundancyConfig, export_archived_wal_since, heal_wal_dir, read_archive_index,
-    read_head_redundant, verify_wal_chain, write_head_redundant,
+    ArchivedFrameEntry, LOG_MAGIC_ENCRYPTED, SNAPSHOT_ENCRYPTED_MAGIC, WalArchiveConfig,
+    WalArchiveIndex, WalChainAuditReport, WalEncryptionConfig, WalHealReport,
+    WalRedundancyConfig, chacha20_poly1305_open, chacha20_poly1305_seal,
+    export_archived_wal_since, heal_wal_dir, read_archive_index, read_head_redundant,
+    verify_wal_chain, write_head_redundant,
 };
 pub use security::{try_alloc_bytes, try_alloc_rows};
 pub use graph::GraphFmt;

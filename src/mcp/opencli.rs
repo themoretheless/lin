@@ -261,7 +261,7 @@ fn lin_top_level_commands() -> Vec<OpenCliCommand> {
             interactive: true,
             options: vec![
                 flag_opt("codemode", "Expose 2-tool Code Mode surface (`lin_code_search` + `lin_code_execute`)", false),
-                flag_opt("no-codemode", "Expose all 27 individual Lin MCP tools directly", false),
+                flag_opt("no-codemode", "Expose all 31 individual Lin MCP tools directly", false),
                 str_opt("http", &[], "Bind loopback Streamable HTTP address (`127.0.0.1:port`)", false, false),
                 int_opt("http-port", "Bind loopback Streamable HTTP on `127.0.0.1:<port>`"),
                 flag_opt("read-only", "Block all mutating tools and DML/DDL writes", false),
@@ -917,7 +917,11 @@ fn insert_at_path(cur: &mut Map<String, Value>, segs: &[&str], val: Value) -> Re
 }
 
 fn read_bounded_bytes(path: &Path) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
     let meta = fs::metadata(path).map_err(|e| format!("stat `{}`: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("`{}` is not a regular file", path.display()));
+    }
     if meta.len() > MAX_ARG_FILE_BYTES {
         return Err(format!(
             "file `{}` ({} bytes) exceeds limit {MAX_ARG_FILE_BYTES}",
@@ -925,7 +929,19 @@ fn read_bounded_bytes(path: &Path) -> Result<Vec<u8>, String> {
             meta.len()
         ));
     }
-    fs::read(path).map_err(|e| format!("read `{}`: {e}", path.display()))
+    let f = fs::File::open(path).map_err(|e| format!("open `{}`: {e}", path.display()))?;
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(MAX_ARG_FILE_BYTES as usize));
+    f.take(MAX_ARG_FILE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("read `{}`: {e}", path.display()))?;
+    if buf.len() as u64 > MAX_ARG_FILE_BYTES {
+        return Err(format!(
+            "file `{}` ({} bytes) exceeds limit {MAX_ARG_FILE_BYTES}",
+            path.display(),
+            buf.len()
+        ));
+    }
+    Ok(buf)
 }
 
 fn read_bounded_utf8(path: &Path) -> Result<String, String> {

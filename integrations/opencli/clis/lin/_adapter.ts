@@ -35,7 +35,7 @@ export function defineOpenCliAdapter<TArgs = Record<string, unknown>>(
   return config;
 }
 
-export function resolveRepoRoot(): string {
+export function resolveRepoRoot(): string | undefined {
   const envRoot = process.env.LIN_ROOT?.trim();
   if (envRoot && fs.existsSync(path.join(envRoot, "Cargo.toml"))) {
     return envRoot;
@@ -45,7 +45,7 @@ export function resolveRepoRoot(): string {
   if (fs.existsSync(path.join(candidate, "Cargo.toml"))) {
     return candidate;
   }
-  return process.cwd();
+  return undefined;
 }
 
 export function resolveLinBinary(): string {
@@ -55,10 +55,12 @@ export function resolveLinBinary(): string {
   }
   const root = resolveRepoRoot();
   const exe = process.platform === "win32" ? "lin.exe" : "lin";
-  for (const rel of [path.join("target", "release", exe), path.join("target", "debug", exe)]) {
-    const candidate = path.join(root, rel);
-    if (fs.existsSync(candidate)) {
-      return candidate;
+  if (root) {
+    for (const rel of [path.join("target", "release", exe), path.join("target", "debug", exe)]) {
+      const candidate = path.join(root, rel);
+      if (fs.existsSync(candidate)) {
+        return candidate;
+      }
     }
   }
   return exe;
@@ -71,7 +73,7 @@ export async function runLinJson<T = Record<string, unknown>>(
   timeoutMs = 60_000,
 ): Promise<T> {
   const bin = resolveLinBinary();
-  const cwd = resolveRepoRoot();
+  const cwd = resolveRepoRoot() ?? process.cwd();
   const prefix: string[] = ["--json-errors"];
   if (dataDir) prefix.push("--data", dataDir);
   if (cold) prefix.push("--cold");

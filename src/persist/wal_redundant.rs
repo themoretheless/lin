@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 use crate::error::Error;
 
 use super::types::{
-    Head, LOG_MAGIC_CHAINED, LOG_MAGIC_CHECKSUM, LOG_MAGIC_V1, LOG_MAGIC_V2, MAX_RECORD, SyncMode,
+    Head, LOG_MAGIC_CHAINED, LOG_MAGIC_CHECKSUM, LOG_MAGIC_ENCRYPTED, LOG_MAGIC_V1, LOG_MAGIC_V2,
+    MAX_RECORD, SyncMode,
 };
 use super::wal::{
     atomic_write, decode_frame, durable_sync, ensure_dir, head_path, io_err, io_err_from_os,
@@ -34,6 +35,60 @@ const FEC_RECORD_MAGIC: [u8; 4] = *b"LSTR";
 const FEC_VERSION: u8 = 1;
 const HEAD_BAK_MAGIC: [u8; 4] = *b"LHD7";
 const HEAD_BAK_VERSION: u8 = 1;
+
+/// File name for the durable rollback watermark inside a data directory.
+pub const ROLLBACK_MARKER_NAME: &str = "rollback.len";
+
+/// Durable rollback watermark: written before either WAL is truncated so `heal_wal_dir` never
+/// restores a longer, pre-rollback mirror tail after a crash in the middle of rollback.
+pub fn rollback_marker_path(dir: &Path) -> PathBuf {
+    dir.join(ROLLBACK_MARKER_NAME)
+}
+
+pub(crate) fn write_rollback_marker(
+    dir: &Path,
+    log_bytes: u64,
+    sync: SyncMode,
+) -> Result<(), Error> {
+    let path = rollback_marker_path(dir);
+    let tmp = path.with_extension("len.tmp");
+    {
+        let mut f = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp)
+            .map_err(io_err)?;
+        f.write_all(&log_bytes.to_le_bytes()).map_err(io_err)?;
+        if sync == SyncMode::Full {
+            sync_file_durable(&f).map_err(io_err_from_os)?;
+        }
+    }
+    std::fs::rename(&tmp, &path).map_err(io_err)?;
+    if sync == SyncMode::Full {
+        let _ = sync_dir_checked(dir);
+    }
+    Ok(())
+}
+
+pub(crate) fn clear_rollback_marker(dir: &Path, sync: SyncMode) -> Result<(), Error> {
+    match std::fs::remove_file(rollback_marker_path(dir)) {
+        Ok(()) => {
+            if sync == SyncMode::Full {
+                let _ = sync_dir_checked(dir);
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(io_err(e)),
+    }
+}
+
+fn read_rollback_marker(dir: &Path) -> Option<u64> {
+    let bytes = std::fs::read(rollback_marker_path(dir)).ok()?;
+    let arr: [u8; 8] = bytes.get(..8)?.try_into().ok()?;
+    Some(u64::from_le_bytes(arr))
+}
 
 /// Configuration for redundant, self-healing WAL durability (`OpenConfig::with_wal_redundancy`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -459,6 +514,7 @@ pub fn verify_wal_chain(dir: &Path) -> Result<WalChainAuditReport, Error> {
         let head: [u8; 4] = bytes[pos..pos + 4].try_into().unwrap();
         if head != LOG_MAGIC_CHAINED
             && head != LOG_MAGIC_CHECKSUM
+            && head != LOG_MAGIC_ENCRYPTED
             && head != LOG_MAGIC_V1
             && head != LOG_MAGIC_V2
         {
@@ -996,6 +1052,7 @@ fn scan_valid_wal_frames(log_bytes: &[u8]) -> Result<Vec<(u64, &[u8])>, usize> {
         let magic: [u8; 4] = log_bytes[pos..pos + 4].try_into().unwrap();
         if magic != LOG_MAGIC_CHAINED
             && magic != LOG_MAGIC_CHECKSUM
+            && magic != LOG_MAGIC_ENCRYPTED
             && magic != LOG_MAGIC_V1
             && magic != LOG_MAGIC_V2
         {
@@ -1096,9 +1153,11 @@ impl WalRedundancyState {
                 {
                     next_lsn = env.lsn.saturating_add(1);
                     prev_chain_crc = env.next_chain_crc;
-                } else {
-                    next_lsn = next_lsn.saturating_add(1);
                 }
+                // Legacy / encrypted frames carry no chain LSN: `verify_wal_chain` starts
+                // `expected_lsn` at 1 for the first `LIN\x07` frame, so they must not advance
+                // the writer-side counter either (otherwise the first chained frame is born
+                // with an LSN the verifier rejects).
                 if k > 0 {
                     active_stripe.push((off, raw.to_vec()));
                     if active_stripe.len() == k {
@@ -1224,8 +1283,6 @@ impl WalRedundancyState {
                 {
                     self.next_lsn = env.lsn.saturating_add(1);
                     self.prev_chain_crc = env.next_chain_crc;
-                } else {
-                    self.next_lsn = self.next_lsn.saturating_add(1);
                 }
                 frame_slice.to_vec()
             };
@@ -1376,8 +1433,6 @@ impl WalRedundancyState {
                     {
                         self.next_lsn = env.lsn.saturating_add(1);
                         self.prev_chain_crc = env.next_chain_crc;
-                    } else {
-                        self.next_lsn = self.next_lsn.saturating_add(1);
                     }
                     if k > 0 {
                         self.active_stripe.push((off, raw.to_vec()));
@@ -1444,7 +1499,11 @@ fn copy_dir_recursive_excluding_locks(src: &Path, dst: &Path, sync: SyncMode) ->
         let ent = ent.map_err(io_err)?;
         let name = ent.file_name();
         let name_s = name.to_string_lossy();
-        if name_s == "LOCK" || name_s == "FENCE" || name_s.ends_with(".tmp") {
+        if name_s == "LOCK"
+            || name_s == "FENCE"
+            || name_s == ROLLBACK_MARKER_NAME
+            || name_s.ends_with(".tmp")
+        {
             continue;
         }
         let ent_path = ent.path();
@@ -1496,6 +1555,7 @@ fn sync_directory_to_mirror_excluding_log(
         if name_s == "LOCK"
             || name_s == "FENCE"
             || name_s == super::types::LOG_NAME
+            || name_s == ROLLBACK_MARKER_NAME
             || name_s.ends_with(".tmp")
         {
             continue;
@@ -1648,6 +1708,30 @@ pub fn heal_wal_dir(dir: &Path, cfg: &WalRedundancyConfig) -> Result<WalHealRepo
 
     if let Some(ref mirror) = cfg.mirror_dir {
         let _ = heal_single_dir_local(mirror, cfg);
+        // A marker on the mirror is only a stale copy; the primary's marker is authoritative.
+        let _ = clear_rollback_marker(mirror, SyncMode::Full);
+        // A rollback marker recorded the length the primary was truncated to. Apply it before
+        // the health decision so neither branch can restore the stale, longer mirror tail.
+        if let Some(marker) = read_rollback_marker(dir) {
+            let m_log_len = fs::metadata(log_path(mirror)).map(|m| m.len()).unwrap_or(0);
+            // The marker is the authoritative post-rollback length: frames past it were being
+            // rolled back, so neither side may keep them.
+            let target = marker;
+            if m_log_len > target {
+                let f = OpenOptions::new()
+                    .write(true)
+                    .truncate(false)
+                    .open(log_path(mirror))
+                    .map_err(io_err)?;
+                f.set_len(target).map_err(io_err)?;
+                if cfg.fec_stripe_frames > 0 {
+                    let _ = rebuild_fec_from_log(mirror, cfg.fec_stripe_frames);
+                }
+                let _ = sync_file_durable(&f);
+                let _ = sync_dir_checked(mirror);
+            }
+            clear_rollback_marker(dir, SyncMode::Full)?;
+        }
         let primary_ok = is_data_dir_healthy(dir);
         let mirror_ok = is_data_dir_healthy(mirror);
 

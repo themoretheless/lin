@@ -5,7 +5,7 @@ use crate::mcp::types::content_digest_hex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const STASH_MAX_ENTRIES: usize = 64;
@@ -24,7 +24,7 @@ pub struct StashEntrySummary {
 #[derive(Clone, Debug)]
 struct StoredRecord {
     key: String,
-    json: String,
+    value: Arc<Value>,
     digest: String,
     byte_length: usize,
     updated_at_unix_ms: u64,
@@ -102,7 +102,7 @@ impl SessionStash {
         guard.total_bytes += byte_length;
         guard.records.push_back(StoredRecord {
             key: key.clone(),
-            json,
+            value: Arc::new(value.clone()),
             digest: digest.clone(),
             byte_length,
             updated_at_unix_ms,
@@ -125,9 +125,24 @@ impl SessionStash {
             return Ok(Value::Null);
         };
         let record = guard.records.remove(pos).expect("position checked");
-        let parsed = serde_json::from_str::<Value>(&record.json).unwrap_or(Value::Null);
+        let cloned = (*record.value).clone();
         guard.records.push_back(record);
-        Ok(parsed)
+        Ok(cloned)
+    }
+
+    pub fn get_arc(&self, raw_key: &str) -> Result<Option<Arc<Value>>, String> {
+        let key = validate_key(raw_key)?;
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| "session stash poisoned".to_owned())?;
+        let Some(pos) = guard.records.iter().position(|r| r.key == key) else {
+            return Ok(None);
+        };
+        let record = guard.records.remove(pos).expect("position checked");
+        let out = Arc::clone(&record.value);
+        guard.records.push_back(record);
+        Ok(Some(out))
     }
 
     pub fn list(&self) -> Result<Vec<StashEntrySummary>, String> {

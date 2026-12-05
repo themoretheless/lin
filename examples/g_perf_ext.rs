@@ -469,6 +469,7 @@ fn runtime_feature_flags() -> Vec<&'static str> {
     out
 }
 
+#[cfg(unix)]
 fn read_rusage() -> RusageReport {
     let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
     let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
@@ -495,6 +496,11 @@ fn read_rusage() -> RusageReport {
         cpu_user_us,
         cpu_sys_us,
     }
+}
+
+#[cfg(not(unix))]
+fn read_rusage() -> RusageReport {
+    RusageReport { rss_max_bytes: 0, cpu_user_us: 0, cpu_sys_us: 0 }
 }
 
 fn compute_median_iqr(samples: &[u64]) -> (u64, u64) {

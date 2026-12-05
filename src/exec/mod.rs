@@ -260,6 +260,22 @@ pub struct Db {
     pub(crate) vec_matrices: Arc<
         std::sync::RwLock<FxHashMap<String, (usize, u64, u64, Arc<crate::embed::FlatVecMatrix>)>>,
     >,
+    /// Cold `search bm25` cache: `collection -> (gen, engine, doc-id order)`. A cold BM25 query
+    /// needs a full scan to build BM25F statistics; reuse the built engine while the store
+    /// generation is unchanged instead of rebuilding it on every request.
+    #[allow(clippy::type_complexity)]
+    pub(crate) cold_bm25_cache: Arc<
+        std::sync::RwLock<
+            FxHashMap<
+                String,
+                (
+                    u64,
+                    Arc<crate::fts_engine::FtsEngineV3>,
+                    Arc<[Arc<str>]>,
+                ),
+            >,
+        >,
+    >,
     /// Registered incrementally maintained `summarize` views, shared across [`ReadDb`] snapshots.
     pub(crate) mat_views:
         Arc<std::sync::RwLock<BTreeMap<String, Arc<matview::MaterializedSummarizeView>>>>,
@@ -490,6 +506,7 @@ impl DbBuilder {
                     docs_projection: Default::default(),
                     col_mirrors: Default::default(),
                     vec_matrices: Default::default(),
+            cold_bm25_cache: Default::default(),
                     mat_views: Default::default(),
                     interval_indexes: Default::default(),
                     #[cfg(feature = "gpu")]
@@ -777,6 +794,7 @@ impl Db {
             docs_projection: Default::default(),
             col_mirrors: Default::default(),
             vec_matrices: Default::default(),
+            cold_bm25_cache: Default::default(),
             mat_views: Default::default(),
             interval_indexes: Default::default(),
             #[cfg(feature = "gpu")]
@@ -1002,6 +1020,7 @@ impl Db {
                 docs_projection: Default::default(),
                 col_mirrors: Default::default(),
                 vec_matrices: Default::default(),
+            cold_bm25_cache: Default::default(),
                 mat_views: Default::default(),
                 interval_indexes: Default::default(),
                 #[cfg(feature = "gpu")]
@@ -1047,6 +1066,7 @@ impl Db {
             docs_projection: Default::default(),
             col_mirrors: Default::default(),
             vec_matrices: Default::default(),
+            cold_bm25_cache: Default::default(),
             mat_views: Default::default(),
             interval_indexes: Default::default(),
             #[cfg(feature = "gpu")]
@@ -1105,7 +1125,7 @@ impl Db {
         let mut catalog = base_cat;
         store.merge_extras_into(&mut catalog);
         let hash = catalog.hash_str().to_string();
-        let snap = store.capture_snapshot(&hash);
+        let snap = store.try_capture_snapshot(&hash)?;
         crate::persist::ensure_dir(dst)?;
         crate::persist::write_snapshot(dst, &snap)?;
         crate::persist::write_head(
@@ -1117,6 +1137,46 @@ impl Db {
             },
         )?;
         Self::open_with_pitr(dst)
+    }
+
+    /// Open a durable database with at-rest ChaCha20-Poly1305 AEAD WAL & snapshot encryption.
+    pub fn open_encrypted(
+        path: impl AsRef<Path>,
+        encryption: crate::persist::WalEncryptionConfig,
+    ) -> Result<Self, Error> {
+        Self::open_with(path, OpenOpts::default().with_wal_encryption(encryption))
+    }
+
+    /// Rotate the active ChaCha20-Poly1305 WAL & snapshot AEAD key to `(new_key_id, new_key)`.
+    ///
+    /// Retains all historical decryption keys in the keyring (so pre-rotation PITR archives or
+    /// uncompacted frames remain readable), re-keys any active WAL frames under `new_key_id`,
+    /// and writes a fresh encrypted checkpoint/snapshot sealed under `new_key_id`.
+    pub fn rotate_wal_key(&mut self, new_key_id: u16, new_key: [u8; 32]) -> Result<(), Error> {
+        self.require_ddl_col(None)?;
+        let Some(ref mut persist) = self.persist else {
+            return Err(Error::runtime(
+                "rotate_wal_key requires an open durable database with WalEncryptionConfig",
+            ));
+        };
+        let mut cfg = persist
+            .encryption
+            .clone()
+            .unwrap_or_else(|| crate::persist::WalEncryptionConfig::new(new_key_id, new_key));
+        cfg.rotate_key(new_key_id, new_key);
+        crate::persist::register_dir_wal_encryption(&persist.dir, Some(cfg.clone()));
+        persist.encryption = Some(cfg.clone());
+        if persist.log_bytes > 0 {
+            crate::persist::rekey_wal_file_if_present(&persist.dir, &cfg, persist.sync)?;
+            // Rekeying changes ENCRYPTED frame lengths, so every cached offset is stale.
+            // Refresh the length and drop the index: export falls back to bootstrap until
+            // the checkpoint below rebuilds both.
+            persist.log_bytes = std::fs::metadata(persist.dir.join(crate::persist::LOG_NAME))
+                .map(|m| m.len())
+                .unwrap_or(0);
+            persist.wal_index.clear();
+        }
+        self.checkpoint()
     }
 
     /// Open a durable database with redundant self-healing WAL (`LIN\x07` hash chain,
@@ -1206,7 +1266,14 @@ impl Db {
             )));
         };
         let rows = self.store.collection(collection);
-        let eng = fts.engine_v3(rows);
+        let built_v3;
+        let eng: &crate::fts_engine::FtsEngineV3 =
+            if collection == "docs" && !self.store.fts_deferred_doc_swaps.is_empty() {
+                built_v3 = crate::fts_engine::FtsEngineV3::build(rows, &fts.fields);
+                &built_v3
+            } else {
+                fts.engine_v3(rows)
+            };
         let has_rls = self
             .catalog
             .collection(collection)
@@ -1243,7 +1310,14 @@ impl Db {
             )));
         };
         let rows = self.store.collection(collection);
-        let eng = fts.engine_v3(rows);
+        let built_v3;
+        let eng: &crate::fts_engine::FtsEngineV3 =
+            if collection == "docs" && !self.store.fts_deferred_doc_swaps.is_empty() {
+                built_v3 = crate::fts_engine::FtsEngineV3::build(rows, &fts.fields);
+                &built_v3
+            } else {
+                fts.engine_v3(rows)
+            };
         let has_rls = self
             .catalog
             .collection(collection)
@@ -1283,7 +1357,14 @@ impl Db {
             )));
         };
         let rows = self.store.collection(collection);
-        let eng = fts.engine_v3(rows);
+        let built_v3;
+        let eng: &crate::fts_engine::FtsEngineV3 =
+            if collection == "docs" && !self.store.fts_deferred_doc_swaps.is_empty() {
+                built_v3 = crate::fts_engine::FtsEngineV3::build(rows, &fts.fields);
+                &built_v3
+            } else {
+                fts.engine_v3(rows)
+            };
         let has_rls = self
             .catalog
             .collection(collection)
@@ -1327,7 +1408,14 @@ impl Db {
             )));
         };
         let rows = self.store.collection(collection);
-        let eng = fts.engine_v3(rows);
+        let built_v3;
+        let eng: &crate::fts_engine::FtsEngineV3 =
+            if collection == "docs" && !self.store.fts_deferred_doc_swaps.is_empty() {
+                built_v3 = crate::fts_engine::FtsEngineV3::build(rows, &fts.fields);
+                &built_v3
+            } else {
+                fts.engine_v3(rows)
+            };
         crate::fts_engine::write_fts_v3_redundant(&dir, collection, self.store.r#gen, eng)
     }
 
@@ -1604,6 +1692,7 @@ impl Db {
             docs_projection: Default::default(),
             col_mirrors: Default::default(),
             vec_matrices: Default::default(),
+            cold_bm25_cache: Default::default(),
             mat_views: Default::default(),
             interval_indexes: Default::default(),
             #[cfg(feature = "gpu")]
@@ -1847,6 +1936,7 @@ impl Db {
                 docs_projection: Default::default(),
                 col_mirrors: std::sync::RwLock::new(mirrors),
                 vec_matrices: Arc::clone(&self.vec_matrices),
+                cold_bm25_cache: Arc::clone(&self.cold_bm25_cache),
                 mat_views: Arc::clone(&self.mat_views),
                 interval_indexes: Arc::clone(&self.interval_indexes),
                 #[cfg(feature = "gpu")]
@@ -1962,11 +2052,12 @@ impl Db {
             }
             if let Some(p) = self.persist.as_mut() {
                 let prev_offset = p.log_bytes;
+                let append_sync = p.append_sync();
                 if to_apply.len() == 1 {
                     crate::persist::append_validated_frames(
                         &mut p.log,
                         to_apply[0].0,
-                        p.sync,
+                        append_sync,
                         &mut p.log_bytes,
                     )?;
                 } else {
@@ -1978,7 +2069,7 @@ impl Db {
                         &mut p.log,
                         &slices,
                         raw_len,
-                        p.sync,
+                        append_sync,
                         &mut p.log_bytes,
                     )?;
                 }
@@ -2140,7 +2231,7 @@ impl Db {
             .as_ref()
             .and_then(|p| p.log.metadata().ok().map(|m| m.len()))
             .unwrap_or(0);
-        let snap = self.store.capture_snapshot_at(hash, log_offset);
+        let snap = self.store.try_capture_snapshot_at(hash, log_offset)?;
         crate::persist::write_backup(&target_path, &snap)
     }
 
@@ -2568,19 +2659,23 @@ impl Db {
 
     #[inline]
     pub fn run_prepared(&mut self, prepared: &Prepared) -> Result<Handle, Error> {
-        self.check_capability_stmts(&prepared.stmts)?;
-        if prepared.is_stale_for(self) {
-            let fresh = self.prepare_stmts_checked(prepared.stmts.to_vec())?;
-            return self.run_prepared(&fresh);
-        }
-        if let Some(h) = self.try_fast_docs_id_title_get(prepared) {
-            return Ok(h);
-        }
-        self.run_prepared_ext(prepared, true)
+        let result = (|| {
+            self.check_capability_stmts(&prepared.stmts)?;
+            if prepared.is_stale_for(self) {
+                let fresh = self.prepare_stmts_checked(prepared.stmts.to_vec())?;
+                return self.run_prepared(&fresh);
+            }
+            if let Some(h) = self.try_fast_docs_id_title_get(prepared) {
+                return Ok(h);
+            }
+            self.run_prepared_ext(prepared, true)
+        })();
+        self.finish_cold_read(result)
     }
 
     pub(crate) fn execute_prepared(&mut self, prepared: &Prepared) -> Result<Done, Error> {
-        Ok(self.run_prepared_ext(prepared, false)?.done)
+        let result = self.run_prepared_ext(prepared, false);
+        Ok(self.finish_cold_read(result)?.done)
     }
 
     /// Point DML on a disk-backed collection can go through the engine overlay (no promotion
@@ -5152,6 +5247,26 @@ impl Db {
         schema: bool,
         want_rows: bool,
     ) -> Result<Handle, Error> {
+        let result = self.run_bound_stmts_inner(
+            stmts,
+            plan,
+            writes,
+            append_only,
+            schema,
+            want_rows,
+        );
+        self.finish_cold_read(result)
+    }
+
+    fn run_bound_stmts_inner(
+        &mut self,
+        stmts: &[Stmt],
+        plan: &Arc<Plan>,
+        writes: bool,
+        append_only: bool,
+        schema: bool,
+        want_rows: bool,
+    ) -> Result<Handle, Error> {
         self.check_capability_stmts(stmts)?;
         if self.read_only && writes {
             return Err(Error::permission_denied(
@@ -5382,11 +5497,186 @@ impl Db {
         {
             return Some(batch);
         }
+        if !self.uses_gpu_graph(&q)
+            && let Some(batch) = self.try_graph_columnar_batch(&q, now)
+        {
+            return Some(batch);
+        }
         None
+    }
+
+    /// Vectorized CSR graph batch kernel (`Wave 5`): executes `Scan`/`Filter` + `Graph`/`Hop`
+    /// + optional `Project` + `Take` directly over `u32` CSR vertex IDs into `Column::Dict` /
+    /// `Column::Text` without allocating intermediate `Vec<Row>` for edge lists!
+    fn try_graph_columnar_batch(&self, q: &Query, now: i64) -> Option<RecordBatch> {
+        let Source::Collection(col_name) = &q.source else {
+            return None;
+        };
+        if self.has_active_graph_rls(col_name) || self.capability_policy.is_some() {
+            return None;
+        }
+        let mut filter_pred: Option<&Pred> = None;
+        let mut graph_step: Option<(&str, i64)> = None;
+        let mut proj_fields: Option<&[Field]> = None;
+        let mut take_opt: Option<Option<i64>> = None;
+
+        for step in &q.steps {
+            match step {
+                Step::Filter(p) if graph_step.is_none() && filter_pred.is_none() => {
+                    filter_pred = Some(p);
+                }
+                Step::Graph { rel, depth } if graph_step.is_none() => {
+                    graph_step = Some((rel.as_str(), depth.unwrap_or(1)));
+                }
+                Step::Project(fs)
+                    if graph_step.is_some()
+                        && proj_fields.is_none()
+                        && take_opt.is_none()
+                        && fs.iter().all(|f| f.leaf().is_some()) =>
+                {
+                    proj_fields = Some(fs.as_slice());
+                }
+                Step::Take { n } if graph_step.is_some() && take_opt.is_none() => {
+                    take_opt = Some(*n);
+                }
+                _ => return None,
+            }
+        }
+        let (rel, depth) = graph_step?;
+        let (edge_rel, reverse) = match self.catalog.rel(rel).and_then(|r| r.reverse_of.as_deref())
+        {
+            Some(of) => (of, true),
+            None => (rel, false),
+        };
+        let gv = self.store.graph_view();
+        let crate::store::graph_csr::GraphView::Hot(csr) = gv else {
+            return None;
+        };
+        let Some(rid) = gv.lookup_rel(edge_rel) else {
+            let names: Vec<String> = match proj_fields {
+                Some(fs) => fs.iter().map(Field::as_str).collect(),
+                None => Vec::new(),
+            };
+            return Some(RecordBatch::with_capacity(Arc::from(names), 0));
+        };
+
+        let mut seen_nodes = crate::store::graph_csr::AdaptiveVisitedVids::new(gv.num_vertices());
+        let mut frontier: smallvec::SmallVec<[crate::store::graph_csr::Vid; 16]> =
+            smallvec::SmallVec::new();
+        let mut next: smallvec::SmallVec<[crate::store::graph_csr::Vid; 16]> =
+            smallvec::SmallVec::new();
+
+        let seed_rows = match filter_pred {
+            Some(p) => self.filter_scan(col_name, p, now, None),
+            None => self.scan(col_name, None),
+        };
+        let mut id_slot = crate::store::row::FieldSlot::new("id");
+        let mut uri_slot = crate::store::row::FieldSlot::new("uri");
+        for r in &seed_rows {
+            for k_opt in [
+                id_slot.get(r).and_then(Cell::text),
+                uri_slot.get(r).and_then(Cell::text),
+            ] {
+                if let Some(k) = k_opt
+                    && let Some(vid) = gv.lookup_vid(k)
+                    && seen_nodes.insert(vid)
+                {
+                    frontier.push(vid);
+                }
+            }
+        }
+        let row_cap = if depth > 3 {
+            self.quotas.max_graph_expansion
+        } else {
+            300
+        };
+        let eff_take = match take_opt {
+            Some(Some(k)) => (k.max(0) as usize).min(row_cap),
+            Some(None) => row_cap,
+            None => 50.min(row_cap),
+        };
+        let mut seen_edges: rustc_hash::FxHashSet<u64> = rustc_hash::FxHashSet::default();
+        let mut from_codes: Vec<u32> = Vec::new();
+        let mut to_codes: Vec<u32> = Vec::new();
+
+        'bfs: for _ in 0..depth.max(1) {
+            next.clear();
+            if frontier.len() > 1 {
+                frontier.sort_unstable();
+            }
+            for &src_vid in &frontier {
+                for &dst_vid in gv.neighbors(rid, src_vid, reverse) {
+                    let (fv, tv) = if reverse {
+                        (dst_vid, src_vid)
+                    } else {
+                        (src_vid, dst_vid)
+                    };
+                    let packed = ((fv as u64) << 32) | (tv as u64);
+                    if seen_edges.insert(packed) {
+                        from_codes.push(fv);
+                        to_codes.push(tv);
+                        if from_codes.len() >= eff_take {
+                            break 'bfs;
+                        }
+                    }
+                    if seen_nodes.insert(dst_vid) {
+                        next.push(dst_vid);
+                    }
+                }
+            }
+            if seen_nodes.len() > self.quotas.max_graph_expansion {
+                return None;
+            }
+            if next.is_empty() {
+                break;
+            }
+            std::mem::swap(&mut frontier, &mut next);
+        }
+
+        let n = from_codes.len();
+        if n == 0 && proj_fields.is_none() {
+            return Some(RecordBatch::with_capacity(Arc::from(Vec::<String>::new()), 0));
+        }
+        let dict_vals: Vec<Arc<str>> = csr.vertex_keys().to_vec();
+        let rel_arc: Arc<str> = Arc::from(edge_rel);
+        let col_for = |fname: &str| -> crate::batch::Column {
+            match fname {
+                "from" => crate::batch::Column::Dict {
+                    values: dict_vals.clone(),
+                    codes: from_codes.clone(),
+                    valid: crate::batch::Validity::all_valid(n),
+                },
+                "to" => crate::batch::Column::Dict {
+                    values: dict_vals.clone(),
+                    codes: to_codes.clone(),
+                    valid: crate::batch::Validity::all_valid(n),
+                },
+                "rel" => crate::batch::Column::Dict {
+                    values: vec![Arc::clone(&rel_arc)],
+                    codes: vec![0u32; n],
+                    valid: crate::batch::Validity::all_valid(n),
+                },
+                _ => crate::batch::Column::Nulls { n, cap: n },
+            }
+        };
+        let out_names: Vec<String> = match proj_fields {
+            Some(fs) => fs.iter().map(Field::as_str).collect(),
+            None => vec!["from".into(), "rel".into(), "to".into()],
+        };
+        let cols: Vec<crate::batch::Column> = out_names.iter().map(|nm| col_for(nm)).collect();
+        Some(RecordBatch {
+            names: Arc::from(out_names),
+            cols,
+        })
     }
 
     /// Columnar read path: FK join+project, filter+project, window+project, or sort+project → [`RecordBatch`].
     pub fn run_prepared_batch(&mut self, prepared: &Prepared) -> Result<RecordBatch, Error> {
+        let result = self.run_prepared_batch_inner(prepared);
+        self.finish_cold_read(result)
+    }
+
+    fn run_prepared_batch_inner(&mut self, prepared: &Prepared) -> Result<RecordBatch, Error> {
         self.check_capability_stmts(&prepared.stmts)?;
         if prepared.writes {
             return Err(Error::runtime("run_batch is read-only"));
@@ -5423,6 +5713,11 @@ impl Db {
     }
 
     pub fn run_prepared_readonly(&self, prepared: &Prepared) -> Result<Handle, Error> {
+        let result = self.run_prepared_readonly_inner(prepared);
+        self.finish_cold_read(result)
+    }
+
+    fn run_prepared_readonly_inner(&self, prepared: &Prepared) -> Result<Handle, Error> {
         self.check_capability_stmts(&prepared.stmts)?;
         if prepared.writes {
             return Err(Error::runtime("read-only snapshot: writes not allowed"));
@@ -5512,6 +5807,15 @@ impl Db {
     }
 
     pub(crate) fn run_bound_stmts_readonly(
+        &self,
+        stmts: &[Stmt],
+        plan: &Arc<Plan>,
+    ) -> Result<Handle, Error> {
+        let result = self.run_bound_stmts_readonly_inner(stmts, plan);
+        self.finish_cold_read(result)
+    }
+
+    fn run_bound_stmts_readonly_inner(
         &self,
         stmts: &[Stmt],
         plan: &Arc<Plan>,
@@ -5648,8 +5952,19 @@ impl Db {
         Ok((last_rows, last_msg, None))
     }
 
+    pub(crate) fn finish_cold_read<T>(&self, result: Result<T, Error>) -> Result<T, Error> {
+        match result {
+            Ok(value) => {
+                self.store.check_cold_read_health()?;
+                Ok(value)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     pub fn run(&mut self, src: &str) -> Result<Handle, Error> {
-        self.run_src_ext(src, true)
+        let result = self.run_src_ext(src, true);
+        self.finish_cold_read(result)
     }
 
     /// Execute `query` under cancellation, deadline, output row ceiling, and exact-vector controls (`LIN-1449`..`LIN-1451`, `LIN-1460`, `LIN-1461`, `LIN-1464`).
@@ -5728,7 +6043,8 @@ impl Db {
 
     /// Write / batch verb: `n` + `gen` without keeping the row buffer.
     pub fn execute(&mut self, src: &str) -> Result<Done, Error> {
-        Ok(self.run_src_ext(src, false)?.done)
+        let result = self.run_src_ext(src, false);
+        Ok(self.finish_cold_read(result)?.done)
     }
 
     fn run_src_ext(&mut self, src: &str, want_rows: bool) -> Result<Handle, Error> {
@@ -8205,6 +8521,14 @@ impl Db {
                 }
                 Step::Hop { rel, depth } => {
                     rows = self.hop(&primary, &rows, rel, depth.unwrap_or(1))?;
+                    if let Some(tc) = self
+                        .catalog
+                        .rel(rel)
+                        .and_then(|r| r.to_col.as_deref())
+                        .filter(|&c| c != "any")
+                    {
+                        primary = Cow::Owned(tc.to_string());
+                    }
                     if has_alloc_budget {
                         self.check_query_alloc_rows(&rows, 0, "hop")?;
                     }
@@ -8216,10 +8540,177 @@ impl Db {
                         self.check_query_alloc_rows(&rows, 0, "graph")?;
                     }
                 }
-                Step::Match { start, hops } => {
-                    rows = self.match_path(&primary, rows, start.as_deref(), hops)?;
+                Step::Match { kind, start, hops } => {
+                    rows = self.match_path(&primary, rows, *kind, start.as_deref(), hops)?;
                     if has_alloc_budget {
                         self.check_query_alloc_rows(&rows, 0, "match")?;
+                    }
+                }
+                Step::ShortestPath {
+                    rel,
+                    goal,
+                    weighted,
+                    max_depth,
+                } => {
+                    let goal_s = eval::value_text(goal, now);
+                    let budget = graph_ops::GraphPathBudget {
+                        max_depth: max_depth.unwrap_or(64),
+                        ..graph_ops::GraphPathBudget::default()
+                    };
+                    let mut out = Vec::new();
+                    let mut id_slot = crate::store::row::FieldSlot::new("id");
+                    let mut uri_slot = crate::store::row::FieldSlot::new("uri");
+                    let col_for_sp = if primary.is_empty() {
+                        "docs"
+                    } else {
+                        primary.as_ref()
+                    };
+                    for r in &rows {
+                        let start_opt = id_slot
+                            .get(r)
+                            .and_then(Cell::text)
+                            .or_else(|| uri_slot.get(r).and_then(Cell::text));
+                        let Some(start_s) = start_opt else {
+                            continue;
+                        };
+                        if *weighted {
+                            if let Some(p) = self.shortest_property_path(
+                                col_for_sp,
+                                rel,
+                                start_s,
+                                &goal_s,
+                                budget,
+                            )? {
+                                let mut mr = Row::new();
+                                mr.insert("from", Cell::from_text(start_s));
+                                mr.insert("to", Cell::from_text(&goal_s));
+                                mr.insert("hops", Cell::Int(p.nodes.len().saturating_sub(1) as i64));
+                                mr.insert("cost", Cell::Float(p.total_cost));
+                                mr.insert("path", Cell::from_text(&p.nodes.join(" -> ")));
+                                out.push(mr);
+                            }
+                        } else if let Some(exp) = self.shortest_unweighted_path(
+                            rel,
+                            start_s,
+                            &goal_s,
+                            budget,
+                            &|_| true,
+                            &|_, _| true,
+                        )? {
+                            let nodes: Vec<&str> =
+                                exp.path.iter().filter_map(Cell::text).collect();
+                            let hops_n = nodes.len().saturating_sub(1);
+                            let mut mr = Row::new();
+                            mr.insert("from", Cell::from_text(start_s));
+                            mr.insert("to", Cell::from_text(&goal_s));
+                            mr.insert("hops", Cell::Int(hops_n as i64));
+                            mr.insert("cost", Cell::Float(hops_n as f64));
+                            mr.insert("path", Cell::from_text(&nodes.join(" -> ")));
+                            out.push(mr);
+                        }
+                    }
+                    rows = out;
+                    primary = Cow::Borrowed("");
+                    if has_alloc_budget {
+                        self.check_query_alloc_rows(&rows, 0, "shortest_path")?;
+                    }
+                }
+                Step::GraphAlgo(op) => {
+                    implicit_take = false;
+                    saw_agg = true;
+                    match op {
+                        crate::ast::GraphAlgoOp::PageRank {
+                            rel,
+                            damping_bits,
+                            iters,
+                        } => {
+                            let mut cfg = crate::graph_analytics::PageRankConfig::default();
+                            if let Some(bits) = damping_bits {
+                                cfg.damping = f64::from_bits(*bits);
+                            }
+                            if let Some(it) = iters {
+                                cfg.max_iters = *it;
+                            }
+                            let ranked = self.pagerank(rel, cfg, usize::MAX)?;
+                            let mut out = Vec::with_capacity(ranked.len());
+                            for rv in ranked {
+                                let mut mr = Row::new();
+                                mr.insert("id", Cell::Text(Arc::clone(&rv.vertex)));
+                                mr.insert("vertex", Cell::Text(rv.vertex));
+                                mr.insert("score", Cell::Float(rv.score));
+                                out.push(mr);
+                            }
+                            rows = out;
+                        }
+                        crate::ast::GraphAlgoOp::ConnectedComponents { rel } => {
+                            let Some(rel) = rel.as_deref() else {
+                                return Err(Error::runtime(
+                                    "graph_algo connected_components requires a relation name (no implicit `wikilink` default)",
+                                ));
+                            };
+                            let rep = self.connected_components(rel)?;
+                            let mut out = Vec::with_capacity(rep.assignments.len());
+                            for (v, comp) in rep.assignments {
+                                let mut mr = Row::new();
+                                mr.insert("id", Cell::Text(Arc::clone(&v)));
+                                mr.insert("vertex", Cell::Text(v));
+                                mr.insert("component", Cell::Int(comp as i64));
+                                out.push(mr);
+                            }
+                            rows = out;
+                        }
+                        crate::ast::GraphAlgoOp::WcojTriangles {
+                            rel_ab,
+                            rel_bc,
+                            rel_ac,
+                        } => {
+                            let tris = self.wcoj_triangles(rel_ab, rel_bc, rel_ac, None)?;
+                            let mut out = Vec::with_capacity(tris.len());
+                            for (a, b, c) in tris {
+                                let mut mr = Row::new();
+                                mr.insert("a", Cell::Text(a));
+                                mr.insert("b", Cell::Text(b));
+                                mr.insert("c", Cell::Text(c));
+                                out.push(mr);
+                            }
+                            rows = out;
+                        }
+                    }
+                    primary = Cow::Borrowed("");
+                    if has_alloc_budget {
+                        self.check_query_alloc_rows(&rows, 0, "graph_algo")?;
+                    }
+                }
+                Step::GraphRag { query, rel } => {
+                    let col_for_rag = if primary.is_empty() {
+                        "docs"
+                    } else {
+                        primary.as_ref()
+                    };
+                    let eff_rel = rel.as_deref().unwrap_or("wikilink");
+                    let hits = self.graph_rag(
+                        col_for_rag,
+                        query,
+                        eff_rel,
+                        &crate::graph_analytics::GraphRagConfig::default(),
+                        200,
+                    )?;
+                    let mut out = Vec::with_capacity(hits.len());
+                    for hit in hits {
+                        let mut mr = hit.row;
+                        mr.insert("_score", Cell::Float(hit.total_score));
+                        mr.insert("_bm25_score", Cell::Float(hit.bm25_score));
+                        mr.insert("_vec_score", Cell::Float(hit.vec_score));
+                        mr.insert("_graph_ppr_score", Cell::Float(hit.graph_ppr_score));
+                        mr.insert(
+                            "highlighted_snippet",
+                            Cell::from_text(&hit.highlighted_snippet),
+                        );
+                        out.push(mr);
+                    }
+                    rows = out;
+                    if has_alloc_budget {
+                        self.check_query_alloc_rows(&rows, 0, "graph_rag")?;
                     }
                 }
                 Step::Search { mode, query } => {
@@ -9286,6 +9777,11 @@ impl ReadDb {
     }
 
     pub fn run_prepared_batch(&self, prepared: &Prepared) -> Result<RecordBatch, Error> {
+        let result = self.run_prepared_batch_inner(prepared);
+        self.inner.finish_cold_read(result)
+    }
+
+    fn run_prepared_batch_inner(&self, prepared: &Prepared) -> Result<RecordBatch, Error> {
         self.inner.check_capability_stmts(&prepared.stmts)?;
         if prepared.writes {
             return Err(Error::runtime("run_batch is read-only"));
@@ -9507,6 +10003,20 @@ fn query_needs_now(q: &Query, catalog: &Catalog) -> bool {
             }
             Step::Union(rhs) => {
                 if query_needs_now(rhs, catalog) {
+                    return true;
+                }
+            }
+            Step::Match { hops, .. } => {
+                for h in hops {
+                    if h.edge_pred.as_ref().is_some_and(pred_needs_now)
+                        || h.node_pred.as_ref().is_some_and(pred_needs_now)
+                    {
+                        return true;
+                    }
+                }
+            }
+            Step::ShortestPath { goal, .. } => {
+                if eval::value_needs_now(goal) {
                     return true;
                 }
             }

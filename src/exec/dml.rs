@@ -70,23 +70,29 @@ pub(crate) fn stmt_writes(s: &Stmt) -> bool {
         | Stmt::Update { .. }
         | Stmt::Delete { .. }
         | Stmt::DeleteEdge { .. }
+        | Stmt::UpdateEdge { .. }
         | Stmt::Reembed { .. }
         | Stmt::Decl(_) => true,
     }
 }
 
 pub(crate) fn stmt_append_only(s: &Stmt) -> bool {
-    matches!(
-        s,
-        Stmt::AppendFacts { .. }
-            | Stmt::AppendEdges { .. }
-            | Stmt::Insert { .. }
-            | Stmt::InsertRows { .. }
-    )
+    match s {
+        Stmt::AppendFacts { .. } | Stmt::InsertRows { .. } => true,
+        Stmt::AppendEdges { edges } => edges.iter().all(|e| e.props.is_none()),
+        Stmt::Insert { edges, .. } => edges.iter().all(|e| e.props.is_none()),
+        _ => false,
+    }
 }
 
 pub(crate) fn stmt_schema(s: &Stmt) -> bool {
-    matches!(s, Stmt::Decl(_) | Stmt::Reembed { .. })
+    match s {
+        Stmt::Decl(_) | Stmt::Reembed { .. } | Stmt::UpdateEdge { .. } => true,
+        // The first write with edge properties also declares the backing collection.
+        Stmt::AppendEdges { edges } => edges.iter().any(|edge| edge.props.is_some()),
+        Stmt::Insert { edges, .. } => edges.iter().any(|edge| edge.props.is_some()),
+        _ => false,
+    }
 }
 
 pub(crate) fn pack_has_schema(pack: &Pack) -> bool {
@@ -380,14 +386,22 @@ impl Db {
             }
             Stmt::AppendEdges { edges } => {
                 let n = edges.len();
-                let now = if edges
-                    .iter()
-                    .any(|e| value_needs_now(&e.from) || value_needs_now(&e.to))
-                {
+                let has_any_props = edges.iter().any(|e| e.props.is_some());
+                let now = if edges.iter().any(|e| {
+                    value_needs_now(&e.from)
+                        || value_needs_now(&e.to)
+                        || e.props.as_ref().is_some_and(record_needs_now)
+                }) {
                     now_ms()
                 } else {
                     0
                 };
+                let mut extra_packs = Vec::new();
+                if has_any_props {
+                    if let Some(sp) = self.ensure_edge_props_catalog(durable)? {
+                        extra_packs.push(sp);
+                    }
+                }
                 self.store.edges.reserve(n);
                 self.store.graph_adj.reserve(n);
                 let mut rows = if ctx.want_rows {
@@ -412,6 +426,30 @@ impl Db {
                     Vec::new()
                 };
                 for e in edges {
+                    if let Some(rel_def) = self.catalog.rel(&e.rel) {
+                        let fs = value_text(&e.from, now);
+                        let ts = value_text(&e.to, now);
+                        if let Some(fc) = &rel_def.from_col
+                            && fc != "any"
+                            && !self.fk_target_exists(fc, "id", &fs)
+                            && !(fc == "docs" && self.fk_target_exists("docs", "uri", &fs))
+                        {
+                            return Err(Error::runtime(format!(
+                                "typed rel `{}` source `{fs}` not found in `{fc}`",
+                                e.rel
+                            )));
+                        }
+                        if let Some(tc) = &rel_def.to_col
+                            && tc != "any"
+                            && !self.fk_target_exists(tc, "id", &ts)
+                            && !(tc == "docs" && self.fk_target_exists("docs", "uri", &ts))
+                        {
+                            return Err(Error::runtime(format!(
+                                "typed rel `{}` target `{ts}` not found in `{tc}`",
+                                e.rel
+                            )));
+                        }
+                    }
                     let (from_s, to_s, changed) = self.append_edge(&e.rel, &e.from, &e.to, now);
                     if ctx.want_rows {
                         rows.push(edge_row(&e.rel, &from_s, &to_s));
@@ -420,9 +458,23 @@ impl Db {
                         changed_n += 1;
                         if durable {
                             bulk_rel.push(e.rel.clone());
-                            bulk_from.push(from_s);
-                            bulk_to.push(to_s);
+                            bulk_from.push(from_s.clone());
+                            bulk_to.push(to_s.clone());
                         }
+                    }
+                    if let Some(props_rec) = &e.props {
+                        if let Some(pp) = self.upsert_edge_props_in_store(
+                            &e.rel,
+                            &from_s,
+                            &to_s,
+                            props_rec,
+                            false,
+                            now,
+                            durable,
+                        )? {
+                            extra_packs.push(pp);
+                        }
+                        changed_n = changed_n.max(1);
                     }
                 }
                 let msg = if changed_n == 0 {
@@ -430,13 +482,19 @@ impl Db {
                 } else {
                     None
                 };
-                let wrote = changed_n > 0;
+                let wrote = changed_n > 0 || !extra_packs.is_empty();
+                if !bulk_rel.is_empty() && durable {
+                    extra_packs.insert(
+                        0,
+                        Pack::AppendEdgesBulk {
+                            rel: bulk_rel,
+                            from: bulk_from,
+                            to: bulk_to,
+                        },
+                    );
+                }
                 let pack = if wrote && durable {
-                    Some(Pack::AppendEdgesBulk {
-                        rel: bulk_rel,
-                        from: bulk_from,
-                        to: bulk_to,
-                    })
+                    fold_packs(extra_packs)
                 } else {
                     None
                 };
@@ -479,8 +537,34 @@ impl Db {
                 if ctx.track_written {
                     mark_written(ctx, collection, inserted);
                 }
+                let mut edge_prop_packs = Vec::new();
+                if edges.iter().any(|e| e.props.is_some())
+                    && let Some(first_row) = inserted.first().cloned()
+                {
+                    let from_id = row_text(&first_row, "id").unwrap_or("").to_string();
+                    let ep_now = now_ms();
+                    if let Some(sp) = self.ensure_edge_props_catalog(durable)? {
+                        edge_prop_packs.push(sp);
+                    }
+                    for (e, ne) in edges.iter().zip(new_edges.iter()) {
+                        if let Some(props_rec) = &e.props
+                            && let Some(pp) = self.upsert_edge_props_in_store(
+                                &e.rel,
+                                &from_id,
+                                &ne.to,
+                                props_rec,
+                                false,
+                                ep_now,
+                                durable,
+                            )?
+                        {
+                            edge_prop_packs.push(pp);
+                        }
+                    }
+                }
+                let inserted = &self.store.collection(collection)[start..];
                 let pack = if durable {
-                    let pack = if let Some(staged) = staged {
+                    let base_pack = if let Some(staged) = staged {
                         ctx.prepared_encoding = Some(staged.encoding);
                         staged.pack.unwrap_or_else(|| {
                             crate::persist::rows_to_insert_pack(
@@ -529,7 +613,12 @@ impl Db {
                     } else {
                         crate::persist::rows_to_insert_pack(collection.clone(), inserted, new_edges)
                     };
-                    Some(pack)
+                    if edge_prop_packs.is_empty() {
+                        Some(base_pack)
+                    } else {
+                        edge_prop_packs.insert(0, base_pack);
+                        fold_packs(edge_prop_packs)
+                    }
                 } else {
                     None
                 };
@@ -587,21 +676,66 @@ impl Db {
                 if !self.store.remove_edge(rel, &from_s, &to_s) {
                     return Err(Error::runtime("delete: edge not found"));
                 }
+                let prop_del_pack = self.delete_edge_props_in_store(rel, &from_s, &to_s, durable);
                 let out_rows = if ctx.want_rows {
                     vec![edge_row(rel, &from_s, &to_s)]
                 } else {
                     Vec::new()
                 };
                 let pack = if durable {
-                    Some(Pack::DeleteEdge {
+                    let mut ps = vec![Pack::DeleteEdge {
                         rel: rel.clone(),
                         from: from_s,
                         to: to_s,
-                    })
+                    }];
+                    if let Some(dp) = prop_del_pack {
+                        ps.push(dp);
+                    }
+                    fold_packs(ps)
                 } else {
                     None
                 };
                 Ok((out_rows, None, pack, true, 1))
+            }
+            Stmt::UpdateEdge {
+                rel,
+                from,
+                to,
+                props,
+            } => {
+                let now = if value_needs_now(from)
+                    || value_needs_now(to)
+                    || record_needs_now(props)
+                {
+                    now_ms()
+                } else {
+                    0
+                };
+                let from_s = value_text(from, now);
+                let to_s = value_text(to, now);
+                let exists = self
+                    .store
+                    .all_edges_cow()
+                    .iter()
+                    .any(|e| e.rel == *rel && e.from == from_s && e.to == to_s);
+                if !exists {
+                    return Err(Error::runtime("update edge: edge not found"));
+                }
+                let mut packs = Vec::new();
+                if let Some(sp) = self.ensure_edge_props_catalog(durable)? {
+                    packs.push(sp);
+                }
+                if let Some(pp) = self.upsert_edge_props_in_store(
+                    rel, &from_s, &to_s, props, true, now, durable,
+                )? {
+                    packs.push(pp);
+                }
+                let out_rows = if ctx.want_rows {
+                    vec![edge_row(rel, &from_s, &to_s)]
+                } else {
+                    Vec::new()
+                };
+                Ok((out_rows, None, fold_packs(packs), true, 1))
             }
             Stmt::Let { name, query } => {
                 let rows = self.exec_query(query, bindings)?;
@@ -706,7 +840,8 @@ impl Db {
                         "pin limit reached (max {MAX_PINS} active pins)"
                     )));
                 }
-                self.pins.insert(name.clone(), self.store.mem_backup_pin());
+                self.pins
+                    .insert(name.clone(), self.store.try_mem_backup_pin()?);
                 Ok((
                     Vec::new(),
                     Some(format!(
@@ -2123,11 +2258,24 @@ impl Db {
                     0,
                 ))
             }
-            Decl::Rel { name, stub } => {
+            Decl::Rel {
+                name,
+                stub,
+                from_col,
+                to_col,
+                fields,
+            } => {
+                let snap_fields: Vec<(String, String)> = fields
+                    .iter()
+                    .map(|(fk, fty)| (fk.clone(), fty.to_schema_snap_str()))
+                    .collect();
                 let pack = Pack::SchemaRel {
                     name: name.clone(),
                     stub: *stub,
                     reverse_of: None,
+                    from_col: from_col.clone(),
+                    to_col: to_col.clone(),
+                    fields: snap_fields,
                 };
                 self.store.apply_pack(&pack);
                 self.clear_plan_cache();
@@ -2147,6 +2295,9 @@ impl Db {
                     name: name.clone(),
                     stub: false,
                     reverse_of: Some(of.clone()),
+                    from_col: None,
+                    to_col: None,
+                    fields: Vec::new(),
                 };
                 self.store.apply_pack(&pack);
                 self.clear_plan_cache();
@@ -3253,5 +3404,149 @@ impl Db {
             self.maybe_embed_rows(collection, std::slice::from_mut(&mut updated))?;
         }
         Ok(updated)
+    }
+
+    pub(crate) fn ensure_edge_props_catalog(&mut self, durable: bool) -> Result<Option<Pack>, Error> {
+        use crate::ast::TypeExpr;
+        let col_name = crate::graph_analytics::EDGE_PROPS_COLLECTION;
+        if self.catalog.collection(col_name).is_some() {
+            return Ok(None);
+        }
+        let decl = Decl::Col {
+            name: col_name.to_string(),
+            append: false,
+            strict: false,
+            fields: vec![
+                ("id".into(), TypeExpr::Named("text".into())),
+                ("rel".into(), TypeExpr::Named("text".into())),
+                ("from_key".into(), TypeExpr::Named("text".into())),
+                ("to_key".into(), TypeExpr::Named("text".into())),
+                ("weight".into(), TypeExpr::Named("f64".into())),
+                ("props_json".into(), TypeExpr::Named("text".into())),
+            ],
+        };
+        self.catalog.apply_decl(&decl)?;
+        let snap_fields = vec![
+            ("id".to_string(), "text".to_string()),
+            ("rel".to_string(), "text".to_string()),
+            ("from_key".to_string(), "text".to_string()),
+            ("to_key".to_string(), "text".to_string()),
+            ("weight".to_string(), "f64".to_string()),
+            ("props_json".to_string(), "text".to_string()),
+        ];
+        let pack = Pack::SchemaCol {
+            name: col_name.to_string(),
+            append: false,
+            fields: snap_fields,
+        };
+        self.store.apply_pack(&pack);
+        self.clear_plan_cache();
+        Ok(if durable { Some(pack) } else { None })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn upsert_edge_props_in_store(
+        &mut self,
+        rel: &str,
+        from: &str,
+        to: &str,
+        props: &Record,
+        merge_existing: bool,
+        now: i64,
+        durable: bool,
+    ) -> Result<Option<Pack>, Error> {
+        let col_name = crate::graph_analytics::EDGE_PROPS_COLLECTION;
+        if self.store.is_disk_backed(col_name) {
+            self.store.try_promote_disk_col(col_name)?;
+        }
+        let pid = crate::graph_analytics::edge_prop_id(rel, from, to);
+        let existing_pos = self.store.row_index(col_name, &pid);
+        let (mut weight, mut map) = if merge_existing
+            && let Some(pos) = existing_pos
+            && let Some(prev) = self.store.get_by_idx(col_name, pos)
+        {
+            let w = prev.get("weight").and_then(Cell::as_f64).unwrap_or(1.0);
+            let m = prev
+                .get("props_json")
+                .and_then(Cell::text)
+                .and_then(|s| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(s).ok())
+                .unwrap_or_default();
+            (w, m)
+        } else {
+            (1.0, serde_json::Map::new())
+        };
+
+        for (k, v) in &props.fields {
+            let cell = value_cell(v, now);
+            if k == "weight" {
+                let w = cell.as_f64().ok_or_else(|| {
+                    Error::runtime("property edge `weight` must be numeric")
+                })?;
+                if !w.is_finite() || w < 0.0 {
+                    return Err(Error::runtime(
+                        "property edge weight must be finite and non-negative",
+                    ));
+                }
+                weight = w;
+            }
+            let jv = match &cell {
+                Cell::Null => serde_json::Value::Null,
+                Cell::Bool(b) => serde_json::Value::Bool(*b),
+                Cell::Int(i) => serde_json::json!(*i),
+                Cell::Time(t) => serde_json::json!(*t),
+                Cell::Float(f) => serde_json::json!(*f),
+                Cell::Text(s) => serde_json::Value::String(s.to_string()),
+                Cell::SmallText(s) => serde_json::Value::String(s.as_str().to_string()),
+                Cell::Vec(vec) => serde_json::json!(vec.as_ref()),
+            };
+            map.insert(k.clone(), jv);
+        }
+        let props_json = serde_json::Value::Object(map).to_string();
+        let mut row = Row::new();
+        row.insert("id", Cell::from_text(&pid));
+        row.insert("rel", Cell::from_text(rel));
+        row.insert("from_key", Cell::from_text(from));
+        row.insert("to_key", Cell::from_text(to));
+        row.insert("weight", Cell::Float(weight));
+        row.insert("props_json", Cell::from_text(&props_json));
+
+        if existing_pos.is_some() {
+            let pack = Pack::Update {
+                collection: col_name.to_string(),
+                rows: vec![row],
+            };
+            self.store.apply_pack(&pack);
+            Ok(if durable { Some(pack) } else { None })
+        } else {
+            let pack = Pack::Insert {
+                collection: col_name.to_string(),
+                row,
+                edges: Vec::new(),
+            };
+            self.store.apply_pack(&pack);
+            Ok(if durable { Some(pack) } else { None })
+        }
+    }
+
+    pub(crate) fn delete_edge_props_in_store(
+        &mut self,
+        rel: &str,
+        from: &str,
+        to: &str,
+        durable: bool,
+    ) -> Option<Pack> {
+        let col_name = crate::graph_analytics::EDGE_PROPS_COLLECTION;
+        let pid = crate::graph_analytics::edge_prop_id(rel, from, to);
+        if self.store.is_disk_backed(col_name) {
+            let _ = self.store.try_promote_disk_col(col_name);
+        }
+        let pos = self.store.row_index(col_name, &pid)?;
+        let old = self.store.get_by_idx(col_name, pos)?.clone();
+        let pack = Pack::Delete {
+            collection: col_name.to_string(),
+            rows: vec![old],
+        };
+        self.store.apply_pack(&pack);
+        if durable { Some(pack) } else { None }
     }
 }

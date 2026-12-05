@@ -1,0 +1,144 @@
+--- arms-manifest ---
+Extended round (Amendment 3 + 5), arms saved 2026-12-05. Both built from the same benches/compare.rs
+(sha of file at build time below), same toolchain, same host, ~50 min apart under foreign load 250-380.
+
+bin-pushdown  f9162305ba623539d91ab270915af42a2aeff24be87c9343ee26a5de542d65d4
+  src/exec/join.rs  ac3f543f5c62df2707dc0f37e0537d7782f2557f3f5a41a96ea0f7fed5d52c39  (pristine)
+  src/disk/mod.rs   f1dededba80fe5ad3f811a65fa3934c46dcab2f35a0ca2b55b395b51be982f9b  (pristine)
+  built 14:02:28, log /tmp/rel-push.log ("Finished release profile in 50m 53s", build exit: 0)
+
+bin-nopush    271451d2197718cd29000be7af98f30b933ce39c0d0d4b4d77f586514c05f69e
+  src/exec/join.rs  e9baf0e692325103... (JOIN_PUSHDOWN=false gates the 4 pick_index_with_coverage sites)
+  src/disk/mod.rs   6f9c7b56c8f90cf6... (DISK_JOIN_PUSHDOWN=false gates query_filter's seek only)
+  built 14:55:00, log /tmp/rel-nopush.log (BUILD_EXIT=0, apply exit 0, restore exit 0)
+
+After arm B: both files restored by copy and re-hashed to the pristine values above.
+ac3f543f5c62df2707dc0f37e0537d7782f2557f3f5a41a96ea0f7fed5d52c39  src/exec/join.rs
+f1dededba80fe5ad3f811a65fa3934c46dcab2f35a0ca2b55b395b51be982f9b  src/disk/mod.rs
+6530d6999ecfde762120127ff4304cc44cca398665b7e706b516ff99f15e10bf  benches/compare.rs
+skip postgres: no reachable server
+  tried: postgresql://lin:lin@127.0.0.1:55432/lin (error connecting to server); postgresql://postgres@127.0.0.1:5432/postgres (error connecting to server)
+  set LIN_BENCH_PG_URL or:
+  docker compose -f docker-compose.bench.yml up -d postgres
+  # brew postgresql@17 via Sources/ppduster macos-stack-postgres; start service for :5432
+skip mysql: no reachable server
+  tried: mysql://lin:lin@127.0.0.1:53306/lin (DriverError { Could not connect to address `127.0.0.1:53306': Connection refused (os error 61) }); mysql://dbill:dbill@127.0.0.1:33306/dbill_smoke (DriverError { Could not connect to address `127.0.0.1:33306': Connection refused (os error 61) })
+  set LIN_BENCH_MYSQL_URL or:
+  docker compose -f docker-compose.bench.yml up -d mysql
+  # or sibling dbill: docker compose -f ../dbill/docker-compose.yml up -d mysql
+lin compare: N=10000 warm reads (fixture), bulk insert (schema outside timing)
+engines: Lin(1.0.0) | SQLite(3.46.0) | DuckDB(v2.0.1) | HashMap(point get only) | Postgres(skipped) | MySQL(skipped)
+airbug dash: http://127.0.0.1:8790/
+Lin reads: prepare once / run many; filters use count (fair vs SQL COUNT(*));
+substring: Lin `title ~ "wal" | count` vs SQL LIKE '%wal%' COUNT(*);
+materialize: Lin `wing==rag | {id,title} | take all` vs SQL SELECT id,title;
+join: 10000 orders ⋈ 1000 users (Lin run_batch SoA / cursor vs SQL INNER JOIN);
+append_log: Lin `append facts` vs SQL INSERT INTO logs (append-only shape)
+airbug dash: http://127.0.0.1:8790/#/bench
+bench: compare/join_inner/lin — validating and calibrating
+bench: compare/join_inner/lin — measuring 8 samples
+bench: compare/join_pushdown/lin — validating and calibrating
+bench: compare/join_pushdown/lin — measuring 8 samples
+bench: compare/join_pushdown_generic/lin — validating and calibrating
+bench: compare/join_pushdown_generic/lin — measuring 8 samples
+bench: compare/join_inner/lin_cursor — validating and calibrating
+bench: compare/join_inner/lin_cursor — measuring 8 samples
+bench: compare/join_inner/lin_cursor_projected — validating and calibrating
+bench: compare/join_inner/lin_cursor_projected — measuring 8 samples
+bench: compare/join_phase/lin_cursor_open — validating and calibrating
+bench: compare/join_phase/lin_cursor_open — measuring 8 samples
+bench: compare/join_phase/lin_cursor_scan_project — validating and calibrating
+bench: compare/join_phase/lin_cursor_scan_project — measuring 8 samples
+bench: compare/join_phase/lin_cursor_scan_projected_row — validating and calibrating
+bench: compare/join_phase/lin_cursor_scan_projected_row — measuring 8 samples
+bench: compare/join_inner/sqlite — validating and calibrating
+bench: compare/join_inner/sqlite — measuring 8 samples
+bench: compare/join_inner/duckdb — validating and calibrating
+bench: compare/join_inner/duckdb — measuring 8 samples
+bench: compare/join_filter/lin — validating and calibrating
+bench: compare/join_filter/lin — measuring 8 samples
+bench: compare/join_filter/lin_cursor — validating and calibrating
+bench: compare/join_filter/lin_cursor — measuring 8 samples
+bench: compare/join_filter/sqlite — validating and calibrating
+bench: compare/join_filter/sqlite — measuring 8 samples
+bench: compare/join_filter/duckdb — validating and calibrating
+bench: compare/join_filter/duckdb — measuring 8 samples
+bench: compare/cold_join_inner/lin — validating and calibrating
+bench: compare/cold_join_inner/lin — measuring 8 samples
+bench: compare/cold_join_inner/sqlite — validating and calibrating
+bench: compare/cold_join_inner/sqlite — measuring 8 samples
+bench: compare/cold_join_inner/duckdb — validating and calibrating
+bench: compare/cold_join_inner/duckdb — measuring 8 samples
+bench: compare/cold_join_filter/lin — validating and calibrating
+bench: compare/cold_join_filter/lin — measuring 8 samples
+bench: compare/cold_join_pushdown/lin — validating and calibrating
+bench: compare/cold_join_pushdown/lin — measuring 8 samples
+bench: compare/cold_join_filter/sqlite — validating and calibrating
+bench: compare/cold_join_filter/sqlite — measuring 8 samples
+bench: compare/cold_join_filter/duckdb — validating and calibrating
+bench: compare/cold_join_filter/duckdb — measuring 8 samples
+# bench 1796468605507083000-39103
+
+Status: Complete
+
+| Case | Metric | Median | Unit | Scope / statistic | Observations | Processes |
+|---|---|---:|---|---|---:|---:|
+| compare/join_inner/lin [candidate] | wall | 255322.8750 | ns | current thread wall clock; scheduler included / batch_total | 8 | 1 |
+| compare/join_pushdown/lin [candidate] | wall | 303162.7812 | ns | current thread wall clock; scheduler included / batch_total | 8 | 1 |
+| compare/join_pushdown_generic/lin [candidate] | wall | 19516.4414 | ns | current thread wall clock; scheduler included / batch_total | 8 | 1 |
+| compare/join_inner/lin_cursor [candidate] | wall | 348114.5000 | ns | current thread wall clock; scheduler included / batch_total | 8 | 1 |
+| compare/join_inner/lin_cursor_projected [candidate] | wall | 492411.6250 | ns | current thread wall clock; scheduler included / batch_total | 8 | 1 |
+| compare/join_phase/lin_cursor_open [candidate] | wall | 1131.7036 | ns | current thread wall clock; scheduler included / batch_total | 8 | 1 |
+| compare/join_phase/lin_cursor_scan_project [candidate] | wall | 1025687.5000 | ns | current thread wall clock; scheduler included / batch_total | 8 | 1 |
+| compare/join_phase/lin_cursor_scan_projected_row [candidate] | wall | 1441213.5000 | ns | current thread wall clock; scheduler included / batch_total | 8 | 1 |
+| compare/join_inner/sqlite [candidate] | wall | 7550438.0000 | ns | current thread wall clock; scheduler included / batch_total | 8 | 1 |
+| compare/join_inner/duckdb [candidate] | wall | 9231833.5000 | ns | current thread wall clock; scheduler included / batch_total | 8 | 1 |
+| compare/join_filter/lin [candidate] | wall | 593619.7500 | ns | current thread wall clock; scheduler included / batch_total | 8 | 1 |
+| compare/join_filter/lin_cursor [candidate] | wall | 784958.3125 | ns | current thread wall clock; scheduler included / batch_total | 8 | 1 |
+| compare/join_filter/sqlite [candidate] | wall | 10951000.0000 | ns | current thread wall clock; scheduler included / batch_total | 8 | 1 |
+| compare/join_filter/duckdb [candidate] | wall | 7517292.0000 | ns | current thread wall clock; scheduler included / batch_total | 8 | 1 |
+| compare/cold_join_inner/lin [candidate] | wall | 179708.2500 | ns | current thread wall clock; scheduler included / batch_total | 8 | 1 |
+| compare/cold_join_inner/sqlite [candidate] | wall | 9461833.5000 | ns | current thread wall clock; scheduler included / batch_total | 8 | 1 |
+| compare/cold_join_inner/duckdb [candidate] | wall | 6337666.5000 | ns | current thread wall clock; scheduler included / batch_total | 8 | 1 |
+| compare/cold_join_filter/lin [candidate] | wall | 148854.0000 | ns | current thread wall clock; scheduler included / batch_total | 8 | 1 |
+| compare/cold_join_pushdown/lin [candidate] | wall | 160054.6875 | ns | current thread wall clock; scheduler included / batch_total | 8 | 1 |
+| compare/cold_join_filter/sqlite [candidate] | wall | 4051083.5000 | ns | current thread wall clock; scheduler included / batch_total | 8 | 1 |
+| compare/cold_join_filter/duckdb [candidate] | wall | 3153625.0000 | ns | current thread wall clock; scheduler included / batch_total | 8 | 1 |
+
+# Useful work throughput
+
+| Case | Median batch throughput | Unit |
+|---|---:|---|
+| compare/join_inner/lin [candidate] | 39362413.0104 | rows/s |
+| compare/join_pushdown/lin [candidate] | 33872.2958 | rows/s |
+| compare/join_pushdown_generic/lin [candidate] | 524812.0669 | rows/s |
+| compare/join_inner/lin_cursor [candidate] | 28726181.8733 | rows/s |
+| compare/join_inner/lin_cursor_projected [candidate] | 20460745.0247 | rows/s |
+| compare/join_phase/lin_cursor_scan_project [candidate] | 9841826.7140 | rows/s |
+| compare/join_phase/lin_cursor_scan_projected_row [candidate] | 6956873.6339 | rows/s |
+| compare/join_inner/sqlite [candidate] | 1336291.8446 | rows/s |
+| compare/join_inner/duckdb [candidate] | 1089008.0597 | rows/s |
+| compare/join_filter/lin [candidate] | 8427605.3017 | rows/s |
+| compare/join_filter/lin_cursor [candidate] | 7067291.5226 | rows/s |
+| compare/join_filter/sqlite [candidate] | 519354.6090 | rows/s |
+| compare/join_filter/duckdb [candidate] | 665730.8663 | rows/s |
+| compare/cold_join_inner/lin [candidate] | 55675974.6585 | rows/s |
+| compare/cold_join_inner/sqlite [candidate] | 1068691.7675 | rows/s |
+| compare/cold_join_inner/duckdb [candidate] | 1580563.8686 | rows/s |
+| compare/cold_join_filter/lin [candidate] | 33590593.2799 | rows/s |
+| compare/cold_join_pushdown/lin [candidate] | 62583.8567 | rows/s |
+| compare/cold_join_filter/sqlite [candidate] | 1288442.4620 | rows/s |
+| compare/cold_join_filter/duckdb [candidate] | 1630374.6756 | rows/s |
+
+Derived from positive wall batches and declared units per operation; zero/unavailable durations omitted.
+
+Medians above summarize observations, not pooled operation-latency percentiles. Comparisons aggregate within each process first.
+
+- Raw batches are not independent process replications. Batch averages are not individual-operation latency. CPU frequency and background load are uncontrolled.
+
+- compare/join_phase/lin_cursor_scan_project: some samples below half the requested duration; iteration cap or workload drift may limit precision
+
+- compare/cold_join_inner/lin: some samples below half the requested duration; iteration cap or workload drift may limit precision
+
+- compare/cold_join_filter/lin: some samples below half the requested duration; iteration cap or workload drift may limit precision
+

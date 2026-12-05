@@ -1,0 +1,25 @@
+case                                         role           pushdown ns  no-pushdown ns   gain %  rounds on<off
+---------------------------------------------------------------------------------------------------------------
+compare/cold_join_pushdown/lin               target             26021.0         35057.2    +25.8         9/12  ratio x1.35
+compare/cold_join_filter/duckdb              control          1389812.5       1702583.5    +18.4         6/12
+compare/cold_join_filter/sqlite              control          2245396.0       2377562.5     +5.6         8/12
+compare/cold_join_inner/duckdb               control          3126083.0       2876646.0     -8.7         1/12
+compare/cold_join_inner/sqlite               control          8023312.0       8903978.5     +9.9         9/12
+compare/join_filter/duckdb                   control          1450104.0       2114937.5    +31.4         7/12
+compare/join_filter/sqlite                   control          2056666.5       1716312.0    -19.8         4/12
+compare/join_inner/duckdb                    control          2718938.0       3001854.5     +9.4         7/12
+compare/join_inner/sqlite                    control          8044145.5      10416062.5    +22.8         5/12
+compare/cold_join_filter/lin                 lin-aa            125765.6        114166.5    -10.2         6/12
+compare/cold_join_inner/lin                  lin-aa            155135.2        158794.2     +2.3         5/12
+compare/join_filter/lin                      lin-untouched      86771.0         95705.7     +9.3         7/12
+compare/join_filter/lin_cursor               lin-untouched     165770.5        162729.0     -1.9         6/12
+compare/join_inner/lin                       lin-untouched     170349.0        168114.5     -1.3         5/12
+compare/join_inner/lin_cursor                lin-untouched     313333.5        315354.0     +0.6         5/12
+compare/join_inner/lin_cursor_projected      lin-untouched     298896.0        308687.5     +3.2         8/12
+compare/join_phase/lin_cursor_open           lin-untouched        585.3           574.2     -1.9         7/12
+compare/join_phase/lin_cursor_scan_project   lin-untouched     354812.5        383771.0     +7.5         6/12
+compare/join_phase/lin_cursor_scan_projected_row lin-untouched     407760.5        411604.5     +0.9         8/12
+compare/join_pushdown/lin                    lin-aa              2587.9          2776.0     +6.8         5/12
+compare/join_pushdown_generic/lin            lin-aa              1683.6          1699.2     +0.9         8/12
+
+control gain range over the same rounds: -19.8% .. +31.4%  (a lin delta must clear this band)

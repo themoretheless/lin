@@ -5,10 +5,17 @@
 ### Added
 - Model Context Protocol (`2025-11-25` / `2025-06-18`), **Code Mode** (`lin_code_search` + `lin_code_execute`), and **OpenCLI** (`1.0.0-alpha.16`) stack (`lin::mcp`, CLI `mcp`, `opencli`/`spec`, `tools`, `call`, `rpc`, `codemode`/`exec`, `.mcp.json`, and `integrations/opencli/`):
   - Dual transport: bounded `stdio` JSON-RPC 2.0 (including `1..=64` batch requests, progress notifications, cancellation, cursor pagination) and loopback-only `Streamable HTTP` + SSE (`127.0.0.1:<port>`, `Mcp-Session-Id`, `Origin` validation, `Last-Event-ID` replay, LRU idle-session eviction).
-  - 27 typed backend tools across `query`, `dml`, `search`, `schema`, `inspect`, and `ops`, plus `lin://language`, `lin://catalog`, `lin://stats`, `lin://health`, and `lin://collections/{name}` resource templates, prompts, and completions.
-  - Code Mode (`--codemode` / `LIN_MCP_CODEMODE=1`): progressive 2-meta-tool discovery with TypeScript `.d.ts` and LinQL/Pipeline SDK synthesis, bounded LRU `SessionStash`, `read_only` and call/timeout budgets, and triple execution — isolated `node:vm` async TypeScript/JavaScript (`node:module.stripTypeScriptTypes`), zero-subprocess in-process `linql`, and zero-subprocess JSON `pipeline` (`steps`, `$var`, `${var.field}`, `if`/`for_each`/`assert`/`op`).
+  - 31 typed backend tools across `query`, `dml`, `search`, `schema`, `inspect`, and `ops` (including `lin_upsert_property_edge`, `lin_graph_rag`, `lin_graph_algo`, and `lin_pitr_time_travel`), plus `lin://language`, `lin://catalog`, `lin://stats`, `lin://health`, and `lin://collections/{name}` resource templates, prompts, and completions.
+  - Code Mode (`--codemode` / `LIN_MCP_CODEMODE=1`): progressive 2-meta-tool discovery with TypeScript `.d.ts` and LinQL/Pipeline SDK synthesis, warm reusable `node:vm` worker pool with Node `--permission` sandboxing and `vm.Script` timeout enforcement, `Arc<Value>` zero-reparse `SessionStash`, bare LinQL auto-detection, and zero-subprocess JSON `pipeline` (`steps`, `$var`, `${var.field}`, `if`/`for_each`/`assert`/`op`).
   - OpenCLI `1.0.0-alpha.16` manifest generation and drift check (`lin opencli -o integrations/opencli/opencli.json` / `--check`), direct tool calls (`lin call` with `--set` dot-paths and `@file` / `@json:` / `@base64:`), domain RPC (`lin rpc <domain> <tool>`), and `@jackwener/opencli` TypeScript adapters in `integrations/opencli/clis/lin/`.
-- Copy-on-Write CSR/CSC graph engine (`CsrGraph`, `EdgeList`, `GraphAdjIndex`) and zero-copy memory-mapped cold graph segments (`DiskGraphSegment`, `LGRF\x01` + Castagnoli `LCRC` CRC32C trailer, `Db::{csr_graph, bidirectional_shortest_path, spill_graph_to_cold, attach_cold_graph, promote_cold_graph}`): `Db::reader()`, `MemBackup`, and `GraphSnapshotCursor` share graph state in `O(1)`, and `hop`, `graph`, `match`, BFS, and Dijkstra run over dense `u32` vertex IDs and bitsets across both hot CSR and `mmap` cold segments.
+- Graph Engine 2.0 (Waves 1–5):
+  - Copy-on-Write CSR/CSC graph engine (`CsrGraph`, `EdgeList`, `GraphAdjIndex`) and zero-copy memory-mapped cold graph segments (`DiskGraphSegment`, `LGRF\x01` + Castagnoli `LCRC` CRC32C trailer, `Db::{csr_graph, bidirectional_shortest_path, spill_graph_to_cold, attach_cold_graph, promote_cold_graph}`).
+  - Typed property relations (`rel cites: docs -> docs { weight: f64, note: text }`, `rel links: any -> any`) and atomic property-edge DML (`append edge`/`append edges` with `{ ... }`, `update edge`, `delete edge`, `upsert_property_edge`).
+  - PipeQL 2.0 graph operators & planner: arbitrary traversal depths up to `1024` (`*`, `*1..N`, `depth=N`), `optional match`, `not match`, relation alternation `-(a|b)->`, undirected `-rel-`, inline edge & target node `where` predicates, sorted-CSR WCOJ triangle cycle intersection (`match a -r-> b -r-> c -r-> a`), `shortest_path`, `graph_algo` (`pagerank`, `connected_components`, `wcoj_triangles`), and trimodal `graph_rag` (`BM25F/WAND + HNSW + PPR`).
+  - Vectorized `RecordBatch` `Column::Dict` CSR graph output (`Db::run_batch`), `wgpu` WGSL resident CSR frontier-BFS & SpMV PageRank (`GpuResidentCsr`), and multi-shard distributed frontier exchange in `ShardedCluster`.
+- FTS & WAL 2.0 (Waves 1–5):
+  - Redundant self-healing WAL (`LIN\x07` rolling hash chain + dual `CRC32C`/`XXH32`, `RS(K, 2)` GF(256) FEC parity stripes `log.fec`, sealed `head.bak`, synchronous Dual-WAL mirroring), segmented PITR archive (`wal_archive/seg-*.wal` + `O(log N)` `seg.idx`, `Db::open_at_gen`, `Db::clone_at_gen`), pure-Rust RFC 8439 ChaCha20-Poly1305 AEAD WAL & snapshot encryption (`LIN\x08` + `0x05 LENC`, `WalEncryptionConfig`, live key rotation `Db::rotate_wal_key`), and synchronous `M-of-N` quorum replication (`ReplicationQuorum`, `ShipWalHub::wait_for_quorum`, `ack_durable_gen`, `pull_apply_and_ack`, `ServerConfig::replication_quorum`).
+  - `FtsEngineV3` (`LFTS` v3) with field-weighted `BM25F`, `128`-doc Block-Max WAND pruning, delta-compressed positional phrase & `NEAR/k` proximity search, `O(log V)` prefix & 24-bit trigram pruning, cold `mmap` `.seg` + `.seg.bak` per-block failover & `scrub_and_heal_fts_segment`, FTS Query DSL 2.0 (`+must`, `-must_not`, `"phrase"~slop`, `field:term`, `search bm25`), `highlight_snippet`, SIMD/NEON `StreamVByte` delta codecs (`streamvbyte_encode_u32` / `streamvbyte_decode_deltas`), and tiered `LsmFtsIndex` non-blocking segment compaction.
 - Per-token server roles (`admin`, `read-only`, `replica`) for the TCP server: `ServerConfig::token_roles` maps extra auth tokens to a role, enforced per connection through the session capability policy — including the zero-parse execute fast path — and at the opcode level (`insert_batch` is admin-only, `pull_sync` is admin/replica). A base policy from `LinServer::start_with_policy` is intersected with the role policy, so the operator setting always wins. The CLI accepts repeatable `--role-token ROLE=TOKEN`; conflicting or duplicate tokens fail server startup. The wire protocol is unchanged.
 
 ### Fixed
@@ -23,6 +30,18 @@
 - Opening a database replayed the log through a 128 KiB read buffer; the replay and export buffers are now 1 MiB, cutting read calls on large logs.
 - An `update` on a collection with extended validation (constraints or schema rules) patched every matched row twice — once for the checks and again for the write, re-running the row clone and any re-embedding. The patched rows are now validated once and then applied as built; a failing check aborts before any row is written.
 - Generated row ids (`id-N`) are now built in a single pre-sized allocation instead of a `format!` round.
+- Security, durability, and engine audit hardening (`G-01`..`G-06`, `G-11`..`G-13`): `native_disk` schema migrations now promote untouched tables before dropping old segments and fail closed on corrupt `edges.seg`; deferred `docs` deletes invalidate cached `FtsEngineV3` postings immediately; cold `search bm25` and FTS v3 DSL queries evaluate ranked `BM25F` without hydrating tables; `CacheNode::meet` enforces peer-address SSRF guards; `open_from_object_store_with_snapshot` verifies `tombstones_crc`; `DiskEngine::export_portable_backup_file` preserves `catalog_collections` and `constraints`; `CapabilityPolicy::intersect` rejects traversal components; `Transaction` point-DML fast-paths honor declared constraints; `PointGraphPlan` honors trailing projections; Streamable HTTP MCP enforces loopback `Host` anti-DNS-rebinding, CSPRNG session IDs, and bounded SSE queues; and `airbug` dependencies are pinned to an immutable commit SHA.
+
+### Performance
+
+- Counting a multi-value `IN`, or an `OR` over the same indexed field, no longer materializes every
+  matching position just to take its length: when each branch is a full-key equality against one
+  index, the union count is the sum of the posting-list cardinalities (exact, because a row yields
+  exactly one index key). A four-value `IN` over a 100k-row low-cardinality column went from slower
+  than a plain scan (x0.55) to x59 faster, measured per operation over nine rounds; bitmap-backed
+  equality counts reach x147 because a whole bitmap costs one counter read. Cross-branch overlaps and
+  range branches keep the previous deduplicating seek. See
+  `benches/results/2026-12-05-bitmap-index-effect/report.md`.
 
 ## [1.0.0] — 2026-11-30
 
@@ -111,6 +130,8 @@
 
 ### Changed
 - `lin::Row` is a slotted row (`src/store/row.rs`) instead of `BTreeMap<String, Cell>`. The map-like API is kept; code using `BTreeMap`-specific calls needs adjusting. New: `Row::from_parts`, `Row::from_sorted`, `Row::shape_of`, `store::row::FieldSlot`.
+- On the TCP server, a workload group selected for a connection takes precedence over a per-request group. Custom wire clients that need a different group must select it when establishing the connection rather than relying on a request-level override.
+- The default `CapabilityPolicy` now rejects `Sandboxed` as well as `Untrusted` extensions. A trusted host must explicitly set `deny_unsafe_ops = false` to enable sandboxed extensions; read-only policies still reject them.
 
 ## [0.5.0] — 2026-11-11
 

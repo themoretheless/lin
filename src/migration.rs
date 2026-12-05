@@ -1325,7 +1325,7 @@ pub fn apply_migration(
     }
 
     let saved_catalog = db.catalog.clone();
-    let saved_store = db.store.mem_backup_pin();
+    let saved_store = db.store.try_mem_backup_pin()?;
 
     let total_steps = plan.len();
     let mut rows_migrated = 0usize;
@@ -1362,6 +1362,9 @@ pub fn apply_migration(
                         rebuilt_fts.insert(collection.clone());
                     }
                     if !matches!(default, Cell::Null) {
+                        if db.store.is_disk_backed(collection) {
+                            db.store.try_promote_disk_col(collection)?;
+                        }
                         let rows = db.store.collection_mut(collection);
                         for r in rows.iter_mut() {
                             r.insert(field.as_str(), default.clone());
@@ -1444,6 +1447,9 @@ pub fn apply_migration(
                         .unwrap();
                     if removed.fts {
                         rebuilt_fts.insert(collection.clone());
+                    }
+                    if db.store.is_disk_backed(collection) {
+                        db.store.try_promote_disk_col(collection)?;
                     }
                     let rows = db.store.collection_mut(collection);
                     for r in rows.iter_mut() {
@@ -1532,6 +1538,9 @@ pub fn apply_migration(
                         }
                     }
                     rename_field_in_constraints(&mut db.catalog.constraints, collection, from, to);
+                    if db.store.is_disk_backed(collection) {
+                        db.store.try_promote_disk_col(collection)?;
+                    }
                     let rows = db.store.collection_mut(collection);
                     for r in rows.iter_mut() {
                         if let Some(val) = r.remove(from) {
@@ -1628,6 +1637,9 @@ pub fn apply_migration(
                         if ix.fields.iter().any(|f| f == field) {
                             rebuilt_indexes.insert(ix.label());
                         }
+                    }
+                    if db.store.is_disk_backed(collection) {
+                        db.store.try_promote_disk_col(collection)?;
                     }
                     let rows = db.store.collection_mut(collection);
                     for (row_idx, r) in rows.iter_mut().enumerate() {

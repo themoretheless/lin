@@ -190,6 +190,37 @@ weak, improve isolation/protocol or target a larger measured effect before
 retaining a production optimization.
 
 
+## Ceiling probes: reachability before arming
+
+A mutation A/B (disable a path, compare two prebuilt binaries) measures nothing when the scored case
+cannot reach the mutated site. Two rounds of the join-pushdown ceiling were A/A for exactly this
+reason: the first fixture set filtered on an unindexed column, so the picker returned `None` in both
+arms; the disk case streamed a flat equality through a path that never calls the gated seek. Both
+looked like valid tables of numbers until the code was read.
+
+Before building arms, write the dispatch trace from each fixture to each gated call site
+(function → guard → callee) into the round's pre-registration. A case whose reach is unproven is
+registered as a control, never as a target. Where the trace is ambiguous, settle it with a counter or
+an assertion rather than with a timing delta. This costs minutes of reading; the alternative costs two
+long release builds and a round that measures the host.
+
+Arm identity rests on hashes, not timestamps: record each arm's binary hash next to the source hashes
+at build time, echo that manifest into every round log, and select the build artifact by build time —
+a stale `target/` cache can otherwise hand back a binary from an earlier day. An mtime comparison
+between an arm and an engine source is invalid after a copy-restore, because restoring the pristine
+file makes it newer than the arm built from the patched version.
+
+Prove the effect, not the time: assert the operation still produces the same visible result in both
+arms (row counts and projected content), keep an engine-side A/A leak check in the same logs, and
+report the concurrent peer band so the delta is read against drift. Under foreign load, absolute
+nanoseconds are not comparable to any other run; only the paired ratio against that round's own
+control band is. A delta that lands inside the band is recorded as undetermined, not as a null result.
+
+See the [ceiling round report](../benches/results/2026-12-05-join-pushdown-ceiling/report.md) and its
+[pre-registration](../benches/results/2026-12-05-join-pushdown-ceiling/preregistration.md), which carry
+the failed block design, the two A/A rounds, and the corrections to the report's own line citations.
+
+
 ## Microsoft peer execution environments
 
 Kusto Emulator is for functional development/testing, not this performance

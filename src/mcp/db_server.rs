@@ -92,15 +92,11 @@ impl LinMcpServer {
                 if opts.follower {
                     return Err(crate::Error::runtime("--follower requires --data <dir>"));
                 }
-                let mut mem = if opts.empty {
+                if opts.empty {
                     Db::empty()
                 } else {
                     Db::fixture()
-                };
-                if opts.read_only {
-                    mem = Db::builder().read_only(true).build().unwrap_or(mem);
                 }
-                mem
             }
         };
 
@@ -123,7 +119,10 @@ impl LinMcpServer {
 
     #[must_use]
     pub fn from_db(db: Db) -> Self {
-        Self::from_db_inner(db, None, false, false, false, None)
+        let ro = db.read_only || db.follower;
+        let fol = db.follower;
+        let data_dir = db.store.data_dir.clone();
+        Self::from_db_inner(db, data_dir, false, fol, ro, None)
     }
 
     #[must_use]
@@ -236,9 +235,12 @@ impl LinMcpServer {
             "lin_execute" => self.tool_execute(ctx, args),
             "lin_transaction" => self.tool_transaction(ctx, args),
             "lin_insert_rows" => self.tool_insert_rows(ctx, args),
+            "lin_upsert_property_edge" => self.tool_upsert_property_edge(ctx, args),
             "lin_search" => self.tool_search(args),
             "lin_graph_hop" => self.tool_graph_hop(args),
             "lin_graph_edges" => self.tool_graph_edges(args),
+            "lin_graph_rag" => self.tool_graph_rag(args),
+            "lin_graph_algo" => self.tool_graph_algo(args),
             "lin_catalog" => self.tool_catalog(),
             "lin_collections" => self.tool_collections(),
             "lin_collection_info" => self.tool_collection_info(args),
@@ -255,6 +257,7 @@ impl LinMcpServer {
             "lin_export_rows" => self.tool_export_rows(args),
             "lin_cold_cluster" => self.tool_cold_cluster(args),
             "lin_cold_compact" => self.tool_cold_compact(ctx, args),
+            "lin_pitr_time_travel" => self.tool_pitr_time_travel(args),
             other => Err(format!("Unknown tool: {other}")),
         }
     }
@@ -292,7 +295,21 @@ impl LinMcpServer {
                     .map_err(format_lin_err)?
             };
             let plan_text = if want_explain {
-                Some(db.explain_as(query, None).map_err(format_lin_err)?)
+                let mut stmts = crate::parse::parse_program_with_limits(
+                    query,
+                    db.quotas.max_query_bytes,
+                    db.quotas.max_ast_depth,
+                )
+                .map_err(format_lin_err)?;
+                for s in &mut stmts {
+                    if let crate::ast::Stmt::Query(q) = s
+                        && q.explain == Some(crate::ast::ExplainKind::Run)
+                    {
+                        q.explain = Some(crate::ast::ExplainKind::Tree);
+                    }
+                }
+                let rdb = db.reader();
+                Some(rdb.explain_stmts(stmts, None, None).map_err(format_lin_err)?)
             } else {
                 None
             };
@@ -322,7 +339,23 @@ impl LinMcpServer {
                         .to_owned(),
                 );
             }
-            let plan = rdb.explain_as(query, fmt).map_err(format_lin_err)?;
+            let mut stmts = crate::parse::parse_program_with_limits(
+                query,
+                db.quotas.max_query_bytes,
+                db.quotas.max_ast_depth,
+            )
+            .map_err(format_lin_err)?;
+            for s in &mut stmts {
+                if let crate::ast::Stmt::Query(q) = s
+                    && q.explain == Some(crate::ast::ExplainKind::Run)
+                {
+                    return Err(
+                        "`lin_explain` compiles and formats static plans only; `explain run` is forbidden (use `lin_query` with `explain: true`)"
+                            .to_owned(),
+                    );
+                }
+            }
+            let plan = rdb.explain_stmts(stmts, fmt, None).map_err(format_lin_err)?;
             Ok(json!({
                 "format": fmt_str,
                 "plan": plan,
@@ -625,9 +658,9 @@ impl LinMcpServer {
         validate_ident(collection, "collection")?;
         let query = req_str(args, "query")?;
         let mode = opt_str(args, "mode")?.unwrap_or("hybrid");
-        if !matches!(mode, "hybrid" | "lex" | "vec") {
+        if !matches!(mode, "hybrid" | "lex" | "bm25" | "vec") {
             return Err(format!(
-                "invalid search `mode` `{mode}` (expected hybrid|lex|vec)"
+                "invalid search `mode` `{mode}` (expected hybrid|lex|bm25|vec)"
             ));
         }
         let limit = opt_usize(args, "limit", 10, 1, 500)?;
@@ -638,11 +671,13 @@ impl LinMcpServer {
         if let Some(pred) = filter
             && !pred.trim().is_empty()
         {
+            validate_single_filter_pred(pred.trim())?;
             linql.push_str(" | ");
             linql.push_str(pred.trim());
         }
         let mode_kw = match mode {
             "lex" => "search lex ",
+            "bm25" => "search bm25 ",
             "vec" => "search vec ",
             _ => "search ",
         };
@@ -692,6 +727,7 @@ impl LinMcpServer {
         } else if let Some(pred) = filter
             && !pred.trim().is_empty()
         {
+            validate_single_filter_pred(pred.trim())?;
             linql.push_str(" | ");
             linql.push_str(pred.trim());
         }
@@ -1327,6 +1363,255 @@ impl LinMcpServer {
         ctx.notify_resource_updated(STATS_RESOURCE_URI);
         Ok(out)
     }
+
+    fn tool_upsert_property_edge(
+        &self,
+        ctx: &RequestContext,
+        args: &Map<String, Value>,
+    ) -> Result<Value, String> {
+        self.ensure_writable("lin_upsert_property_edge")?;
+        let rel = req_str(args, "rel")?;
+        validate_ident(rel, "rel")?;
+        let from = req_str(args, "from")?;
+        let to = req_str(args, "to")?;
+        let weight = match args.get("weight") {
+            None | Some(Value::Null) => 1.0,
+            Some(Value::Number(n)) => n
+                .as_f64()
+                .ok_or_else(|| "`weight` must be a finite number".to_owned())?,
+            Some(_) => return Err("`weight` must be a number".to_owned()),
+        };
+        let props = match args.get("props") {
+            None | Some(Value::Null) => json!({}),
+            Some(v @ Value::Object(_)) => v.clone(),
+            Some(_) => return Err("`props` must be a JSON object".to_owned()),
+        };
+        let out = self.with_db(|db| {
+            db.upsert_property_edge(rel, from, to, weight, props.clone())
+                .map_err(format_lin_err)?;
+            Ok(json!({
+                "rel": rel,
+                "from": from,
+                "to": to,
+                "weight": weight,
+                "props": props,
+                "gen": db.r#gen(),
+            }))
+        })?;
+        ctx.notify_resource_updated(STATS_RESOURCE_URI);
+        Ok(out)
+    }
+
+    fn tool_graph_rag(&self, args: &Map<String, Value>) -> Result<Value, String> {
+        let collection = opt_str(args, "collection")?.unwrap_or("docs");
+        validate_ident(collection, "collection")?;
+        let query = req_str(args, "query")?;
+        let rel = opt_str(args, "rel")?.unwrap_or("wikilink");
+        validate_ident(rel, "rel")?;
+        let limit = opt_usize(args, "limit", 10, 1, 200)?;
+        self.with_db(|db| {
+            let hits = db
+                .graph_rag(
+                    collection,
+                    query,
+                    rel,
+                    &crate::graph_analytics::GraphRagConfig::default(),
+                    limit,
+                )
+                .map_err(format_lin_err)?;
+            let items: Vec<Value> = hits
+                .iter()
+                .map(|h| {
+                    json!({
+                        "key": h.key,
+                        "total_score": h.total_score,
+                        "bm25_score": h.bm25_score,
+                        "vec_score": h.vec_score,
+                        "graph_ppr_score": h.graph_ppr_score,
+                        "highlighted_snippet": h.highlighted_snippet,
+                        "row": row_to_json(&h.row),
+                    })
+                })
+                .collect();
+            Ok(json!({
+                "collection": collection,
+                "query": query,
+                "rel": rel,
+                "returned_hits": items.len(),
+                "hits": items,
+                "gen": db.r#gen(),
+            }))
+        })
+    }
+
+    fn tool_graph_algo(&self, args: &Map<String, Value>) -> Result<Value, String> {
+        let algo = req_str(args, "algorithm")?;
+        let collection = opt_str(args, "collection")?.unwrap_or("docs");
+        validate_ident(collection, "collection")?;
+        let rel = opt_str(args, "rel")?.unwrap_or("wikilink");
+        validate_ident(rel, "rel")?;
+        let limit = opt_usize(args, "limit", 25, 1, 1000)?;
+        self.with_db(|db| {
+            if algo != "shortest_property_path"
+                && collection != "docs"
+                && db.has_active_graph_rls(collection)
+            {
+                return Err(format!(
+                    "RLS on `{collection}` is not supported by `{algo}` analytics; run it on `docs` or use `shortest_property_path`"
+                ));
+            }
+            match algo {
+            "pagerank" => {
+                let ranked = db
+                    .pagerank(
+                        rel,
+                        crate::graph_analytics::PageRankConfig::default(),
+                        limit,
+                    )
+                    .map_err(format_lin_err)?;
+                let vertices: Vec<Value> = ranked
+                    .into_iter()
+                    .map(|rv| json!({ "vertex": rv.vertex.as_ref(), "score": rv.score }))
+                    .collect();
+                Ok(json!({ "algorithm": "pagerank", "rel": rel, "vertices": vertices }))
+            }
+            "ppr" => {
+                let seeds_vec = opt_str_list(args, "seeds")?.unwrap_or_default();
+                if seeds_vec.is_empty() {
+                    return Err("`ppr` requires non-empty `seeds` array".to_owned());
+                }
+                let seed_refs: Vec<(&str, f64)> =
+                    seeds_vec.iter().map(|s| (s.as_str(), 1.0)).collect();
+                let ranked = db
+                    .personalized_pagerank(
+                        rel,
+                        &seed_refs,
+                        crate::graph_analytics::PageRankConfig::default(),
+                        limit,
+                    )
+                    .map_err(format_lin_err)?;
+                let vertices: Vec<Value> = ranked
+                    .into_iter()
+                    .map(|rv| json!({ "vertex": rv.vertex.as_ref(), "score": rv.score }))
+                    .collect();
+                Ok(json!({ "algorithm": "ppr", "rel": rel, "vertices": vertices }))
+            }
+            "connected_components" => {
+                let rep = db.connected_components(rel).map_err(format_lin_err)?;
+                let assignments: Vec<Value> = rep
+                    .assignments
+                    .into_iter()
+                    .take(limit)
+                    .map(|(v, c)| json!({ "vertex": v.as_ref(), "component": c }))
+                    .collect();
+                Ok(json!({
+                    "algorithm": "connected_components",
+                    "rel": rel,
+                    "num_vertices": rep.num_vertices,
+                    "num_components": rep.num_components,
+                    "largest_component_size": rep.largest_component_size,
+                    "assignments": assignments,
+                }))
+            }
+            "wcoj_triangles" => {
+                let tris = db
+                    .wcoj_triangles(rel, rel, rel, Some(limit))
+                    .map_err(format_lin_err)?;
+                let out_tris: Vec<Value> = tris
+                    .into_iter()
+                    .map(|(a, b, c)| json!([a.as_ref(), b.as_ref(), c.as_ref()]))
+                    .collect();
+                Ok(json!({
+                    "algorithm": "wcoj_triangles",
+                    "rel": rel,
+                    "count": db.wcoj_triangle_count(rel, rel, rel),
+                    "triangles": out_tris,
+                }))
+            }
+            "shortest_property_path" => {
+                let start = req_str(args, "start")?;
+                let goal = req_str(args, "goal")?;
+                let path = db
+                    .shortest_property_path(
+                        collection,
+                        rel,
+                        start,
+                        goal,
+                        crate::exec::graph_ops::GraphPathBudget::default(),
+                    )
+                    .map_err(format_lin_err)?;
+                Ok(json!({
+                    "algorithm": "shortest_property_path",
+                    "found": path.is_some(),
+                    "path": path,
+                }))
+            }
+            other => Err(format!(
+                "unsupported `algorithm` `{other}` (expected pagerank|ppr|connected_components|wcoj_triangles|shortest_property_path)"
+            )),
+            }
+        })
+    }
+
+    fn tool_pitr_time_travel(&self, args: &Map<String, Value>) -> Result<Value, String> {
+        let action = req_str(args, "action")?;
+        match action {
+            "verify_chain" => self.with_db(|db| {
+                let rep = db.verify_wal_chain().map_err(format_lin_err)?;
+                serde_json::to_value(rep).map_err(|e| e.to_string())
+            }),
+            "query_at_gen" => {
+                let Some(dir) = self.data_dir.clone() else {
+                    return Err("`query_at_gen` requires a durable `--data` directory".to_owned());
+                };
+                let target_gen = args
+                    .get("target_gen")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| "`query_at_gen` requires integer `target_gen`".to_owned())?;
+                let query = req_str(args, "query")?;
+                let limit = opt_usize(args, "limit", 200, 1, 5000)?;
+                let base_policy = self.with_db(|db| Ok(db.capability_policy().cloned()))?;
+                let mut hist_db = Db::open_at_gen(&dir, target_gen).map_err(format_lin_err)?;
+                hist_db.set_capability_policy(base_policy);
+                let rdb = hist_db.reader();
+                let prep = rdb.prepare(query).map_err(format_lin_err)?;
+                if !prep.schema_info(&hist_db).is_read_only {
+                    return Err("`query_at_gen` accepts read-only LinQL queries only".to_owned());
+                }
+                let handle = prep.run_read(&rdb).map_err(format_lin_err)?;
+                let mut out = handle_to_json(&handle, limit, None);
+                if let Some(obj) = out.as_object_mut() {
+                    obj.insert("target_gen".to_owned(), Value::from(target_gen));
+                }
+                Ok(out)
+            }
+            "clone_at_gen" => {
+                self.ensure_writable("lin_pitr_time_travel")?;
+                let Some(dir) = self.data_dir.clone() else {
+                    return Err("`clone_at_gen` requires a durable `--data` directory".to_owned());
+                };
+                let target_gen = args
+                    .get("target_gen")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| "`clone_at_gen` requires integer `target_gen`".to_owned())?;
+                let dst_raw = req_str(args, "dst_dir")?;
+                let safe_dst = self.with_db(|db| self.validate_mcp_file_path(db, dst_raw))?;
+                let mut cloned =
+                    Db::clone_at_gen(&dir, &safe_dst, target_gen).map_err(format_lin_err)?;
+                let cloned_gen = cloned.r#gen();
+                cloned.close().map_err(format_lin_err)?;
+                Ok(json!({
+                    "cloned": true,
+                    "target_gen": target_gen,
+                    "gen": cloned_gen,
+                    "dst_dir": safe_dst.display().to_string(),
+                }))
+            }
+            other => Err(format!(
+                "unsupported `action` `{other}` (expected verify_chain|query_at_gen|clone_at_gen)"
+            )),
+        }
+    }
 }
 
 impl McpHandler for LinMcpServer {
@@ -1595,18 +1880,20 @@ orders | total > 50.0 | join users on user_id | { id, users.email, total } | sor
 orders | summarize { n: count(), revenue: sum(total) } by [ user_id ]
 ```
 
-## 2. Full-Text, Vector & Hybrid Search
+## 2. Full-Text (BM25F / WAND / FTS v3 DSL), Vector & Hybrid Search
 ```linql
 docs | search "wal shipping" | take 5
-docs | search lex "checkpoint" | { id, title } | take 10
+docs | search bm25 "title:wal +fsync -corrupt \"group commit\"~3" | { id, title } | take 10
+docs | search lex "checkpoint*" | { id, title } | take 10
 docs | search vec "distributed consensus" | take 5
 ```
 
-## 3. Graph Traversal (`hop` & `match`)
+## 3. Graph Traversal (`hop` & `match`) & GraphRAG
 ```linql
 docs | id == "doc-1" | hop wikilink depth=2 | { id, title }
 docs | id == "doc-1" | match <-wikilink- src | { src.id, src.title }
 ```
+For tri-modal GraphRAG (`BM25F + HNSW + Personalized PageRank`), `PageRank` / `WCOJ` triangles, Property Graph edges, and WAL v7 PITR time-travel, call `lin_graph_rag`, `lin_graph_algo`, `lin_upsert_property_edge`, and `lin_pitr_time_travel`.
 
 ## 4. Schema DDL & Mutations (`insert`, `update`, `delete`, `append`)
 ```linql
@@ -1718,6 +2005,29 @@ fn validate_field_ident(raw: &str) -> Result<(), String> {
         validate_ident(part, "field")?;
     }
     Ok(())
+}
+
+fn validate_single_filter_pred(pred_src: &str) -> Result<(), String> {
+    let probe = format!("docs | {pred_src}");
+    let stmts = crate::parse::parse_program(&probe)
+        .map_err(|e| format!("invalid `filter` predicate: {}", e.message))?;
+    if stmts.len() != 1 {
+        return Err("`filter` must be a single predicate expression (`;` is forbidden)".to_owned());
+    }
+    match &stmts[0] {
+        crate::ast::Stmt::Query(q)
+            if q.explain.is_none()
+                && !q.ignore_filter
+                && q.steps.len() == 1
+                && matches!(q.steps[0], crate::ast::Step::Filter(_)) =>
+        {
+            Ok(())
+        }
+        _ => Err(
+            "`filter` must be a single boolean predicate expression (pipe steps like `| union` or `| join` are forbidden)"
+                .to_owned(),
+        ),
+    }
 }
 
 fn quote_linql_str(s: &str) -> String {

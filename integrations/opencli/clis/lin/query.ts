@@ -12,8 +12,12 @@ export default defineOpenCliAdapter({
     { name: "limit", type: "int", default: 100, help: "Max rows to return" },
   ],
   func: async ({ args }) => {
+    const payload = JSON.stringify({
+      query: String(args.linql),
+      limit: Number(args.limit ?? 100),
+    });
     const res = await runLinJson<Record<string, any>>(
-      ["call", "lin_query", "--set", `query=${String(args.linql)}`, "--set", `limit=${Number(args.limit ?? 100)}`],
+      ["call", "lin_query", "--args", payload],
       args.data ? String(args.data) : undefined,
       Boolean(args.cold),
     );

@@ -1,0 +1,19 @@
+# Cases for the extended probe round (Amendment 3/5). Run with PREFIX=ext-.
+> targets:
+compare/join_pushdown/lin
+compare/join_pushdown_generic/lin
+compare/cold_join_pushdown/lin
+
+> controls (patch cannot reach them):
+compare/join_inner/sqlite
+compare/join_inner/duckdb
+compare/join_filter/sqlite
+compare/join_filter/duckdb
+compare/cold_join_inner/sqlite
+compare/cold_join_filter/sqlite
+
+> lin cases expected to stay in the band (predicate not indexable):
+compare/join_filter/lin
+compare/join_inner/lin
+compare/cold_join_inner/lin
+compare/cold_join_filter/lin

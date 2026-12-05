@@ -162,3 +162,86 @@ fn index_answers_match_scans_on_edge_case_keys() {
     }
     compare(&mut indexed, &mut plain, "after rollback");
 }
+
+fn seed_join(db: &mut Db, indexed: bool) {
+    // `users` and `orders` are built in (schema, FK and all), so they are only filled here.
+    db.run("col lines { id: text, oid: text, note: text }").unwrap();
+    db.run("fk lines.oid -> orders.id").unwrap();
+    if indexed {
+        db.run("index orders [user_id]").unwrap();
+        db.run("index lines [oid]").unwrap();
+    }
+    let mut users = String::from("insert users [");
+    for i in 0..40 {
+        if i > 0 {
+            users.push(',');
+        }
+        users.push_str(&format!(r#"{{ id: "u{i}", email: "e{i}@x" }}"#));
+    }
+    users.push(']');
+    db.run(&users).unwrap();
+    let mut orders = String::from("insert orders [");
+    for i in 0..320 {
+        if i > 0 {
+            orders.push(',');
+        }
+        orders.push_str(&format!(
+            r#"{{ id: "o{i}", user_id: "u{}", total: {:?} }}"#,
+            i % 40,
+            (i % 7) as f64 * 1.5
+        ));
+    }
+    orders.push(']');
+    db.run(&orders).unwrap();
+    let mut lines = String::from("insert lines [");
+    for i in 0..200 {
+        if i > 0 {
+            lines.push(',');
+        }
+        lines.push_str(&format!(r#"{{ id: "l{i}", oid: "o{}", note: "n{}" }}"#, i % 100, i % 5));
+    }
+    lines.push(']');
+    db.run(&lines).unwrap();
+}
+
+fn join_queries() -> Vec<String> {
+    [
+        r#"orders | user_id == "u3" | join users on user_id | { id, users.email, total } | take all"#,
+        r#"orders | user_id == "u39" | join users on user_id | { id, users.email } | take all"#,
+        r#"orders | user_id == "u-missing" | join users on user_id | { id, users.email } | take all"#,
+        r#"orders | user_id in ["u3", "u4", "u-none"] | join users on user_id | { id, users.email } | take all"#,
+        r#"orders | user_id == "u3" | join users on user_id | count"#,
+        r#"orders | user_id in ["u3", "u4"] | join users on user_id | count"#,
+        // Same shape on collections the specialized path does not know, so the general one runs.
+        r#"lines | oid == "o7" | join orders on oid | { id, orders.user_id } | take all"#,
+        r#"lines | oid in ["o7", "o8"] | join orders on oid | { id, orders.user_id } | take all"#,
+        r#"lines | oid == "o7" | join orders on oid | count"#,
+    ]
+    .map(String::from)
+    .to_vec()
+}
+
+#[test]
+fn join_index_sources_match_scan_fallback() {
+    let mut indexed = Db::empty();
+    let mut plain = Db::empty();
+    seed_join(&mut indexed, true);
+    seed_join(&mut plain, false);
+    for q in join_queries() {
+        assert_eq!(answer(&mut indexed, &q), answer(&mut plain, &q), "after load: {q}");
+    }
+
+    for w in [
+        r#"update orders[user_id == "u3"] cas each { user_id: "u4" }"#,
+        r#"delete orders[id == "o163"] cas each"#,
+        r#"insert orders { id: "o999", user_id: "u3", total: 4.5 }"#,
+        r#"update users[id == "u3"] cas each { email: "renamed@x" }"#,
+        r#"delete lines[oid == "o7"] cas each"#,
+    ] {
+        indexed.run(w).unwrap_or_else(|e| panic!("{w}: {e}"));
+        plain.run(w).unwrap_or_else(|e| panic!("{w}: {e}"));
+    }
+    for q in join_queries() {
+        assert_eq!(answer(&mut indexed, &q), answer(&mut plain, &q), "after writes: {q}");
+    }
+}

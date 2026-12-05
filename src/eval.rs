@@ -184,11 +184,15 @@ pub(crate) fn bind_stmt_params(
         }
     };
     let bind_query = |q: &Query| -> Query {
-        if !q
-            .steps
-            .iter()
-            .any(|step| matches!(step, Step::Filter(p) if pred_has_param(p)))
-        {
+        if !q.steps.iter().any(|step| match step {
+            Step::Filter(p) => pred_has_param(p),
+            Step::Match { hops, .. } => hops.iter().any(|h| {
+                h.edge_pred.as_ref().is_some_and(pred_has_param)
+                    || h.node_pred.as_ref().is_some_and(pred_has_param)
+            }),
+            Step::ShortestPath { goal, .. } => matches!(goal, Value::Param(_)),
+            _ => false,
+        }) {
             return q.clone();
         }
         Query {
@@ -200,6 +204,32 @@ pub(crate) fn bind_stmt_params(
                 .iter()
                 .map(|step| match step {
                     Step::Filter(p) => Step::Filter(bind_pred_params(p, params)),
+                    Step::Match { kind, start, hops } => Step::Match {
+                        kind: *kind,
+                        start: start.clone(),
+                        hops: hops
+                            .iter()
+                            .map(|h| {
+                                let mut nh = h.clone();
+                                nh.edge_pred =
+                                    h.edge_pred.as_ref().map(|p| bind_pred_params(p, params));
+                                nh.node_pred =
+                                    h.node_pred.as_ref().map(|p| bind_pred_params(p, params));
+                                nh
+                            })
+                            .collect(),
+                    },
+                    Step::ShortestPath {
+                        rel,
+                        goal,
+                        weighted,
+                        max_depth,
+                    } => Step::ShortestPath {
+                        rel: rel.clone(),
+                        goal: bind_val(goal),
+                        weighted: *weighted,
+                        max_depth: *max_depth,
+                    },
                     other => other.clone(),
                 })
                 .collect(),
@@ -229,6 +259,7 @@ pub(crate) fn bind_stmt_params(
                         EdgeTarget::Page(p) => EdgeTarget::Page(p.clone()),
                         EdgeTarget::Value(v) => EdgeTarget::Value(bind_val(v)),
                     },
+                    props: e.props.as_ref().map(|r| bind_record_params(r, params)),
                 })
                 .collect(),
         },
@@ -245,6 +276,7 @@ pub(crate) fn bind_stmt_params(
                     rel: e.rel.clone(),
                     from: bind_val(&e.from),
                     to: bind_val(&e.to),
+                    props: e.props.as_ref().map(|r| bind_record_params(r, params)),
                 })
                 .collect(),
         },
@@ -276,6 +308,17 @@ pub(crate) fn bind_stmt_params(
             rel: rel.clone(),
             from: bind_val(from),
             to: bind_val(to),
+        },
+        Stmt::UpdateEdge {
+            rel,
+            from,
+            to,
+            props,
+        } => Stmt::UpdateEdge {
+            rel: rel.clone(),
+            from: bind_val(from),
+            to: bind_val(to),
+            props: bind_record_params(props, params),
         },
         other => other.clone(),
     }
@@ -354,6 +397,30 @@ pub(crate) fn bind_stmt_ast_values(
                 .iter()
                 .map(|step| match step {
                     Step::Filter(p) => Step::Filter(bind_pred(p, params)),
+                    Step::Match { kind, start, hops } => Step::Match {
+                        kind: *kind,
+                        start: start.clone(),
+                        hops: hops
+                            .iter()
+                            .map(|h| {
+                                let mut nh = h.clone();
+                                nh.edge_pred = h.edge_pred.as_ref().map(|p| bind_pred(p, params));
+                                nh.node_pred = h.node_pred.as_ref().map(|p| bind_pred(p, params));
+                                nh
+                            })
+                            .collect(),
+                    },
+                    Step::ShortestPath {
+                        rel,
+                        goal,
+                        weighted,
+                        max_depth,
+                    } => Step::ShortestPath {
+                        rel: rel.clone(),
+                        goal: bind_val(goal, params),
+                        weighted: *weighted,
+                        max_depth: *max_depth,
+                    },
                     Step::Union(rhs) => Step::Union(bind_query(rhs, params)),
                     other => other.clone(),
                 })
@@ -385,6 +452,7 @@ pub(crate) fn bind_stmt_ast_values(
                         EdgeTarget::Page(p) => EdgeTarget::Page(p.clone()),
                         EdgeTarget::Value(v) => EdgeTarget::Value(bind_val(v, params)),
                     },
+                    props: e.props.as_ref().map(|r| bind_rec(r, params)),
                 })
                 .collect(),
         },
@@ -398,6 +466,7 @@ pub(crate) fn bind_stmt_ast_values(
                     rel: e.rel.clone(),
                     from: bind_val(&e.from, params),
                     to: bind_val(&e.to, params),
+                    props: e.props.as_ref().map(|r| bind_rec(r, params)),
                 })
                 .collect(),
         },
@@ -429,6 +498,17 @@ pub(crate) fn bind_stmt_ast_values(
             rel: rel.clone(),
             from: bind_val(from, params),
             to: bind_val(to, params),
+        },
+        Stmt::UpdateEdge {
+            rel,
+            from,
+            to,
+            props,
+        } => Stmt::UpdateEdge {
+            rel: rel.clone(),
+            from: bind_val(from, params),
+            to: bind_val(to, params),
+            props: bind_rec(props, params),
         },
         other => other.clone(),
     }

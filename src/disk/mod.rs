@@ -8083,6 +8083,10 @@ impl DiskEngine {
             }
         }
 
+        for (cname, csnap) in &self.manifest.catalog_collections {
+            extra_collections.insert(cname.clone(), csnap.clone());
+        }
+
         #[derive(Serialize)]
         struct PortableHeader<'a> {
             r#gen: u64,
@@ -8097,6 +8101,8 @@ impl DiskEngine {
             extra_filters: BTreeMap<String, String>,
             extra_owned: BTreeMap<String, Vec<(String, String)>>,
             cold_collections: &'a [String],
+            #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+            extra_constraints: &'a BTreeMap<String, crate::constraints::NamedConstraint>,
         }
 
         let tmp = dst_file.with_extension("lin.tmp");
@@ -8130,6 +8136,7 @@ impl DiskEngine {
                 extra_filters: BTreeMap::new(),
                 extra_owned: BTreeMap::new(),
                 cold_collections: &[],
+                extra_constraints: &self.manifest.constraints,
             };
             let header_bytes = rmp_serde::encode::to_vec_named(&header).map_err(io_err)?;
             writer
@@ -8228,7 +8235,7 @@ impl DiskEngine {
     ) -> Result<Self, Error> {
         let snap = if src_path.is_dir() {
             let mut db = crate::exec::Db::open_follower(src_path)?;
-            db.store.capture_snapshot_at(String::new(), 0)
+            db.store.try_capture_snapshot_at(String::new(), 0)?
         } else {
             crate::persist::read_backup(src_path)?
         };

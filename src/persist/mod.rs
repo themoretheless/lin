@@ -36,6 +36,7 @@ pub use spill::Spillable;
 mod types;
 mod wal;
 pub mod wal_archive;
+pub mod wal_crypto;
 pub mod wal_redundant;
 
 #[cfg(test)]
@@ -75,8 +76,15 @@ pub use snapshot::encode_snapshot_compressed;
 
 pub use types::{
     BACKUP_MAGIC, ColData, ColSnap, FENCE_NAME, HEAD_NAME, Head, IndexSnap, LOCK_NAME,
-    LOG_MAGIC_CHAINED, LOG_NAME, LogRecord, OpenConfig, OpenMemOpts, Pack, Persist, RelSnap,
-    SNAPSHOT_EVERY, SNAPSHOT_MAGIC, SNAPSHOT_NAME, Snapshot, SnapshotRef, SyncMode,
+    LOG_MAGIC_CHAINED, LOG_MAGIC_ENCRYPTED, LOG_NAME, LogRecord, OpenConfig, OpenMemOpts, Pack,
+    Persist, RelSnap, SNAPSHOT_EVERY, SNAPSHOT_MAGIC, SNAPSHOT_NAME, Snapshot, SnapshotRef,
+    SyncMode,
+};
+pub use wal_crypto::{
+    SNAPSHOT_ENCRYPTED_MAGIC, SNAPSHOT_ENCRYPTED_VERSION, WalEncryptionConfig, chacha20_block,
+    chacha20_poly1305_open, chacha20_poly1305_seal, encode_encrypted_wal_frame,
+    generate_aead_nonce_96, lookup_dir_wal_encryption, register_dir_wal_encryption,
+    rekey_wal_file_if_present, seal_snapshot_bytes, with_wal_encryption_scope,
 };
 pub use wal_archive::{
     ArchivedFrameEntry, WAL_ARCHIVE_BASE_SNAP, WAL_ARCHIVE_DIR, WAL_ARCHIVE_INDEX_NAME,

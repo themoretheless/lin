@@ -13,10 +13,11 @@ use crate::mcp::context::RequestContext;
 use crate::mcp::router::McpHandler;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read as _, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{
-    Arc,
+    Arc, Mutex, OnceLock,
+    atomic::{AtomicBool, Ordering},
     mpsc::{self, RecvTimeoutError},
 };
 use std::time::Duration;
@@ -24,6 +25,8 @@ use std::time::Duration;
 const POLL_QUANTUM_MS: u64 = 40;
 const MAX_SANDBOX_LINE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SANDBOX_TOTAL_STDOUT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CAPTURED_STDERR_BYTES: usize = 8192;
+const WARM_POOL_CAPACITY: usize = 2;
 
 const NODE_BOOTSTRAP_JS: &str = r"
 'use strict';
@@ -62,7 +65,7 @@ for (const proto of [
   } catch {}
 }
 
-let initHandled = false;
+let activeRun = false;
 let onReplyJson = null;
 
 function writeRawLine(str) {
@@ -183,13 +186,17 @@ async function runSandbox(init) {
     toolNames: Array.isArray(init.toolNames) ? init.toolNames : [],
   }));
 
-  const wrappedTs = `(async () => {\n${init.code}\n})()`;
-  const runnableJs = _stripTs
-    ? _stripTs(wrappedTs, { mode: 'strip' })
-    : wrappedTs;
+  const syncTimeoutMs = Math.max(50, Math.min(60000, Number(init.timeoutMs) || 15000));
+  const rawBody = _stripTs
+    ? _stripTs(`async function __lin_body__() {\n${init.code}\n}`, { mode: 'strip' })
+    : `async function __lin_body__() {\n${init.code}\n}`;
 
-  const script = new vm.Script(runnableJs, { filename: 'codemode_user_script.ts' });
-  const rawResult = await script.runInContext(ctx);
+  // The wrapper only gives the body an async return context; it is not a security boundary
+  // (user code still runs in `ctx`), so syntactic tricks around it grant nothing.
+  const guarded = `${rawBody};\n__lin_body__()`;
+
+  const script = new vm.Script(guarded, { filename: 'codemode_user_script.ts' });
+  const rawResult = await script.runInContext(ctx, { timeout: syncTimeoutMs });
   const normalized = rawResult === undefined ? null : _JSON_parse(_JSON_stringify(rawResult));
   writeFrame({ kind: 'done', ok: true, result: normalized });
 }
@@ -198,14 +205,22 @@ rl.on('line', (line) => {
   if (!line.trim()) return;
   let msg;
   try { msg = _JSON_parse(line); } catch { return; }
-  if (!initHandled && msg.kind === 'init') {
-    initHandled = true;
+  if (!activeRun && msg.kind === 'init') {
+    activeRun = true;
     runSandbox(msg).catch((err) => {
       const text = err && err.stack ? String(err.stack) : String(err);
       writeFrame({ kind: 'done', ok: false, error: text });
     }).finally(() => {
-      _setTimeout(() => _exit(0), 5);
+      onReplyJson = null;
+      activeRun = false;
+      if (msg.keepAlive === false) {
+        _setTimeout(() => _exit(0), 5);
+      }
     });
+    return;
+  }
+  if (msg.kind === 'shutdown') {
+    _exit(0);
     return;
   }
   if (msg.kind === 'reply' && typeof onReplyJson === 'function') {
@@ -255,6 +270,71 @@ struct ReplyFrame {
     error: Option<String>,
 }
 
+struct SandboxWorker {
+    _guard: ChildGuard,
+    stdin: ChildStdin,
+    rx: mpsc::Receiver<Result<String, String>>,
+    stderr_buf: Arc<Mutex<String>>,
+}
+
+static WARM_NODE_WORKERS: OnceLock<Mutex<Vec<SandboxWorker>>> = OnceLock::new();
+static NODE_SUPPORTS_PERMISSION: OnceLock<AtomicBool> = OnceLock::new();
+
+fn warm_pool() -> &'static Mutex<Vec<SandboxWorker>> {
+    WARM_NODE_WORKERS.get_or_init(|| Mutex::new(Vec::with_capacity(WARM_POOL_CAPACITY)))
+}
+
+fn node_supports_permission(node_bin: &str) -> bool {
+    let flag = NODE_SUPPORTS_PERMISSION.get_or_init(|| {
+        // The real spawn restores `PATH`; the probe must do the same or a PATH-installed
+        // node (`/opt/homebrew/bin`, nvm) is reported as "flag unsupported" and the sandbox
+        // silently runs without Node's permission model.
+        let mut cmd = Command::new(node_bin);
+        cmd.env_clear();
+        if let Ok(path) = std::env::var("PATH") {
+            cmd.env("PATH", path);
+        }
+        let ok = cmd
+            .args(["--permission", "-e", ""])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        AtomicBool::new(ok)
+    });
+    flag.load(Ordering::Relaxed)
+}
+
+fn acquire_worker() -> Result<SandboxWorker, String> {
+    if let Ok(mut pool) = warm_pool().lock() {
+        while let Some(mut w) = pool.pop() {
+            if w._guard.0.try_wait().ok().flatten().is_none() {
+                while w.rx.try_recv().is_ok() {}
+                if let Ok(mut sb) = w.stderr_buf.lock() {
+                    sb.clear();
+                }
+                return Ok(w);
+            }
+        }
+    }
+    spawn_node_sandbox()
+}
+
+fn release_worker(mut worker: SandboxWorker) {
+    if worker._guard.0.try_wait().ok().flatten().is_some() {
+        return;
+    }
+    if let Ok(mut pool) = warm_pool().lock()
+        && pool.len() < WARM_POOL_CAPACITY
+    {
+        pool.push(worker);
+        return;
+    }
+    let _ = writeln!(worker.stdin, r#"{{"kind":"shutdown"}}"#);
+    let _ = worker.stdin.flush();
+}
+
 pub(crate) fn execute_js_script<H: McpHandler>(
     handler: Arc<H>,
     stash: Arc<SessionStash>,
@@ -264,43 +344,66 @@ pub(crate) fn execute_js_script<H: McpHandler>(
     let tool_names: Vec<String> = handler.list_tools().into_iter().map(|t| t.name).collect();
     let mut tracker = ExecTracker::new(handler, stash, ctx.clone(), opts);
     tracker.check_alive()?;
-    let (mut child_guard, mut stdin, rx) = spawn_node_sandbox()?;
-    send_json_line(
-        &mut stdin,
+    let mut worker = acquire_worker()?;
+    if let Err(send_err) = send_json_line(
+        &mut worker.stdin,
         &json!({
             "kind": "init",
             "code": opts.code,
             "input": opts.input,
             "toolNames": tool_names,
+            "timeoutMs": opts.timeout_ms,
+            "keepAlive": true,
         }),
-    )?;
+    ) {
+        // Warm worker pipe closed concurrently; respawn once cleanly.
+        worker = spawn_node_sandbox()?;
+        send_json_line(
+            &mut worker.stdin,
+            &json!({
+                "kind": "init",
+                "code": opts.code,
+                "input": opts.input,
+                "toolNames": tool_names,
+                "timeoutMs": opts.timeout_ms,
+                "keepAlive": true,
+            }),
+        )
+        .map_err(|_| send_err)?;
+    }
 
-    let result_val = drive_rpc_loop(&mut tracker, &mut stdin, &rx)?;
-    drop(stdin);
-    let _ = child_guard.0.wait();
-    tracker.finish("typescript", result_val)
+    match drive_rpc_loop(&mut tracker, &mut worker.stdin, &worker.rx, &worker.stderr_buf) {
+        Ok(result_val) => {
+            release_worker(worker);
+            tracker.finish("typescript", result_val)
+        }
+        Err(err) => {
+            // Drop/kill tainted or timed-out worker without returning it to the warm pool.
+            drop(worker);
+            Err(err)
+        }
+    }
 }
 
-fn spawn_node_sandbox() -> Result<
-    (
-        ChildGuard,
-        ChildStdin,
-        mpsc::Receiver<Result<String, String>>,
-    ),
-    String,
-> {
+
+fn spawn_node_sandbox() -> Result<SandboxWorker, String> {
     let node_bin = std::env::var("LIN_NODE_BIN")
         .ok()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "node".to_owned());
+    let use_perm = node_supports_permission(&node_bin);
     let mut cmd = Command::new(&node_bin);
     cmd.env_clear();
     if let Ok(path) = std::env::var("PATH") {
         cmd.env("PATH", path);
     }
-    cmd.arg("--max-old-space-size=128")
-        .arg("--disallow-code-generation-from-strings")
-        .arg("-e")
+    cmd.arg("--no-warnings")
+        .arg("--max-old-space-size=128")
+        .arg("--disallow-code-generation-from-strings");
+    if use_perm {
+        cmd.arg("--permission");
+    }
+    cmd.arg("-e")
         .arg(NODE_BOOTSTRAP_JS)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -319,10 +422,23 @@ fn spawn_node_sandbox() -> Result<
         .stdout
         .take()
         .ok_or_else(|| "missing sandbox stdout pipe".to_owned())?;
+    let stderr_buf = Arc::new(Mutex::new(String::new()));
     if let Some(stderr) = child.stderr.take() {
+        let stderr_clone = Arc::clone(&stderr_buf);
         std::thread::spawn(move || {
-            let mut sink = std::io::sink();
-            let _ = std::io::copy(&mut BufReader::new(stderr), &mut sink);
+            let mut reader = BufReader::new(stderr);
+            let mut chunk = [0u8; 1024];
+            while let Ok(n) = reader.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                if let Ok(mut guard) = stderr_clone.lock()
+                    && guard.len() < MAX_CAPTURED_STDERR_BYTES
+                {
+                    let rem = MAX_CAPTURED_STDERR_BYTES - guard.len();
+                    guard.push_str(&String::from_utf8_lossy(&chunk[..n.min(rem)]));
+                }
+            }
         });
     }
     let (tx, rx) = mpsc::sync_channel(64);
@@ -356,7 +472,12 @@ fn spawn_node_sandbox() -> Result<
             }
         }
     });
-    Ok((ChildGuard(child), stdin, rx))
+    Ok(SandboxWorker {
+        _guard: ChildGuard(child),
+        stdin,
+        rx,
+        stderr_buf,
+    })
 }
 
 fn read_bounded_sandbox_line<R: BufRead>(
@@ -400,6 +521,7 @@ fn drive_rpc_loop<H: McpHandler>(
     tracker: &mut ExecTracker<H>,
     stdin: &mut ChildStdin,
     rx: &mpsc::Receiver<Result<String, String>>,
+    stderr_buf: &Arc<Mutex<String>>,
 ) -> Result<Value, String> {
     loop {
         let remaining = tracker.remaining_timeout()?;
@@ -409,10 +531,20 @@ fn drive_rpc_loop<H: McpHandler>(
             Ok(Err(err)) => return Err(err),
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => {
-                return Err(
-                    "Code Mode sandbox terminated unexpectedly before returning a result"
-                        .to_owned(),
-                );
+                let diag = stderr_buf
+                    .lock()
+                    .ok()
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty());
+                return Err(match diag {
+                    Some(msg) => format!(
+                        "Code Mode sandbox terminated unexpectedly before returning a result: {msg}"
+                    ),
+                    None => {
+                        "Code Mode sandbox terminated unexpectedly before returning a result"
+                            .to_owned()
+                    }
+                });
             }
         };
         if raw_line.trim().is_empty() {

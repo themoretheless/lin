@@ -3,8 +3,8 @@
 use std::marker::PhantomData;
 
 use crate::ast::{
-    AggFunc, AggSpec, CmpOp, Field, GroupKey, MatchHop, Pred, Query, SearchMode, Source, Step,
-    Stmt, Value,
+    AggFunc, AggSpec, CmpOp, Field, GraphAlgoOp, GroupKey, MatchHop, MatchKind, Pred, Query,
+    SearchMode, Source, Step, Stmt, Value,
 };
 use crate::cursor::QueryCursor;
 use crate::error::Error;
@@ -475,8 +475,61 @@ impl Queryable {
 
     pub fn match_path(mut self, path: MatchPath) -> Self {
         self.query.steps.push(Step::Match {
+            kind: path.kind,
             start: path.start,
             hops: path.hops,
+        });
+        self
+    }
+
+    pub fn optional_match(mut self, path: MatchPath) -> Self {
+        self.query.steps.push(Step::Match {
+            kind: MatchKind::Optional,
+            start: path.start,
+            hops: path.hops,
+        });
+        self
+    }
+
+    pub fn not_match(mut self, path: MatchPath) -> Self {
+        self.query.steps.push(Step::Match {
+            kind: MatchKind::Anti,
+            start: path.start,
+            hops: path.hops,
+        });
+        self
+    }
+
+    pub fn shortest_path(
+        mut self,
+        rel: impl Into<String>,
+        goal: impl Into<Value>,
+        weighted: bool,
+    ) -> Self {
+        self.query.steps.push(Step::ShortestPath {
+            rel: rel.into(),
+            goal: goal.into(),
+            weighted,
+            max_depth: None,
+        });
+        self
+    }
+
+    pub fn pagerank(mut self, rel: impl Into<String>) -> Self {
+        self.query
+            .steps
+            .push(Step::GraphAlgo(GraphAlgoOp::PageRank {
+                rel: rel.into(),
+                damping_bits: None,
+                iters: None,
+            }));
+        self
+    }
+
+    pub fn graph_rag(mut self, query: impl Into<String>, rel: Option<String>) -> Self {
+        self.query.steps.push(Step::GraphRag {
+            query: query.into(),
+            rel,
         });
         self
     }
@@ -974,6 +1027,7 @@ impl Queryable {
 /// Builder for [`Step::Match`] path patterns.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct MatchPath {
+    pub kind: MatchKind,
     pub start: Option<String>,
     pub hops: Vec<MatchHop>,
 }
@@ -981,6 +1035,16 @@ pub struct MatchPath {
 impl MatchPath {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn optional(mut self) -> Self {
+        self.kind = MatchKind::Optional;
+        self
+    }
+
+    pub fn anti(mut self) -> Self {
+        self.kind = MatchKind::Anti;
+        self
     }
 
     pub fn start(mut self, bind: impl Into<String>) -> Self {
@@ -999,11 +1063,15 @@ impl MatchPath {
     pub fn then_fwd(mut self, rel: impl Into<String>, bind: impl Into<String>) -> Self {
         self.hops.push(MatchHop {
             rel: rel.into(),
+            alt_rels: Vec::new(),
             bind: bind.into(),
             edge: None,
             reverse: false,
+            undirected: false,
             min_depth: 1,
             max_depth: 1,
+            edge_pred: None,
+            node_pred: None,
         });
         self
     }
@@ -1011,11 +1079,15 @@ impl MatchPath {
     pub fn then_rev(mut self, rel: impl Into<String>, bind: impl Into<String>) -> Self {
         self.hops.push(MatchHop {
             rel: rel.into(),
+            alt_rels: Vec::new(),
             bind: bind.into(),
             edge: None,
             reverse: true,
+            undirected: false,
             min_depth: 1,
             max_depth: 1,
+            edge_pred: None,
+            node_pred: None,
         });
         self
     }

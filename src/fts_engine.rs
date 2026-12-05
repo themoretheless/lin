@@ -542,12 +542,17 @@ impl FtsEngineV3 {
     }
 
     #[inline]
-    fn is_default_cfg(cfg: &Bm25fConfig) -> bool {
+    fn is_default_cfg(&self, cfg: &Bm25fConfig) -> bool {
         (cfg.k1 - 1.2).abs() < 1e-6
             && (cfg.b - 0.75).abs() < 1e-6
-            && cfg.boost_for("title") == 3.0
-            && cfg.boost_for("snippet") == 1.5
-            && cfg.boost_for("body") == 1.0
+            && self.fields.iter().all(|fname| {
+                let default_w = match fname.as_str() {
+                    "title" => 3.0,
+                    "snippet" => 1.5,
+                    _ => 1.0,
+                };
+                (cfg.boost_for(fname) - default_w).abs() < 1e-6
+            })
     }
 
     #[inline]
@@ -604,7 +609,7 @@ impl FtsEngineV3 {
             return Vec::new();
         }
 
-        let use_default_fast = Self::is_default_cfg(cfg);
+        let use_default_fast = self.is_default_cfg(cfg);
         let custom_boosts: SmallVec<[f32; 4]> =
             self.fields.iter().map(|f| cfg.boost_for(f)).collect();
         let max_boost = custom_boosts.iter().copied().fold(1.0f32, f32::max);
@@ -878,7 +883,7 @@ impl FtsEngineV3 {
         }
 
         let boosts: SmallVec<[f32; 4]> = self.fields.iter().map(|f| cfg.boost_for(f)).collect();
-        let use_default = Self::is_default_cfg(cfg);
+        let use_default = self.is_default_cfg(cfg);
 
         // Single-term phrase: just filter by `allowed_field` and rank via BM25F
         if q_tids.len() == 1 {
@@ -1078,14 +1083,38 @@ fn verify_positions_in_doc(
                 }
             }
         } else {
-            // Unordered window cover over `m` sorted lists via cursor pointers:
+            // Unordered window cover over `m` sorted lists via cursor pointers.
+            // When the query repeats the same term (`slices[i]` aliases `slices[j]`), require
+            // distinct occurrence positions so one token never satisfies two query slots (`G-12`).
+            let has_dup_slices =
+                (0..m).any(|i| ((i + 1)..m).any(|j| std::ptr::eq(slices[i].as_ptr(), slices[j].as_ptr())));
             let mut cursors: SmallVec<[usize; 8]> = smallvec::smallvec![0usize; m];
+            if has_dup_slices {
+                for i in 0..m {
+                    let rank = (0..i)
+                        .filter(|&prev| std::ptr::eq(slices[prev].as_ptr(), slices[i].as_ptr()))
+                        .count();
+                    cursors[i] = rank;
+                }
+                if (0..m).any(|i| cursors[i] >= slices[i].len()) {
+                    continue;
+                }
+            }
             loop {
                 let mut min_p = u32::MAX;
                 let mut max_p = 0u32;
                 let mut min_list = 0usize;
+                let mut distinct_ok = true;
                 for i in 0..m {
                     let p = slices[i][cursors[i]].pos;
+                    if has_dup_slices {
+                        for j in 0..i {
+                            if p == slices[j][cursors[j]].pos {
+                                distinct_ok = false;
+                                break;
+                            }
+                        }
+                    }
                     if p < min_p {
                         min_p = p;
                         min_list = i;
@@ -1094,14 +1123,28 @@ fn verify_positions_in_doc(
                         max_p = p;
                     }
                 }
-                let span = max_p - min_p;
-                if span <= max_span {
-                    let slop = span.saturating_sub(m as u32 - 1);
-                    matches += 1;
-                    best_slop = best_slop.min(slop);
+                if distinct_ok {
+                    let span = max_p - min_p;
+                    if span <= max_span {
+                        let slop = span.saturating_sub(m as u32 - 1);
+                        matches += 1;
+                        best_slop = best_slop.min(slop);
+                    }
                 }
                 cursors[min_list] += 1;
-                if cursors[min_list] >= slices[min_list].len() {
+                if has_dup_slices {
+                    // Keep identical-slice cursors strictly ordered (`cursors[a] < cursors[b]`).
+                    for i in 0..m {
+                        for j in (i + 1)..m {
+                            if std::ptr::eq(slices[i].as_ptr(), slices[j].as_ptr())
+                                && cursors[j] <= cursors[i]
+                            {
+                                cursors[j] = cursors[i] + 1;
+                            }
+                        }
+                    }
+                }
+                if (0..m).any(|i| cursors[i] >= slices[i].len()) {
                     break;
                 }
             }
@@ -1738,12 +1781,27 @@ impl MmapFtsSegment {
         };
 
         match (open_one(&seg_p), open_one(&bak_p)) {
-            (Ok((pm, pl, pf)), Ok((bm, bl, _))) => Ok(Self {
-                primary: pm,
-                primary_layout: pl,
-                backup: Some((bm, bl)),
-                fields: pf,
-            }),
+            (Ok((pm, pl, pf)), Ok((bm, bl, bf))) => {
+                if pl.generation >= bl.generation {
+                    let backup = (pl.generation == bl.generation
+                        && pl.num_docs == bl.num_docs
+                        && pl.total_blocks == bl.total_blocks)
+                        .then_some((bm, bl));
+                    Ok(Self {
+                        primary: pm,
+                        primary_layout: pl,
+                        backup,
+                        fields: pf,
+                    })
+                } else {
+                    Ok(Self {
+                        primary: bm,
+                        primary_layout: bl,
+                        backup: None,
+                        fields: bf,
+                    })
+                }
+            }
             (Ok((pm, pl, pf)), Err(_)) => Ok(Self {
                 primary: pm,
                 primary_layout: pl,
@@ -2399,5 +2457,732 @@ impl FtsEngineV3 {
         }
 
         drain_sorted_hits(heap)
+    }
+}
+
+// ============================================================================
+// Wave 5: SIMD-Accelerated StreamVByte Posting Codecs & Tiered LSM-FTS Engine
+// ============================================================================
+
+#[inline(always)]
+const fn svb_byte_len(v: u32) -> u8 {
+    if v < (1 << 8) {
+        1
+    } else if v < (1 << 16) {
+        2
+    } else if v < (1 << 24) {
+        3
+    } else {
+        4
+    }
+}
+
+/// Compile-time `256`-entry lookup table mapping every 8-bit StreamVByte control byte
+/// `((len0 - 1) | ((len1 - 1) << 2) | ((len2 - 1) << 4) | ((len3 - 1) << 6))`
+/// to `(total_data_bytes, [len0, len1, len2, len3], [off0, off1, off2, off3])`
+/// and a `16`-byte shuffle mask for branchless `aarch64` NEON `vtbl1_u8` / `x86_64` SSSE3 `pshufb`.
+const SVB_DECODE_TABLE: [(u8, [u8; 4], [u8; 4], [u8; 16]); 256] = {
+    let mut tbl = [(0u8, [0u8; 4], [0u8; 4], [0xFFu8; 16]); 256];
+    let mut ctrl = 0usize;
+    while ctrl < 256 {
+        let l0 = ((ctrl & 0x03) + 1) as u8;
+        let l1 = (((ctrl >> 2) & 0x03) + 1) as u8;
+        let l2 = (((ctrl >> 4) & 0x03) + 1) as u8;
+        let l3 = (((ctrl >> 6) & 0x03) + 1) as u8;
+        let o0 = 0u8;
+        let o1 = l0;
+        let o2 = l0 + l1;
+        let o3 = l0 + l1 + l2;
+        let total = o3 + l3;
+
+        let mut shuf = [0xFFu8; 16];
+        let lens = [l0, l1, l2, l3];
+        let offs = [o0, o1, o2, o3];
+        let mut lane = 0usize;
+        while lane < 4 {
+            let mut b = 0u8;
+            while b < lens[lane] {
+                shuf[lane * 4 + (b as usize)] = offs[lane] + b;
+                b += 1;
+            }
+            lane += 1;
+        }
+        tbl[ctrl] = (total, lens, offs, shuf);
+        ctrl += 1;
+    }
+    tbl
+};
+
+/// Encode a slice of `u32` integers using **StreamVByte** (`1`-byte control tag per `4` values
+/// stored in a contiguous control stream followed by packed `1..=4` byte LE values).
+pub fn streamvbyte_encode_u32(vals: &[u32], out: &mut Vec<u8>) {
+    let n = vals.len();
+    let ctrl_len = n.div_ceil(4);
+    let ctrl_start = out.len();
+    out.resize(ctrl_start + ctrl_len, 0);
+    out.reserve(n * 2);
+
+    let mut group_idx = 0usize;
+    let mut chunks = vals.chunks_exact(4);
+    for q in &mut chunks {
+        let l0 = svb_byte_len(q[0]);
+        let l1 = svb_byte_len(q[1]);
+        let l2 = svb_byte_len(q[2]);
+        let l3 = svb_byte_len(q[3]);
+        out[ctrl_start + group_idx] =
+            (l0 - 1) | ((l1 - 1) << 2) | ((l2 - 1) << 4) | ((l3 - 1) << 6);
+        group_idx += 1;
+        out.extend_from_slice(&q[0].to_le_bytes()[..l0 as usize]);
+        out.extend_from_slice(&q[1].to_le_bytes()[..l1 as usize]);
+        out.extend_from_slice(&q[2].to_le_bytes()[..l2 as usize]);
+        out.extend_from_slice(&q[3].to_le_bytes()[..l3 as usize]);
+    }
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
+        let mut ctrl = 0u8;
+        for (lane, &v) in rem.iter().enumerate() {
+            let l = svb_byte_len(v);
+            ctrl |= (l - 1) << (lane * 2);
+            out.extend_from_slice(&v.to_le_bytes()[..l as usize]);
+        }
+        out[ctrl_start + group_idx] = ctrl;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn svb_decode_quad_neon(data_ptr: *const u8, shuf: &[u8; 16]) -> [u32; 4] {
+    use std::arch::aarch64::*;
+    unsafe {
+        let raw = vld1q_u8(data_ptr);
+        let idx = vld1q_u8(shuf.as_ptr());
+        // `vqtbl1q_u8` maps out-of-range indices (`0xFF`) to `0x00`, zero-extending 1/2/3-byte ints!
+        let unpacked = vreinterpretq_u32_u8(vqtbl1q_u8(raw, idx));
+        let mut res = [0u32; 4];
+        vst1q_u32(res.as_mut_ptr(), unpacked);
+        res
+    }
+}
+
+#[inline(always)]
+fn read_svb_lane_scalar(slice: &[u8], len: u8) -> u32 {
+    match len {
+        1 => slice[0] as u32,
+        2 => u16::from_le_bytes([slice[0], slice[1]]) as u32,
+        3 => (slice[0] as u32) | ((slice[1] as u32) << 8) | ((slice[2] as u32) << 16),
+        _ => u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]),
+    }
+}
+
+/// Decode `count` `u32` integers encoded by [`streamvbyte_encode_u32`] from `input`, appending
+/// them to `out` and returning the exact number of bytes consumed from `input`.
+///
+/// Uses `aarch64` NEON `vqtbl1q_u8` 16-byte register table-lookup vectorization whenever at least
+/// 16 bytes remain in the data stream, falling back cleanly to bounds-checked scalar tail reads.
+pub fn streamvbyte_decode_u32(
+    input: &[u8],
+    count: usize,
+    out: &mut Vec<u32>,
+) -> Result<usize, Error> {
+    if count == 0 {
+        return Ok(0);
+    }
+    let ctrl_len = count.div_ceil(4);
+    if input.len() < ctrl_len {
+        return Err(io_err("truncated streamvbyte control header"));
+    }
+    let ctrls = &input[..ctrl_len];
+    let data = &input[ctrl_len..];
+    let mut dpos = 0usize;
+    out.reserve(count);
+
+    let full_quads = count / 4;
+    #[cfg(target_arch = "aarch64")]
+    let has_neon = std::arch::is_aarch64_feature_detected!("neon");
+
+    for &ctrl in &ctrls[..full_quads] {
+        let (step, lens, offs, ref shuf) = SVB_DECODE_TABLE[ctrl as usize];
+        let step_usize = step as usize;
+        if dpos + step_usize > data.len() {
+            return Err(io_err("truncated streamvbyte quad payload"));
+        }
+        #[cfg(target_arch = "aarch64")]
+        if has_neon && dpos + 16 <= data.len() {
+            // SAFETY: `dpos + 16 <= data.len()` verified above and `neon` feature checked.
+            let quad = unsafe { svb_decode_quad_neon(data.as_ptr().add(dpos), shuf) };
+            out.extend_from_slice(&quad);
+            dpos += step_usize;
+            continue;
+        }
+        let _ = shuf;
+        let base = &data[dpos..dpos + step_usize];
+        out.push(read_svb_lane_scalar(&base[offs[0] as usize..], lens[0]));
+        out.push(read_svb_lane_scalar(&base[offs[1] as usize..], lens[1]));
+        out.push(read_svb_lane_scalar(&base[offs[2] as usize..], lens[2]));
+        out.push(read_svb_lane_scalar(&base[offs[3] as usize..], lens[3]));
+        dpos += step_usize;
+    }
+
+    let rem = count % 4;
+    if rem > 0 {
+        let ctrl = ctrls[full_quads];
+        let (_, lens, _, _) = SVB_DECODE_TABLE[ctrl as usize];
+        for &l in &lens[..rem] {
+            let lu = l as usize;
+            if dpos + lu > data.len() {
+                return Err(io_err("truncated streamvbyte tail payload"));
+            }
+            out.push(read_svb_lane_scalar(&data[dpos..dpos + lu], l));
+            dpos += lu;
+        }
+    }
+
+    Ok(ctrl_len + dpos)
+}
+
+/// Encode sorted monotonically non-decreasing `doc_ids` as delta-compressed **StreamVByte**.
+pub fn streamvbyte_encode_deltas(sorted_ids: &[u32], out: &mut Vec<u8>) {
+    if sorted_ids.is_empty() {
+        return;
+    }
+    let mut deltas = Vec::with_capacity(sorted_ids.len());
+    let mut prev = 0u32;
+    for (i, &id) in sorted_ids.iter().enumerate() {
+        let d = if i == 0 { id } else { id.wrapping_sub(prev) };
+        deltas.push(d);
+        prev = id;
+    }
+    streamvbyte_encode_u32(&deltas, out);
+}
+
+/// Decode `count` delta-compressed **StreamVByte** `doc_ids` back into ascending `u32` IDs.
+pub fn streamvbyte_decode_deltas(
+    input: &[u8],
+    count: usize,
+    out: &mut Vec<u32>,
+) -> Result<usize, Error> {
+    let start_idx = out.len();
+    let consumed = streamvbyte_decode_u32(input, count, out)?;
+    let mut acc = 0u32;
+    for slot in &mut out[start_idx..] {
+        acc = acc
+            .checked_add(*slot)
+            .ok_or_else(|| io_err("streamvbyte delta prefix-sum overflow"))?;
+        *slot = acc;
+    }
+    Ok(consumed)
+}
+
+/// Metadata and `Arc<MmapFtsSegment>` handle for a single immutable run in [`LsmFtsIndex`].
+#[derive(Debug, Clone)]
+pub struct LsmFtsRun {
+    pub level: u8,
+    pub run_seq: u64,
+    pub base_doc_id: u32,
+    pub num_docs: u32,
+    pub seg_stem: String,
+    pub segment: Arc<MmapFtsSegment>,
+}
+
+/// Immutable FTS runs with atomic publication and background tier compaction.
+#[derive(Debug)]
+pub struct LsmFtsIndex {
+    core: Arc<LsmCore>,
+    max_runs_per_level: usize,
+    worker: std::sync::Mutex<Option<CompactionWorker>>,
+}
+
+#[derive(Debug)]
+struct CompactionWorker {
+    tx: std::sync::mpsc::Sender<CompactionCommand>,
+    queued: Arc<std::sync::atomic::AtomicBool>,
+    handle: std::thread::JoinHandle<()>,
+}
+
+#[derive(Debug)]
+enum CompactionCommand {
+    Maintain(usize),
+    Wait(std::sync::mpsc::Sender<Result<(), Error>>),
+}
+
+#[derive(Debug)]
+struct LsmCore {
+    data_dir: PathBuf,
+    collection: String,
+    fields: Vec<String>,
+    state: std::sync::RwLock<LsmState>,
+    next_seq: std::sync::atomic::AtomicU64,
+    compact: std::sync::Mutex<()>,
+    #[cfg(test)]
+    before_compacted_open: std::sync::Mutex<Option<OpenHook>>,
+}
+
+#[cfg(test)]
+#[derive(Debug)]
+enum OpenHook {
+    RemoveCopies,
+    Pause(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>),
+}
+
+#[derive(Debug, Default)]
+struct LsmState {
+    next_doc_id: u32,
+    runs: Vec<StoredRun>,
+    tombstones: Arc<FxHashSet<u32>>,
+}
+
+#[derive(Debug, Clone)]
+struct StoredRun {
+    info: LsmFtsRun,
+    rows: Arc<[Row]>,
+}
+
+impl LsmCore {
+    fn remove_files(&self, stem: &str) {
+        let _ = fs::remove_file(fts_seg_path(&self.data_dir, stem));
+        let _ = fs::remove_file(fts_seg_bak_path(&self.data_dir, stem));
+    }
+
+    fn build_run(&self, level: u8, rows: &[Row]) -> Result<LsmFtsRun, Error> {
+        let seq = self
+            .next_seq
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let stem = format!("{}_lsm_L{level}_{seq:06}", self.collection);
+        let engine = FtsEngineV3::build(rows, &self.fields);
+        let segment = write_fts_v3_redundant(&self.data_dir, &stem, seq, &engine).and_then(|()| {
+            #[cfg(test)]
+            if level > 0
+                && let Some(hook) = self.before_compacted_open.lock().unwrap().take()
+            {
+                match hook {
+                    OpenHook::RemoveCopies => self.remove_files(&stem),
+                    OpenHook::Pause(entered, gate) => {
+                        entered.send(()).unwrap();
+                        let _ = gate.recv();
+                    }
+                }
+            }
+            MmapFtsSegment::open_redundant(&self.data_dir, &stem)
+        });
+        match segment {
+            Ok(segment) => Ok(LsmFtsRun {
+                level,
+                run_seq: seq,
+                base_doc_id: 0,
+                num_docs: rows.len() as u32,
+                seg_stem: stem,
+                segment: Arc::new(segment),
+            }),
+            Err(err) => {
+                self.remove_files(&stem);
+                Err(err)
+            }
+        }
+    }
+
+    fn compact_tier(&self, level: u8) -> Result<usize, Error> {
+        // Only compactors serialize. Writers append fresh runs while the replacement is built.
+        let _guard = self.compact.lock().unwrap();
+        let (mut victims, deleted) = {
+            let state = self.state.read().unwrap();
+            let victims: Vec<_> = state
+                .runs
+                .iter()
+                .filter(|r| r.info.level == level)
+                .cloned()
+                .collect();
+            (victims, Arc::clone(&state.tombstones))
+        };
+        if victims.is_empty() {
+            return Ok(0);
+        }
+        victims.sort_unstable_by_key(|r| r.info.base_doc_id);
+        let base = victims[0].info.base_doc_id;
+        let mut rows = Vec::new();
+        let mut live = false;
+        for victim in &victims {
+            let offset = (victim.info.base_doc_id - base) as usize;
+            rows.resize_with(offset, Row::new);
+            for (i, row) in victim.rows.iter().enumerate() {
+                if deleted.contains(&(victim.info.base_doc_id + i as u32)) {
+                    rows.push(Row::new());
+                } else {
+                    rows.push(row.clone());
+                    live = true;
+                }
+            }
+        }
+        let replacement = if live {
+            let mut info = self.build_run(level.saturating_add(1), &rows)?;
+            info.base_doc_id = base;
+            Some(StoredRun {
+                info,
+                rows: rows.into(),
+            })
+        } else {
+            None
+        };
+        let ids: FxHashSet<_> = victims.iter().map(|r| r.info.run_seq).collect();
+        {
+            let mut state = self.state.write().unwrap();
+            state.runs.retain(|r| !ids.contains(&r.info.run_seq));
+            state.runs.extend(replacement);
+        }
+        for victim in &victims {
+            self.remove_files(&victim.info.seg_stem);
+        }
+        Ok(victims.len())
+    }
+
+    fn maintain(&self, limit: usize) -> Result<(), Error> {
+        for level in 0..6 {
+            if self
+                .state
+                .read()
+                .unwrap()
+                .runs
+                .iter()
+                .filter(|r| r.info.level == level)
+                .count()
+                > limit
+            {
+                self.compact_tier(level)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl LsmFtsIndex {
+    /// Create a fresh index in the supplied directory.
+    pub fn open(
+        data_dir: impl AsRef<Path>,
+        collection: impl Into<String>,
+        fields: Vec<String>,
+    ) -> Result<Self, Error> {
+        let collection = collection.into();
+        validate_fts_collection_name(&collection)?;
+        let data_dir = data_dir.as_ref().to_path_buf();
+        fs::create_dir_all(data_dir.join(FTS_DIR)).map_err(io_err)?;
+        Ok(Self {
+            core: Arc::new(LsmCore {
+                data_dir,
+                collection,
+                fields,
+                state: Default::default(),
+                next_seq: 1.into(),
+                compact: Default::default(),
+                #[cfg(test)]
+                before_compacted_open: Default::default(),
+            }),
+            max_runs_per_level: 4,
+            worker: Default::default(),
+        })
+    }
+
+    pub fn with_max_runs_per_level(mut self, max_runs: usize) -> Self {
+        self.max_runs_per_level = max_runs.max(2);
+        self
+    }
+
+    pub fn run_count(&self) -> usize {
+        self.core.state.read().unwrap().runs.len()
+    }
+
+    pub fn runs_at_level(&self, level: u8) -> usize {
+        self.core
+            .state
+            .read()
+            .unwrap()
+            .runs
+            .iter()
+            .filter(|r| r.info.level == level)
+            .count()
+    }
+
+    pub fn snapshot_segments(&self) -> Vec<Arc<MmapFtsSegment>> {
+        self.core
+            .state
+            .read()
+            .unwrap()
+            .runs
+            .iter()
+            .map(|r| Arc::clone(&r.info.segment))
+            .collect()
+    }
+
+    /// Publish the new run immediately. Automatic compaction completes independently;
+    /// call wait_for_compaction to observe its outcome.
+    pub fn flush_run(&self, rows: &[Row]) -> Result<(u32, u32), Error> {
+        let count = u32::try_from(rows.len())
+            .map_err(|_| io_err("LSM-FTS run exceeds u32::MAX documents"))?;
+        if count == 0 {
+            let next = self.core.state.read().unwrap().next_doc_id;
+            return Ok((next, next));
+        }
+        let mut info = self.core.build_run(0, rows)?;
+        let rows = Arc::from(rows);
+        let (base, end, maintain) = {
+            let mut state = self.core.state.write().unwrap();
+            let base = state.next_doc_id;
+            let Some(end) = base.checked_add(count) else {
+                self.core.remove_files(&info.seg_stem);
+                return Err(io_err("LSM-FTS global doc_id space overflow"));
+            };
+            info.base_doc_id = base;
+            state.runs.push(StoredRun { info, rows });
+            state.next_doc_id = end;
+            (
+                base,
+                end,
+                state.runs.iter().filter(|r| r.info.level == 0).count() > self.max_runs_per_level,
+            )
+        };
+        if maintain {
+            self.schedule_compaction();
+        }
+        Ok((base, end))
+    }
+
+    fn schedule_compaction(&self) {
+        let mut slot = self.worker.lock().unwrap();
+        let worker = slot.get_or_insert_with(|| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let queued = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let pending = Arc::clone(&queued);
+            let core = Arc::clone(&self.core);
+            let handle = std::thread::spawn(move || {
+                let mut error = None;
+                while let Ok(command) = rx.recv() {
+                    match command {
+                        CompactionCommand::Maintain(limit) => {
+                            pending.store(false, std::sync::atomic::Ordering::Release);
+                            if let Err(err) = core.maintain(limit) {
+                                error = Some(err);
+                            }
+                        }
+                        CompactionCommand::Wait(reply) => {
+                            let _ = reply.send(error.take().map_or(Ok(()), Err));
+                        }
+                    }
+                }
+            });
+            CompactionWorker { tx, handle, queued }
+        });
+        if !worker
+            .queued
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            let _ = worker
+                .tx
+                .send(CompactionCommand::Maintain(self.max_runs_per_level));
+        }
+    }
+
+    /// Wait for previously scheduled maintenance and report any compaction failure.
+    pub fn wait_for_compaction(&self) -> Result<(), Error> {
+        let tx = self.worker.lock().unwrap().as_ref().map(|w| w.tx.clone());
+        if let Some(tx) = tx {
+            let (reply, result) = std::sync::mpsc::channel();
+            tx.send(CompactionCommand::Wait(reply)).map_err(io_err)?;
+            result.recv().map_err(io_err)??;
+        }
+        Ok(())
+    }
+
+    pub fn mark_deleted(&self, doc_id: u32) -> bool {
+        Arc::make_mut(&mut self.core.state.write().unwrap().tombstones).insert(doc_id)
+    }
+
+    /// Force compaction and return its outcome. Searches and flushes can use the same index meanwhile.
+    pub fn compact_tier(&self, level: u8) -> Result<usize, Error> {
+        self.core.compact_tier(level)
+    }
+
+    /// Execute ranked `BM25F` Block-Max WAND search across all active `mmap` runs, filtering
+    /// tombstoned `doc_id`s and merging global top-`k` hits.
+    pub fn search_bm25f(&self, query: &str, k: usize) -> Result<Vec<FtsScoredHit>, Error> {
+        self.search_runs(query, k, MmapFtsSegment::search_bm25f_wand)
+    }
+
+    /// Execute exact positional phrase search (`"..."`) across all active `mmap` runs.
+    pub fn search_phrase(&self, phrase: &str, k: usize) -> Result<Vec<FtsScoredHit>, Error> {
+        self.search_runs(phrase, k, MmapFtsSegment::search_phrase)
+    }
+
+    fn search_runs(
+        &self,
+        query: &str,
+        k: usize,
+        search: fn(&MmapFtsSegment, &str, usize) -> Result<Vec<FtsScoredHit>, Error>,
+    ) -> Result<Vec<FtsScoredHit>, Error> {
+        if k == 0 {
+            return Ok(Vec::new());
+        }
+        let (runs, deleted) = {
+            let state = self.core.state.read().unwrap();
+            let runs: Vec<_> = state
+                .runs
+                .iter()
+                .map(|r| (r.info.base_doc_id, Arc::clone(&r.info.segment)))
+                .collect();
+            (runs, Arc::clone(&state.tombstones))
+        };
+        let per_run_k = k.saturating_add(deleted.len()).max(32);
+        let mut heap: BinaryHeap<MinHeapHit> = BinaryHeap::with_capacity(k + 1);
+        let mut seen: FxHashSet<u32> = FxHashSet::default();
+
+        for (base, segment) in runs.into_iter().rev() {
+            let hits = search(&segment, query, per_run_k)?;
+            for h in hits {
+                let global_doc = base + h.doc_id;
+                if deleted.contains(&global_doc) {
+                    continue;
+                }
+                if seen.insert(global_doc) {
+                    push_top_k(&mut heap, k, global_doc, h.score);
+                }
+            }
+        }
+        Ok(drain_sorted_hits(heap))
+    }
+}
+
+impl Drop for LsmFtsIndex {
+    fn drop(&mut self) {
+        if let Some(worker) = self.worker.get_mut().unwrap().take() {
+            drop(worker.tx);
+            let _ = worker.handle.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod lsm_compaction_tests {
+    use super::*;
+
+    fn row() -> Row {
+        let mut row = Row::new();
+        row.insert("title", Cell::from("atomic segment"));
+        row
+    }
+
+    #[test]
+    fn failed_compaction_keeps_search_results() {
+        let dir = std::env::temp_dir().join(format!("lin-lsm-fault-{}", std::process::id()));
+        let index = LsmFtsIndex::open(&dir, "docs", vec!["title".into()]).unwrap();
+        index.flush_run(&[row()]).unwrap();
+        index.flush_run(&[row()]).unwrap();
+        let blocked = fts_seg_path(&dir, "docs_lsm_L1_000003");
+        fs::create_dir(&blocked).unwrap();
+        assert!(index.compact_tier(0).is_err());
+        fs::remove_dir(blocked).unwrap();
+        assert_eq!(index.search_bm25f("atomic", 10).unwrap().len(), 2);
+        assert_eq!(index.compact_tier(0).unwrap(), 2);
+        assert_eq!(index.search_phrase("atomic segment", 10).unwrap().len(), 2);
+        drop(index);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_open_keeps_runs_and_allows_retry() {
+        let dir = std::env::temp_dir().join(format!("lin-lsm-open-{}", std::process::id()));
+        let index = LsmFtsIndex::open(&dir, "docs", vec!["title".into()]).unwrap();
+        index.flush_run(&[row(), row()]).unwrap();
+        *index.core.before_compacted_open.lock().unwrap() = Some(OpenHook::RemoveCopies);
+        assert!(index.compact_tier(0).is_err());
+        assert_eq!(index.runs_at_level(0), 1);
+        assert_eq!(index.search_phrase("atomic segment", 10).unwrap().len(), 2);
+        assert_eq!(index.compact_tier(0).unwrap(), 1);
+        assert_eq!(index.search_bm25f("atomic", 10).unwrap().len(), 2);
+        drop(index);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn background_compaction_failure_preserves_acknowledged_flush() {
+        let dir = std::env::temp_dir().join(format!("lin-lsm-background-{}", std::process::id()));
+        let index = LsmFtsIndex::open(&dir, "docs", vec!["title".into()])
+            .unwrap()
+            .with_max_runs_per_level(2);
+        index.flush_run(&[row()]).unwrap();
+        index.flush_run(&[row()]).unwrap();
+        *index.core.before_compacted_open.lock().unwrap() = Some(OpenHook::RemoveCopies);
+
+        assert_eq!(index.flush_run(&[row()]).unwrap(), (2, 3));
+        assert!(index.wait_for_compaction().is_err());
+        assert_eq!(index.runs_at_level(0), 3);
+        assert_eq!(index.search_bm25f("atomic", 10).unwrap().len(), 3);
+
+        assert_eq!(index.flush_run(&[row()]).unwrap(), (3, 4));
+        index.wait_for_compaction().unwrap();
+        assert_eq!(index.runs_at_level(1), 1);
+        let mut ids: Vec<_> = index
+            .search_phrase("atomic segment", 10)
+            .unwrap()
+            .into_iter()
+            .map(|hit| hit.doc_id)
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(ids, [0, 1, 2, 3]);
+        drop(index);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn reads_and_writes_complete_while_compaction_is_paused() {
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+        let timeout = Duration::from_secs(10);
+        let dir = std::env::temp_dir().join(format!("lin-lsm-concurrent-{}", std::process::id()));
+        let index = Arc::new(
+            LsmFtsIndex::open(&dir, "docs", vec!["title".into()])
+                .unwrap()
+                .with_max_runs_per_level(2),
+        );
+        let (entered, started) = channel();
+        let (resume, gate) = channel();
+        *index.core.before_compacted_open.lock().unwrap() = Some(OpenHook::Pause(entered, gate));
+        index.flush_run(&[row()]).unwrap();
+        index.flush_run(&[row()]).unwrap();
+        let before = index.snapshot_segments();
+        let shared = Arc::clone(&index);
+        let (done, completed) = channel();
+        let writer = std::thread::spawn(move || {
+            assert_eq!(shared.flush_run(&[row()]).unwrap(), (2, 3));
+            started.recv_timeout(timeout).unwrap();
+            assert_eq!(shared.search_bm25f("atomic", 10).unwrap().len(), 3);
+            assert_eq!(shared.flush_run(&[row()]).unwrap(), (3, 4));
+            assert!(shared.mark_deleted(1));
+            let ids = |hits: Vec<FtsScoredHit>| {
+                let mut ids: Vec<_> = hits.into_iter().map(|h| h.doc_id).collect();
+                ids.sort_unstable();
+                ids
+            };
+            assert_eq!(
+                ids(shared.search_phrase("atomic segment", 10).unwrap()),
+                [0, 2, 3]
+            );
+            done.send(()).unwrap();
+        });
+        let progress = completed.recv_timeout(timeout);
+        drop(resume);
+        writer.join().unwrap();
+        progress.unwrap();
+        index.wait_for_compaction().unwrap();
+        assert_eq!(index.runs_at_level(1), 1);
+        assert_eq!(index.runs_at_level(0), 1);
+        let mut ids: Vec<_> = index
+            .search_bm25f("atomic", 10)
+            .unwrap()
+            .into_iter()
+            .map(|h| h.doc_id)
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(ids, [0, 2, 3]);
+        assert_eq!(before[0].search_bm25f_wand("atomic", 10).unwrap().len(), 1);
+        drop(before);
+        drop(index);
+        fs::remove_dir_all(dir).unwrap();
     }
 }

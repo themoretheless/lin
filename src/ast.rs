@@ -37,6 +37,12 @@ pub enum Stmt {
         from: Value,
         to: Value,
     },
+    UpdateEdge {
+        rel: String,
+        from: Value,
+        to: Value,
+        props: Record,
+    },
     Let {
         name: String,
         query: Query,
@@ -117,23 +123,64 @@ pub enum Source {
     Catalog,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum MatchKind {
+    #[default]
+    Required,
+    Optional,
+    Anti,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum GraphAlgoOp {
+    PageRank {
+        rel: String,
+        damping_bits: Option<u64>,
+        iters: Option<usize>,
+    },
+    ConnectedComponents {
+        rel: Option<String>,
+    },
+    WcojTriangles {
+        rel_ab: String,
+        rel_bc: String,
+        rel_ac: String,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct MatchHop {
     pub rel: String,
+    /// Optional relation alternation `(r1|r2|...)` (`LIN-Graph2`). Empty means single `rel`.
+    pub alt_rels: Vec<String>,
     /// Bound end node of this hop.
     pub bind: String,
     /// Optional edge bind: `-[e:rel]->`.
     pub edge: Option<String>,
     /// `<-rel-` / `<-[e:rel]-` instead of forward.
     pub reverse: bool,
-    /// Inclusive range; default 1..=1. Cap 3.
+    /// `-rel-` / `-[e:rel]-` undirected (both forward and reverse).
+    pub undirected: bool,
+    /// Inclusive range; default 1..=1. `i64::MAX` denotes unbounded `*` / `*1..`.
     pub min_depth: i64,
     pub max_depth: i64,
+    /// Optional inline edge predicate (`-[e:rel where e.weight >= 0.5]->`).
+    pub edge_pred: Option<Pred>,
+    /// Optional inline target node predicate (`-> (b where b.wing == "rag")`).
+    pub node_pred: Option<Pred>,
 }
 
 impl MatchHop {
     pub fn label(&self) -> String {
         self.to_string()
+    }
+
+    pub fn effective_rels(&self) -> Vec<&str> {
+        if self.alt_rels.is_empty() {
+            vec![self.rel.as_str()]
+        } else {
+            self.alt_rels.iter().map(String::as_str).collect()
+        }
     }
 }
 
@@ -144,25 +191,46 @@ impl std::fmt::Display for MatchHop {
         } else {
             f.write_str("-")?;
         }
-        if let Some(e) = &self.edge {
-            write!(f, "[{e}:{}", self.rel)?;
+        let need_brackets = self.edge.is_some() || self.edge_pred.is_some();
+        if need_brackets {
+            f.write_str("[")?;
+            if let Some(e) = &self.edge {
+                write!(f, "{e}:")?;
+            }
+        }
+        if !self.alt_rels.is_empty() {
+            write!(f, "({})", self.alt_rels.join("|"))?;
         } else {
             f.write_str(&self.rel)?;
         }
         if !(self.min_depth == 1 && self.max_depth == 1) {
-            if self.min_depth == self.max_depth {
+            if self.max_depth == i64::MAX {
+                if self.min_depth == 1 {
+                    f.write_str("*")?;
+                } else {
+                    write!(f, "*{}..", self.min_depth)?;
+                }
+            } else if self.min_depth == self.max_depth {
                 write!(f, "*{}", self.min_depth)?;
             } else {
                 write!(f, "*{}..{}", self.min_depth, self.max_depth)?;
             }
         }
-        if self.edge.is_some() {
+        if let Some(ep) = &self.edge_pred {
+            write!(f, " where {ep}")?;
+        }
+        if need_brackets {
             f.write_str("]")?;
         }
-        if self.reverse {
-            write!(f, "- {}", self.bind)
+        if self.reverse || self.undirected {
+            f.write_str("- ")?;
         } else {
-            write!(f, "-> {}", self.bind)
+            f.write_str("-> ")?;
+        }
+        if let Some(np) = &self.node_pred {
+            write!(f, "({} where {np})", self.bind)
+        } else {
+            f.write_str(&self.bind)
         }
     }
 }
@@ -306,11 +374,23 @@ pub enum Step {
         rel: String,
         depth: Option<i64>,
     },
-    /// Path pattern: `match [-rel-> bind]+` with optional start alias.
-    /// Example: `match -wikilink-> b -wikilink-> c` or `match a -wikilink-> b`.
+    /// Path pattern: `match [-rel-> bind]+` with optional start alias and `optional`/`not` mode.
+    /// Example: `match -wikilink-> b -wikilink-> c` or `optional match a -wikilink-> b`.
     Match {
+        kind: MatchKind,
         start: Option<String>,
         hops: Vec<MatchHop>,
+    },
+    ShortestPath {
+        rel: String,
+        goal: Value,
+        weighted: bool,
+        max_depth: Option<usize>,
+    },
+    GraphAlgo(GraphAlgoOp),
+    GraphRag {
+        query: String,
+        rel: Option<String>,
     },
     Search {
         mode: SearchMode,
@@ -841,12 +921,14 @@ pub struct EdgeLit {
     pub rel: String,
     pub from: Value,
     pub to: Value,
+    pub props: Option<Record>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct InsertEdge {
     pub rel: String,
     pub target: EdgeTarget,
+    pub props: Option<Record>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -885,6 +967,9 @@ pub enum Decl {
     Rel {
         name: String,
         stub: bool,
+        from_col: Option<String>,
+        to_col: Option<String>,
+        fields: Vec<(String, TypeExpr)>,
     },
     RelReverse {
         name: String,
@@ -1045,6 +1130,17 @@ impl Stmt {
             Stmt::DeleteEdge { rel, from, to } => {
                 bytes += rel.len() + from.estimate_bytes() + to.estimate_bytes();
             }
+            Stmt::UpdateEdge {
+                rel,
+                from,
+                to,
+                props,
+            } => {
+                bytes += rel.len() + from.estimate_bytes() + to.estimate_bytes();
+                for (k, v) in &props.fields {
+                    bytes += k.len() + v.estimate_bytes();
+                }
+            }
             Stmt::AppendFacts { records } => {
                 for r in records {
                     bytes += std::mem::size_of::<Record>() + 24;
@@ -1100,7 +1196,23 @@ impl Step {
             Step::Match { hops, .. } => {
                 for h in hops {
                     bytes += h.rel.len();
+                    for ar in &h.alt_rels {
+                        bytes += ar.len();
+                    }
+                    if let Some(ep) = &h.edge_pred {
+                        bytes += ep.estimate_bytes();
+                    }
+                    if let Some(np) = &h.node_pred {
+                        bytes += np.estimate_bytes();
+                    }
                 }
+            }
+            Step::ShortestPath { rel, goal, .. } => {
+                bytes += rel.len() + goal.estimate_bytes();
+            }
+            Step::GraphAlgo(_) => bytes += 32,
+            Step::GraphRag { query, rel } => {
+                bytes += query.len() + rel.as_ref().map_or(0, String::len);
             }
             Step::Sort { field, .. } => {
                 bytes += field.estimate_bytes();

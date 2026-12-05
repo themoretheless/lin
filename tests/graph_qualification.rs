@@ -149,13 +149,24 @@ fn traversal_matches_a_breadth_first_oracle() {
     }
 }
 
-/// Depth is capped at 3: a deeper request is refused at compile time, not truncated.
+/// Graph Engine 2.0 lifts the legacy `depth <= 3` cap up to `MAX_PIPE_GRAPH_DEPTH` (`1024`),
+/// executing multi-hop traversals (`depth=4`, `depth=10`) accurately while still rejecting
+/// invalid (`<= 0`) or runaway (`> 1024`, e.g., `1000000`) depths at compile time.
 #[test]
 fn deeper_traversal_is_refused() {
     let mut db = Db::empty();
     let (ids, _) = build(&mut db);
-    for q in ["graph link depth=4", "hop link depth=4", "graph link depth=1000000"] {
-        assert!(db.run(&format!(r#"docs | id == "{}" | {q}"#, ids[0])).is_err(), "{q}");
+    for ok_q in ["graph link depth=4", "hop link depth=4"] {
+        assert!(
+            db.run(&format!(r#"docs | id == "{}" | {ok_q}"#, ids[0])).is_ok(),
+            "{ok_q}"
+        );
+    }
+    for bad_q in ["graph link depth=0", "hop link depth=-1", "graph link depth=1000000"] {
+        assert!(
+            db.run(&format!(r#"docs | id == "{}" | {bad_q}"#, ids[0])).is_err(),
+            "{bad_q}"
+        );
     }
 }
 

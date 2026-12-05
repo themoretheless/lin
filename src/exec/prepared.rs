@@ -140,6 +140,9 @@ pub(crate) struct PointGraphPlan {
     pub reverse: bool,
     pub depth: usize,
     pub is_hop: bool,
+    /// For typed `rel`, the collection the hop target lives in (`None` = source collection).
+    pub hop_target: Option<String>,
+    pub projector: Option<crate::store::OwnedRowProjector>,
     pub skip: usize,
     pub limit: Option<usize>,
     pub step_count: usize,
@@ -359,7 +362,7 @@ impl Prepared {
                     target_collection = Some("facts".to_string());
                     output_fields = collection_fields_info(&db.catalog, "facts");
                 }
-                Stmt::AppendEdges { .. } | Stmt::DeleteEdge { .. } => {
+                Stmt::AppendEdges { .. } | Stmt::DeleteEdge { .. } | Stmt::UpdateEdge { .. } => {
                     target_collection = None;
                     output_fields = vec![
                         ("from".to_string(), "text".to_string()),
@@ -764,7 +767,11 @@ fn infer_query_schema_info(
                 cols.retain(|(k, _)| k != as_field);
                 cols.push((as_field.clone(), wty));
             }
-            Step::Match { .. } | Step::Union(_) => {}
+            Step::Match { .. }
+            | Step::ShortestPath { .. }
+            | Step::GraphAlgo(_)
+            | Step::GraphRag { .. }
+            | Step::Union(_) => {}
         }
     }
 
@@ -776,6 +783,11 @@ pub(crate) fn stmt_has_param(stmt: &Stmt) -> bool {
     let query_has = |q: &Query| {
         q.steps.iter().any(|step| match step {
             Step::Filter(p) => pred_has_param(p),
+            Step::Match { hops, .. } => hops.iter().any(|h| {
+                h.edge_pred.as_ref().is_some_and(pred_has_param)
+                    || h.node_pred.as_ref().is_some_and(pred_has_param)
+            }),
+            Step::ShortestPath { goal, .. } => val_has(goal),
             _ => false,
         })
     };
@@ -783,18 +795,25 @@ pub(crate) fn stmt_has_param(stmt: &Stmt) -> bool {
         Stmt::Query(q) | Stmt::Let { query: q, .. } | Stmt::IdbSlice { query: q } => query_has(q),
         Stmt::Insert { records, edges, .. } => {
             records.iter().any(record_has_param)
-                || edges.iter().any(|e| match &e.target {
-                    crate::ast::EdgeTarget::Value(v) => val_has(v),
-                    crate::ast::EdgeTarget::Page(_) => false,
+                || edges.iter().any(|e| {
+                    (match &e.target {
+                        crate::ast::EdgeTarget::Value(v) => val_has(v),
+                        crate::ast::EdgeTarget::Page(_) => false,
+                    }) || e.props.as_ref().is_some_and(record_has_param)
                 })
         }
         Stmt::AppendFacts { records } => records.iter().any(record_has_param),
-        Stmt::AppendEdges { edges } => edges.iter().any(|e| val_has(&e.from) || val_has(&e.to)),
+        Stmt::AppendEdges { edges } => edges.iter().any(|e| {
+            val_has(&e.from) || val_has(&e.to) || e.props.as_ref().is_some_and(record_has_param)
+        }),
         Stmt::Update { pred, record, .. } => {
             pred.as_ref().is_some_and(pred_has_param) || record_has_param(record)
         }
         Stmt::Delete { pred, .. } => pred_has_param(pred),
         Stmt::DeleteEdge { from, to, .. } => val_has(from) || val_has(to),
+        Stmt::UpdateEdge {
+            from, to, props, ..
+        } => val_has(from) || val_has(to) || record_has_param(props),
         _ => false,
     }
 }
@@ -973,18 +992,29 @@ impl Db {
         }
         let (rel, depth, is_hop) = match q.steps.get(1)? {
             Step::Graph { rel, depth } => {
-                (rel.as_str(), depth.unwrap_or(1).clamp(1, 3) as usize, false)
+                (rel.as_str(), depth.unwrap_or(1).max(1) as usize, false)
             }
             Step::Hop { rel, depth } => {
-                (rel.as_str(), depth.unwrap_or(1).clamp(1, 3) as usize, true)
+                (rel.as_str(), depth.unwrap_or(1).max(1) as usize, true)
             }
             _ => return None,
         };
+        let mut proj_fields: Option<Vec<String>> = None;
         let mut skip = 0usize;
         let mut take_step: Option<Option<i64>> = None;
         let mut saw_take = false;
         for step in &q.steps[2..] {
             match step {
+                Step::Project(f) => {
+                    if proj_fields.is_some()
+                        || skip > 0
+                        || saw_take
+                        || f.iter().any(|fld| fld.leaf().is_none())
+                    {
+                        return None;
+                    }
+                    proj_fields = Some(field_names(f));
+                }
                 Step::Skip { n } => {
                     if saw_take {
                         return None;
@@ -1001,6 +1031,9 @@ impl Db {
                 _ => return None,
             }
         }
+        let projector = proj_fields
+            .as_deref()
+            .map(crate::store::OwnedRowProjector::new);
         let limit = match take_step {
             Some(Some(n)) => Some(n.max(0) as usize),
             Some(None) => None,
@@ -1012,6 +1045,19 @@ impl Db {
         };
         let prepared_idx = if !store.is_disk_backed(collection) {
             store.point_index(collection, field, key)
+        } else {
+            None
+        };
+        let hop_target = if is_hop {
+            cat.rel(edge_rel)
+                .and_then(|rd| {
+                    if reverse {
+                        rd.from_col.clone()
+                    } else {
+                        rd.to_col.clone()
+                    }
+                })
+                .filter(|c| c != "any")
         } else {
             None
         };
@@ -1027,6 +1073,8 @@ impl Db {
             reverse,
             depth,
             is_hop,
+            hop_target,
+            projector,
             skip,
             limit,
             step_count: q.steps.len(),
@@ -1110,7 +1158,7 @@ impl Db {
 
         let walk_res = if pg.is_hop {
             self.hop_seeds(
-                &pg.collection,
+                pg.hop_target.as_deref().unwrap_or(&pg.collection),
                 &seeds,
                 &pg.edge_rel,
                 pg.reverse,
@@ -1149,6 +1197,13 @@ impl Db {
             && rows.len() > lim
         {
             rows.truncate(lim);
+        }
+
+        if let Some(ref proj) = pg.projector {
+            let mut p = proj.clone();
+            for r in &mut rows {
+                *r = p.project(r);
+            }
         }
 
         if !rows.is_empty()

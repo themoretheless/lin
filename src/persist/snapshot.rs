@@ -83,6 +83,14 @@ pub fn read_snapshot(dir: &Path) -> Result<Option<Snapshot>, Error> {
         let mmap = unsafe { memmap2::MmapOptions::new().map(&file) }.map_err(io_err)?;
         #[cfg(unix)]
         let _ = mmap.advise(memmap2::Advice::Sequential);
+        if super::wal_crypto::is_encrypted_snapshot_bytes(&mmap) {
+            let plain = super::wal_crypto::open_encrypted_snapshot_bytes(&mmap, Some(dir))?;
+            return match decode_snapshot_bytes_inner(&plain) {
+                Ok(s) => Ok(Some(s)),
+                Err(SnapshotDecodeFail::Limit(e)) => Err(e),
+                Err(SnapshotDecodeFail::Corrupt) => Err(io_err("corrupt snapshot")),
+            };
+        }
         match decode_snapshot_bytes_inner(&mmap) {
             Ok(s) => Ok(Some(s)),
             Err(SnapshotDecodeFail::Limit(e)) => Err(e),
@@ -93,6 +101,14 @@ pub fn read_snapshot(dir: &Path) -> Result<Option<Snapshot>, Error> {
         let mut bytes = Vec::with_capacity(len as usize);
         let mut reader = std::io::BufReader::new(file);
         reader.read_to_end(&mut bytes).map_err(io_err)?;
+        if super::wal_crypto::is_encrypted_snapshot_bytes(&bytes) {
+            let plain = super::wal_crypto::open_encrypted_snapshot_bytes(&bytes, Some(dir))?;
+            return match decode_snapshot_bytes_inner(&plain) {
+                Ok(s) => Ok(Some(s)),
+                Err(SnapshotDecodeFail::Limit(e)) => Err(e),
+                Err(SnapshotDecodeFail::Corrupt) => Err(io_err("corrupt snapshot")),
+            };
+        }
         match decode_snapshot_bytes_inner(&bytes) {
             Ok(s) => Ok(Some(s)),
             Err(SnapshotDecodeFail::Limit(e)) => Err(e),
@@ -299,6 +315,7 @@ pub(crate) fn write_snapshot_ref_to_file_ext(
     snap: &SnapshotRef<'_>,
     sync_parent: bool,
 ) -> Result<(), Error> {
+    let enc_cfg = super::wal_crypto::lookup_dir_wal_encryption(path);
     let tmp = path.with_extension("bin.tmp");
     let result = (|| -> Result<(), Error> {
         let _lease =
@@ -306,7 +323,7 @@ pub(crate) fn write_snapshot_ref_to_file_ext(
                 .map_err(super::wal::io_err_from_os)?;
         super::fault_fs::check_path_op(super::fault_fs::FaultOp::Write, &tmp, 64)
             .map_err(super::wal::io_err_from_os)?;
-        let file = OpenOptions::new()
+        let mut file = OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(true)
@@ -317,10 +334,17 @@ pub(crate) fn write_snapshot_ref_to_file_ext(
             use std::os::unix::fs::PermissionsExt;
             let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
         }
-        let mut writer = std::io::BufWriter::with_capacity(128 * 1024, file);
-        encode_snapshot_ref_to_writer(&mut writer, snap)?;
-        writer.flush().map_err(io_err)?;
-        let file = writer.into_inner().map_err(io_err)?;
+        if let Some(ref cfg) = enc_cfg {
+            let mut plain_buf = Vec::with_capacity(64 * 1024);
+            encode_snapshot_ref_to_writer(&mut plain_buf, snap)?;
+            let sealed = super::wal_crypto::seal_snapshot_bytes(cfg, plain_buf)?;
+            file.write_all(&sealed).map_err(io_err)?;
+        } else {
+            let mut writer = std::io::BufWriter::with_capacity(128 * 1024, file);
+            encode_snapshot_ref_to_writer(&mut writer, snap)?;
+            writer.flush().map_err(io_err)?;
+            file = writer.into_inner().map_err(io_err)?;
+        }
         super::wal::sync_file_durable(&file).map_err(super::wal::io_err_from_os)?;
         drop(file);
         super::fault_fs::maybe_crash_point("pre_snapshot_rename");
@@ -427,6 +451,14 @@ pub fn read_backup(path: &Path) -> Result<Snapshot, Error> {
         let mmap = unsafe { memmap2::MmapOptions::new().map(&file) }.map_err(io_err)?;
         #[cfg(unix)]
         let _ = mmap.advise(memmap2::Advice::Sequential);
+        if super::wal_crypto::is_encrypted_snapshot_bytes(&mmap) {
+            let plain = super::wal_crypto::open_encrypted_snapshot_bytes(&mmap, path.parent())?;
+            return match decode_snapshot_bytes_inner(&plain) {
+                Ok(s) => Ok(s),
+                Err(SnapshotDecodeFail::Limit(e)) => Err(e),
+                Err(SnapshotDecodeFail::Corrupt) => Err(io_err("corrupt backup")),
+            };
+        }
         match decode_snapshot_bytes_inner(&mmap) {
             Ok(s) => Ok(s),
             Err(SnapshotDecodeFail::Limit(e)) => Err(e),
@@ -437,6 +469,14 @@ pub fn read_backup(path: &Path) -> Result<Snapshot, Error> {
         let mut bytes = Vec::with_capacity(len as usize);
         let mut reader = std::io::BufReader::new(file);
         reader.read_to_end(&mut bytes).map_err(io_err)?;
+        if super::wal_crypto::is_encrypted_snapshot_bytes(&bytes) {
+            let plain = super::wal_crypto::open_encrypted_snapshot_bytes(&bytes, path.parent())?;
+            return match decode_snapshot_bytes_inner(&plain) {
+                Ok(s) => Ok(s),
+                Err(SnapshotDecodeFail::Limit(e)) => Err(e),
+                Err(SnapshotDecodeFail::Corrupt) => Err(io_err("corrupt backup")),
+            };
+        }
         match decode_snapshot_bytes_inner(&bytes) {
             Ok(s) => Ok(s),
             Err(SnapshotDecodeFail::Limit(e)) => Err(e),
@@ -845,6 +885,11 @@ pub(crate) fn decode_snapshot_bytes(bytes: &[u8]) -> Option<Snapshot> {
 }
 
 fn decode_snapshot_bytes_inner(bytes: &[u8]) -> Result<Snapshot, SnapshotDecodeFail> {
+    if super::wal_crypto::is_encrypted_snapshot_bytes(bytes) {
+        let plain =
+            super::wal_crypto::open_encrypted_snapshot_bytes(bytes, None).map_err(SnapshotDecodeFail::Limit)?;
+        return decode_snapshot_bytes_inner(&plain);
+    }
     if bytes.len() >= 5 && bytes[1..5] == SNAPSHOT_MAGIC {
         let compressor = bytes[0];
         let compressed_data = &bytes[5..];

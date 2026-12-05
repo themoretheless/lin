@@ -187,6 +187,9 @@ pub(crate) struct StoreDiskTier {
     pub tables: BTreeMap<String, DiskColLazy>,
     pub native_disk: bool,
     pub writer_lock: Option<Arc<std::fs::File>>,
+    /// Sticky lazy-materialization failure. Legacy row-slice accessors cannot return
+    /// `Result`, so query boundaries must check this instead of accepting empty rows.
+    pub read_error: OnceLock<Error>,
 }
 
 impl StoreDiskTier {
@@ -1049,10 +1052,13 @@ impl Store {
                 Some((rc, existing.rows))
             } else {
                 let mut out = Vec::with_capacity(rc);
-                d.engine.scan_projected(name, None, |r| {
+                if let Err(error) = d.engine.scan_projected(name, None, |r| {
                     out.push(r.clone());
                     Ok(true)
-                })?;
+                }) {
+                    let _ = d.read_error.set(error.clone());
+                    return Err(error);
+                }
                 Some((rc, out))
             }
         } else {
@@ -1133,11 +1139,16 @@ impl Store {
                     },
                 );
             }
+            let read_error = OnceLock::new();
+            if let Some(error) = d.read_error.get() {
+                let _ = read_error.set(error.clone());
+            }
             StoreDiskTier {
                 engine: eng_snap,
                 tables,
                 native_disk: d.native_disk,
                 writer_lock: None,
+                read_error,
             }
         });
         let docs_title_packed = OnceLock::new();
@@ -1534,6 +1545,9 @@ impl Store {
                 name,
                 stub,
                 reverse_of,
+                from_col,
+                to_col,
+                fields,
             } => {
                 self.extra_rels.insert(
                     name.clone(),
@@ -1541,6 +1555,9 @@ impl Store {
                         name: name.clone(),
                         stub: *stub,
                         reverse_of: reverse_of.clone(),
+                        from_col: from_col.clone(),
+                        to_col: to_col.clone(),
+                        fields: fields.clone(),
                     },
                 );
             }
@@ -1676,6 +1693,28 @@ impl Store {
             self.promote_disk_col(&name);
         }
         self.promote_cold_graph();
+        self.promoted_mem_backup()
+    }
+
+    /// Strict variant for pins and migrations: refuse to capture a partial image after
+    /// a cold segment read failure.
+    pub fn try_mem_backup_pin(&mut self) -> Result<MemBackup, Error> {
+        self.flush_fts_deferred_docs();
+        self.ensure_facts_rows();
+        self.check_cold_read_health()?;
+        let disk_names: Vec<String> = self
+            .disk
+            .as_ref()
+            .map(|d| d.tables.keys().cloned().collect())
+            .unwrap_or_default();
+        for name in disk_names {
+            self.try_promote_disk_col(&name)?;
+        }
+        self.promote_cold_graph();
+        Ok(self.promoted_mem_backup())
+    }
+
+    fn promoted_mem_backup(&self) -> MemBackup {
         MemBackup {
             r#gen: self.r#gen,
             embed_id: self.embed_id.clone(),
@@ -2278,6 +2317,23 @@ impl Store {
             .unwrap_or(&[])
     }
 
+    /// Fallible counterpart to the legacy row-slice accessor. Unlike [`Self::collection`],
+    /// this reports cold-tier decode/I/O failures instead of exposing the compatibility
+    /// empty slice used by legacy internal callers.
+    pub fn try_collection(&self, name: &str) -> Result<&[Row], Error> {
+        let rows = self.collection(name);
+        self.check_cold_read_health()?;
+        Ok(rows)
+    }
+
+    /// Return a previously recorded lazy cold-read failure at execution boundaries.
+    pub(crate) fn check_cold_read_health(&self) -> Result<(), Error> {
+        if let Some(error) = self.disk.as_ref().and_then(|d| d.read_error.get()) {
+            return Err(error.clone());
+        }
+        Ok(())
+    }
+
     /// Cache-friendly row count lookup (O(1) via FxHashMap / DiskColLazy, avoids materializing disk tables)
     #[inline]
     pub fn get_col_count(&self, collection: &str) -> usize {
@@ -2364,13 +2420,11 @@ impl Store {
             return cached;
         }
         let mut rows = Vec::with_capacity(lazy.row_count);
-        if d.engine
-            .scan_projected(name, None, |r| {
-                rows.push(r.clone());
-                Ok(true)
-            })
-            .is_err()
-        {
+        if let Err(error) = d.engine.scan_projected(name, None, |r| {
+            rows.push(r.clone());
+            Ok(true)
+        }) {
+            let _ = d.read_error.set(error);
             return EMPTY_LAZY_ROWS.get_or_init(|| LazyRows {
                 rows: Vec::new(),
                 by_id: OnceLock::new(),
@@ -2998,6 +3052,9 @@ impl Store {
             let r_idx = self.retired_rows.len();
             self.retired_rows.push(doomed);
             self.fts_deferred_doc_swaps.push((p, r_idx, last));
+            if let Some(fts) = self.fts.get_mut("docs") {
+                fts.invalidate_v3();
+            }
             let hint = self
                 .last_doc_id_idx
                 .load(std::sync::atomic::Ordering::Relaxed);
@@ -4929,6 +4986,17 @@ impl Store {
                 return None;
             }
             return Some(idx.seek_count(use_, now));
+        }
+        // Branches that all target one index with full-key equalities cannot overlap (one key per
+        // row), so sum their posting cardinalities instead of materializing every position.
+        let label = &uses[0].def.label();
+        if uses[1..].iter().all(|u| u.def.label() == *label) {
+            let idx = self.indexes.get(label)?;
+            if idx.def.collection == collection
+                && let Some(count) = idx.eq_union_count(uses, now)
+            {
+                return Some(count);
+            }
         }
         // OR branches may overlap — dedupe via seek.
         Some(self.index_seek(collection, uses, now)?.len())

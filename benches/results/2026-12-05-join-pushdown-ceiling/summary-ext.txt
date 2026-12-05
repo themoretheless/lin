@@ -1,0 +1,29 @@
+case                                         role           pushdown ns  no-pushdown ns   gain %  rounds on<off
+---------------------------------------------------------------------------------------------------------------
+compare/join_pushdown/lin                    target              2972.3        131604.2    +97.7        12/12  ratio x44.28
+compare/join_pushdown_generic/lin            target              1861.7         10926.4    +83.0        12/12  ratio x5.87
+compare/cold_join_filter/duckdb              control          2344792.0       3153625.0    +25.6         7/12
+compare/cold_join_filter/sqlite              control          2358000.0       3015416.5    +21.8         6/12
+compare/cold_join_inner/duckdb               control          2739417.0       3312688.0    +17.3         4/12
+compare/cold_join_inner/sqlite               control          6437271.0       6723999.5     +4.3         4/12
+compare/join_filter/duckdb                   control          4076584.0       3035958.5    -34.3         4/12
+compare/join_filter/sqlite                   control          3512729.5       2240708.5    -56.8         6/12
+compare/join_inner/duckdb                    control          4185500.0       5497250.0    +23.9         4/12
+compare/join_inner/sqlite                    control          8130854.0       7550438.0     -7.7         4/12
+compare/cold_join_filter/lin                 lin-unreach       153375.0        148854.0     -3.0         2/12
+compare/cold_join_inner/lin                  lin-unreach       169166.5        170416.5     +0.7         7/12
+compare/cold_join_pushdown/lin               lin-aa-gated       49333.0         45385.5     -8.7         5/12
+compare/join_filter/lin                      lin-unreach       105085.9        104208.0     -0.8         7/12
+compare/join_filter/lin_cursor               lin-unreach       181083.5        179084.0     -1.1         4/12
+compare/join_inner/lin                       lin-unreach       178937.5        188541.5     +5.1         5/12
+compare/join_inner/lin_cursor                lin-unreach       378562.5        345760.2     -9.5         2/12
+compare/join_inner/lin_cursor_projected      lin-unreach       329729.5        335979.0     +1.9         5/12
+compare/join_phase/lin_cursor_open           lin-unreach          604.3           689.5    +12.3        10/12
+compare/join_phase/lin_cursor_scan_project   lin-unreach       412104.5        450541.5     +8.5         9/12
+compare/join_phase/lin_cursor_scan_projected_row lin-unreach       447593.8        457166.5     +2.1         6/12
+
+control gain range over the same rounds: -56.8% .. +25.6%  (a lin delta must clear this band)
+
+# Post-round label correction (not a re-measurement): summary-ext-as-run.txt keeps this table as printed during the
+# round, with cold_join_pushdown/lin labelled "target". Code reading showed the case never reaches the
+# gated disk site, so it is an A/A leak check; the numbers themselves are byte-identical.

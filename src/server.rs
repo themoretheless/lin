@@ -43,6 +43,8 @@ const ERR_UNAUTHORIZED: u8 = 1;
 const ERR_STALE_REPLICA: u8 = 2;
 const ERR_READ_ONLY_FOLLOWER: u8 = 3;
 const ERR_WORKLOAD_LIMIT: u8 = 4;
+/// Write is durable on the primary but the configured quorum was not reached before timeout.
+const ERR_QUORUM_UNCONFIRMED: u8 = 5;
 
 fn io_err(e: impl fmt::Display) -> Error {
     Error::runtime(format!("lin server io: {e}"))
@@ -54,6 +56,8 @@ fn wire_err(code: u8, msg: &str) -> Error {
         ERR_STALE_REPLICA => Error::runtime(format!("stale_replica: {msg}")),
         ERR_READ_ONLY_FOLLOWER => Error::runtime(format!("read_only_follower: {msg}")),
         ERR_WORKLOAD_LIMIT => Error::runtime(format!("workload_limit: {msg}")),
+        ERR_QUORUM_UNCONFIRMED => Error::runtime(format!("quorum_unconfirmed: {msg}"))
+            .with_code(crate::error::ErrorCode::DeadlineExceeded),
         _ => Error::runtime(msg),
     }
 }
@@ -243,6 +247,14 @@ pub struct ServerConfig {
     /// governed by shutdown polling and `io_timeout` applies to in-progress reads only).
     /// `Duration::ZERO` disables the deadline.
     pub handshake_timeout: Duration,
+    /// Optional synchronous / semi-synchronous `M-of-N` quorum replication policy on a Primary
+    /// server: every write / batch commit blocks after local WAL sync until at least `min_acks`
+    /// distinct followers confirm durable replication of `>= commit_gen` (either via `OP_PULL_SYNC`
+    /// or via an attached [`crate::ship::ShipWalHub`]).
+    pub replication_quorum: Option<crate::ship::ReplicationQuorum>,
+    /// Optional shared [`crate::ship::ShipWalHub`] notified on primary commits and queried
+    /// alongside RPC replicas for `M-of-N` quorum acknowledgments.
+    pub ship_hub: Option<Arc<crate::ship::ShipWalHub>>,
 }
 
 impl Default for ServerConfig {
@@ -263,6 +275,8 @@ impl Default for ServerConfig {
             io_timeout: Duration::from_secs(30),
             max_connections: 1024,
             handshake_timeout: Duration::from_secs(10),
+            replication_quorum: None,
+            ship_hub: None,
         }
     }
 }
@@ -292,6 +306,7 @@ impl fmt::Debug for ServerConfig {
             .field("io_timeout", &self.io_timeout)
             .field("max_connections", &self.max_connections)
             .field("handshake_timeout", &self.handshake_timeout)
+            .field("replication_quorum", &self.replication_quorum)
             .finish()
     }
 }
@@ -669,6 +684,7 @@ struct ServerState {
     listen_addr: String,
     active_conns: AtomicUsize,
     replicas: Mutex<BTreeMap<String, (u64, Instant)>>,
+    replica_ack_cv: Condvar,
     max_replica_lag_gens: AtomicU64,
     config: ServerConfig,
     /// Operator-configured base policy captured from the `Db` at startup (set by
@@ -692,6 +708,60 @@ impl ServerState {
         if let Ok(mut g) = self.gen_state.lock() {
             *g = cur_gen;
             self.gen_cv.notify_all();
+        }
+        if let Some(ref hub) = self.config.ship_hub {
+            hub.notify_commit(cur_gen);
+        }
+    }
+
+    fn wait_for_write_quorum(&self, target_gen: u64) -> Result<(), (u8, String)> {
+        let Some(quorum) = self.config.replication_quorum else {
+            return Ok(());
+        };
+        if quorum.min_acks == 0 || target_gen == 0 {
+            return Ok(());
+        }
+        let deadline = Instant::now() + quorum.timeout;
+        loop {
+            let mut acked_ids = rustc_hash::FxHashSet::default();
+            if let Ok(guard) = self.replicas.lock() {
+                for (id, &(rgen, _)) in guard.iter() {
+                    if rgen >= target_gen {
+                        acked_ids.insert(id.clone());
+                    }
+                }
+            }
+            if let Some(ref hub) = self.config.ship_hub {
+                for st in hub.replica_statuses() {
+                    if st.since_gen >= target_gen {
+                        acked_ids.insert(st.follower_id);
+                    }
+                }
+            }
+            if acked_ids.len() >= quorum.min_acks {
+                return Ok(());
+            }
+            if self.shutdown.load(Ordering::Acquire) {
+                return Err((ERR_RUNTIME, "server shutting down during quorum wait".to_string()));
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err((
+                    ERR_QUORUM_UNCONFIRMED,
+                    format!(
+                        "quorum_timeout: commit gen {target_gen} acknowledged by {}/{} followers within {:?}",
+                        acked_ids.len(),
+                        quorum.min_acks,
+                        quorum.timeout
+                    ),
+                ));
+            }
+            let slice = (deadline - now).min(Duration::from_millis(15));
+            if let Ok(guard) = self.replicas.lock() {
+                let _ = self.replica_ack_cv.wait_timeout(guard, slice);
+            } else {
+                thread::sleep(slice);
+            }
         }
     }
 
@@ -885,6 +955,7 @@ impl LinServer {
             listen_addr: addr.to_string(),
             active_conns: AtomicUsize::new(0),
             replicas: Mutex::new(BTreeMap::new()),
+            replica_ack_cv: Condvar::new(),
             max_replica_lag_gens: AtomicU64::new(0),
             config: config.clone(),
             base_policy,
@@ -1327,6 +1398,10 @@ fn pull_and_apply_wait(
     let payload = primary.pull_sync_wait(cur_gen, false, wait_ms, follower_id)?;
     let progressed = !matches!(payload, PullSyncPayload::UpToDate { .. });
     let new_gen = apply_sync_payload(state, primary, payload, follower_id)?;
+    if progressed && new_gen > cur_gen && follower_id.is_some() {
+        // Confirm durable apply immediately so any primary `M-of-N` quorum barrier wakes in <1ms!
+        let _ = primary.pull_sync_wait(new_gen, false, 0, follower_id);
+    }
     Ok((new_gen, progressed))
 }
 
@@ -1801,6 +1876,7 @@ fn handle_execute(
             approx_bytes,
             ack_chan,
         )?;
+        state.wait_for_write_quorum(ack.r#gen)?;
         let elapsed_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
         encode_execute_ok(
             out,
@@ -1873,6 +1949,7 @@ fn handle_insert_batch(
         approx_bytes,
         ack_chan,
     )?;
+    state.wait_for_write_quorum(ack.r#gen)?;
     let elapsed_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
     encode_execute_ok(
         out,
@@ -1966,12 +2043,20 @@ fn record_replica_progress(state: &ServerState, follower_id: Option<&str>, repor
     let Some(id) = follower_id.filter(|s| !s.is_empty() && s.len() <= 256) else {
         return;
     };
+    // A follower restored from a newer backup can report a generation above ours. Accepting
+    // it verbatim would satisfy every future quorum target without any replication.
+    let reported_gen = reported_gen.min(state.current_gen());
     if let Ok(mut guard) = state.replicas.lock() {
         if let Some(entry) = guard.get_mut(id) {
-            *entry = (reported_gen, Instant::now());
+            entry.0 = entry.0.max(reported_gen);
+            entry.1 = Instant::now();
         } else if guard.len() < 256 {
             guard.insert(id.to_string(), (reported_gen, Instant::now()));
         }
+        state.replica_ack_cv.notify_all();
+    }
+    if let Some(ref hub) = state.config.ship_hub {
+        hub.record_ack(id, reported_gen);
     }
 }
 

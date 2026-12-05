@@ -345,7 +345,7 @@ impl FtsInner {
 
 impl FtsIndex {
     #[inline]
-    fn invalidate_v3(&mut self) {
+    pub(crate) fn invalidate_v3(&mut self) {
         if self.v3_cache.get().is_some() {
             self.v3_cache = Arc::new(std::sync::OnceLock::new());
         }

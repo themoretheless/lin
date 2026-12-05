@@ -85,9 +85,8 @@ use super::snapshot::{
     decode_snapshot_bytes_checked, validate_msgpack_header_limits,
 };
 use super::types::{
-    Head, LOG_MAGIC_CHAINED, LOG_MAGIC_CHECKSUM, LOG_MAGIC_V1, LOG_MAGIC_V2, LogRecord,
-    MAX_RECORD, Pack,
-    SNAPSHOT_MAGIC, SnapshotHeader,
+    Head, LOG_MAGIC_CHAINED, LOG_MAGIC_CHECKSUM, LOG_MAGIC_ENCRYPTED, LOG_MAGIC_V1, LOG_MAGIC_V2,
+    LogRecord, MAX_RECORD, Pack, SNAPSHOT_MAGIC, SnapshotHeader,
 };
 use super::wal::{
     decode_frame, head_path, io_err, log_path, snapshot_path, validate_data_dir,
@@ -382,6 +381,7 @@ fn inspect_wal_slice(full_bytes: &[u8], start_offset: u64) -> (WalInspectionRepo
             || head == LOG_MAGIC_V2
             || head == LOG_MAGIC_CHECKSUM
             || head == LOG_MAGIC_CHAINED
+            || head == LOG_MAGIC_ENCRYPTED
         {
             if pos + 8 > total_len {
                 let rem = total_len - pos;

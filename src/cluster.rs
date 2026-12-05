@@ -13,8 +13,8 @@ use std::time::Instant;
 use smallvec::SmallVec;
 
 use crate::ast::{
-    AggFunc, AggSpec, BinStep, CmpOp, Decl, EdgeTarget, GroupExpr, GroupKey, MatchHop, Pred, Query,
-    Record, SearchMode, Source, Step, Stmt, TypeExpr, Value,
+    AggFunc, AggSpec, BinStep, CmpOp, Decl, EdgeLit, EdgeTarget, GraphAlgoOp, GroupExpr, GroupKey,
+    MatchKind, Pred, Query, Record, SearchMode, Source, Step, Stmt, TypeExpr, Value,
 };
 use crate::batch::{Column, RecordBatch};
 use crate::error::Error;
@@ -532,24 +532,6 @@ fn write_by_list(out: &mut String, by: &[GroupKey]) {
     out.push(']');
 }
 
-fn write_hop(out: &mut String, h: &MatchHop) {
-    out.push_str(if h.reverse { "<-[" } else { "-[" });
-    if let Some(e) = h.edge.as_deref() {
-        out.push_str(e);
-        out.push(':');
-    }
-    out.push_str(&h.rel);
-    if !(h.min_depth == 1 && h.max_depth == 1) {
-        if h.min_depth == h.max_depth {
-            let _ = write!(out, "*{}", h.min_depth);
-        } else {
-            let _ = write!(out, "*{}..{}", h.min_depth, h.max_depth);
-        }
-    }
-    out.push_str(if h.reverse { "]- " } else { "]-> " });
-    out.push_str(&h.bind);
-}
-
 fn write_step(out: &mut String, step: &Step) {
     match step {
         Step::Filter(p) => {
@@ -603,8 +585,12 @@ fn write_step(out: &mut String, step: &Step) {
                 let _ = write!(out, "graph {rel}");
             }
         },
-        Step::Match { start, hops } => {
-            out.push_str("match ");
+        Step::Match { kind, start, hops } => {
+            match kind {
+                MatchKind::Required => out.push_str("match "),
+                MatchKind::Optional => out.push_str("optional match "),
+                MatchKind::Anti => out.push_str("not match "),
+            }
             if let Some(s) = start {
                 out.push_str(s);
                 out.push(' ');
@@ -613,7 +599,46 @@ fn write_step(out: &mut String, step: &Step) {
                 if i > 0 {
                     out.push(' ');
                 }
-                write_hop(out, h);
+                let _ = write!(out, "{h}");
+            }
+        }
+        Step::ShortestPath {
+            rel,
+            goal,
+            weighted,
+            max_depth,
+        } => {
+            let _ = write!(out, "shortest_path {rel} to ");
+            write_value(out, goal);
+            if *weighted {
+                out.push_str(" weighted");
+            }
+            if let Some(d) = max_depth {
+                let _ = write!(out, " depth={d}");
+            }
+        }
+        Step::GraphAlgo(op) => match op {
+            GraphAlgoOp::PageRank { rel, .. } => {
+                let _ = write!(out, "graph_algo pagerank {rel}");
+            }
+            GraphAlgoOp::ConnectedComponents { rel } => match rel {
+                Some(r) => {
+                    let _ = write!(out, "graph_algo connected_components rel={r}");
+                }
+                None => out.push_str("graph_algo connected_components"),
+            },
+            GraphAlgoOp::WcojTriangles {
+                rel_ab,
+                rel_bc,
+                rel_ac,
+            } => {
+                let _ = write!(out, "graph_algo wcoj_triangles {rel_ab} {rel_bc} {rel_ac}");
+            }
+        },
+        Step::GraphRag { query, rel } => {
+            let _ = write!(out, "graph_rag {query:?}");
+            if let Some(r) = rel {
+                let _ = write!(out, " rel={r}");
             }
         }
         Step::Search { mode, query } => match mode {
@@ -825,11 +850,37 @@ fn fmt_decl(d: &Decl) -> String {
             }
             out.push_str(" }");
         }
-        Decl::Rel { name, stub } => {
+        Decl::Rel {
+            name,
+            stub,
+            from_col,
+            to_col,
+            fields,
+        } => {
             if *stub {
                 let _ = write!(out, "rel stub {name}");
             } else {
                 let _ = write!(out, "rel {name}");
+            }
+            if from_col.is_some() || to_col.is_some() {
+                let _ = write!(
+                    out,
+                    ": {} -> {}",
+                    from_col.as_deref().unwrap_or("any"),
+                    to_col.as_deref().unwrap_or("any")
+                );
+            }
+            if !fields.is_empty() {
+                out.push_str(" { ");
+                for (i, (k, t)) in fields.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    out.push_str(k);
+                    out.push_str(": ");
+                    write_type_expr(&mut out, t);
+                }
+                out.push_str(" }");
             }
         }
         Decl::RelReverse { name, of } => {
@@ -1075,6 +1126,15 @@ impl ShardRouter {
             quotas: Quotas::default(),
             next_id: AtomicU64::new(1),
         })
+    }
+
+    pub fn with_embedder(mut self, embedder: Arc<dyn crate::embed::Embedder>) -> Self {
+        let coord = self
+            .coord_db
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.coord_db = Mutex::new(coord.with_embedder(embedder));
+        self
     }
 
     pub fn num_shards(&self) -> usize {
@@ -1561,6 +1621,36 @@ impl ShardRouter {
                     self.config.strategy,
                 );
                 let dsl = fmt_delete(collection, pred, cas.as_deref(), *cas_each);
+                self.fanout_write(&target, &dsl)
+            }
+            Stmt::AppendEdges { edges } => self.exec_sharded_append_edges(edges),
+            Stmt::DeleteEdge { rel, from, to } => {
+                let mut dsl = format!("delete edge {rel} ");
+                write_value(&mut dsl, from);
+                dsl.push_str(" -> ");
+                write_value(&mut dsl, to);
+                let target = match shard_hash_value(from) {
+                    Some(h) => vec![pick_shard(h, self.shards.len(), self.config.strategy)],
+                    None => (0..self.shards.len()).collect(),
+                };
+                self.fanout_write(&target, &dsl)
+            }
+            Stmt::UpdateEdge {
+                rel,
+                from,
+                to,
+                props,
+            } => {
+                let mut dsl = format!("update edge {rel} ");
+                write_value(&mut dsl, from);
+                dsl.push_str(" -> ");
+                write_value(&mut dsl, to);
+                dsl.push(' ');
+                write_record(&mut dsl, props);
+                let target = match shard_hash_value(from) {
+                    Some(h) => vec![pick_shard(h, self.shards.len(), self.config.strategy)],
+                    None => (0..self.shards.len()).collect(),
+                };
                 self.fanout_write(&target, &dsl)
             }
             Stmt::Query(q) => {
@@ -2247,6 +2337,9 @@ impl ShardRouter {
         });
 
         if !can_split_sort_topk {
+            if let Some(res) = self.try_distributed_graph_query(q, now, t0)? {
+                return Ok(res);
+            }
             return Err(Error::runtime(
                 "distributed query shape with joins/graph/union requires shard-local or single-shard target",
             ));
@@ -2368,30 +2461,11 @@ impl ShardRouter {
         if let Some((_, mode, search_query)) = re_rank_search
             && rows.len() > 1
         {
-            let has_explicit_score = rows.iter().any(|r| {
-                matches!(
-                    r.get("_score"),
-                    Some(crate::store::Cell::Float(_) | crate::store::Cell::Int(_))
-                )
-            });
-            if has_explicit_score {
-                rows.sort_by(|a, b| {
-                    let sa = match a.get("_score") {
-                        Some(crate::store::Cell::Float(f)) => *f,
-                        Some(crate::store::Cell::Int(i)) => *i as f64,
-                        _ => f64::NEG_INFINITY,
-                    };
-                    let sb = match b.get("_score") {
-                        Some(crate::store::Cell::Float(f)) => *f,
-                        Some(crate::store::Cell::Int(i)) => *i as f64,
-                        _ => f64::NEG_INFINITY,
-                    };
-                    sb.total_cmp(&sa)
-                });
-            } else {
-                let ranker = Db::empty();
-                rows = ranker.search_rows(&rows, mode, &search_query)?;
-            }
+            let ranker = self
+                .coord_db
+                .lock()
+                .map_err(|_| Error::runtime("cluster coordinator lock poisoned"))?;
+            rows = ranker.search_rows(&rows, mode, &search_query)?;
         }
 
         rows = apply_coordinator_post_steps(rows, post, now, &self.quotas)?;
@@ -2586,6 +2660,391 @@ impl ShardRouter {
         }
         Ok((max_gen, all_rows))
     }
+
+    /// Scatter `append edges [...]` to each edge's source-vertex shard (`pick_shard(hash(from))`).
+    fn exec_sharded_append_edges(&self, edges: &[EdgeLit]) -> Result<ExecutionReceipt, Error> {
+        if edges.is_empty() {
+            return Ok(ExecutionReceipt {
+                r#gen: self.max_shard_gen(),
+                affected: 0,
+                elapsed_us: 0,
+                group_size: 1,
+                batch: None,
+                message: None,
+            });
+        }
+        let num_shards = self.shards.len();
+        let mut buckets: Vec<Vec<&EdgeLit>> = (0..num_shards).map(|_| Vec::new()).collect();
+        for (idx, e) in edges.iter().enumerate() {
+            let s = match shard_hash_value(&e.from) {
+                Some(h) => pick_shard(h, num_shards, self.config.strategy),
+                None => idx % num_shards,
+            };
+            buckets[s].push(e);
+        }
+        let work: Vec<(usize, String)> = buckets
+            .into_iter()
+            .enumerate()
+            .filter(|(_, es)| !es.is_empty())
+            .map(|(s, es)| {
+                let mut dsl = String::from("append edges [");
+                for (i, e) in es.iter().enumerate() {
+                    if i > 0 {
+                        dsl.push_str(", ");
+                    }
+                    dsl.push_str(&e.rel);
+                    dsl.push(' ');
+                    write_value(&mut dsl, &e.from);
+                    dsl.push_str(" -> ");
+                    write_value(&mut dsl, &e.to);
+                    if let Some(p) = &e.props {
+                        dsl.push(' ');
+                        write_record(&mut dsl, p);
+                    }
+                }
+                dsl.push(']');
+                (s, dsl)
+            })
+            .collect();
+        let mut total_affected = 0usize;
+        let mut max_gen = 0u64;
+        for (shard_idx, dsl) in work {
+            let r = self.shards[shard_idx].execute(&dsl)?;
+            total_affected = total_affected.saturating_add(r.affected);
+            max_gen = max_gen.max(r.r#gen);
+        }
+        Ok(ExecutionReceipt {
+            r#gen: max_gen,
+            affected: total_affected,
+            elapsed_us: 0,
+            group_size: 1,
+            batch: None,
+            message: None,
+        })
+    }
+
+    /// Distributed multi-shard frontier exchange for `Step::Hop` and `Step::ShortestPath`,
+    /// and iterative BSP message passing for `Step::GraphAlgo(PageRank)`.
+    fn try_distributed_graph_query(
+        &self,
+        q: &Query,
+        now: i64,
+        t0: Instant,
+    ) -> Result<Option<(Vec<Row>, ClusterStats, Query)>, Error> {
+        let Source::Collection(col_name) = &q.source else {
+            return Ok(None);
+        };
+        let graph_pos = q.steps.iter().position(|s| {
+            matches!(
+                s,
+                Step::Hop { .. } | Step::ShortestPath { .. } | Step::GraphAlgo(_)
+            )
+        });
+        let Some(g_idx) = graph_pos else {
+            return Ok(None);
+        };
+        let pre = &q.steps[..g_idx];
+        if !pre.iter().all(|s| matches!(s, Step::Filter(_))) {
+            return Ok(None);
+        }
+        let post = &q.steps[g_idx + 1..];
+        let all_shards: Vec<usize> = (0..self.shards.len()).collect();
+        let mut max_gen = 0u64;
+
+        match &q.steps[g_idx] {
+            Step::Hop { rel, depth } => {
+                let d = depth.unwrap_or(1).max(1) as usize;
+                let seed_q = Query {
+                    source: q.source.clone(),
+                    steps: {
+                        let mut s = pre.to_vec();
+                        s.push(Step::Take { n: None });
+                        s
+                    },
+                    explain: None,
+                    ignore_filter: q.ignore_filter,
+                };
+                let (g0, seed_rows) = self.fanout_query_rows(&all_shards, &fmt_query(&seed_q))?;
+                max_gen = max_gen.max(g0);
+                let mut seen: BTreeSet<String> = BTreeSet::new();
+                let mut frontier: Vec<String> = Vec::new();
+                for r in &seed_rows {
+                    if let Some(id) = r.get("id").and_then(Cell::text)
+                        && seen.insert(id.to_string())
+                    {
+                        frontier.push(id.to_string());
+                    }
+                    if let Some(uri) = r.get("uri").and_then(Cell::text)
+                        && seen.insert(uri.to_string())
+                    {
+                        frontier.push(uri.to_string());
+                    }
+                }
+                let mut reached_ids: Vec<String> = Vec::new();
+                for _ in 0..d {
+                    if frontier.is_empty() {
+                        break;
+                    }
+                    let mut by_shard: Vec<Vec<String>> =
+                        (0..self.shards.len()).map(|_| Vec::new()).collect();
+                    for f_id in &frontier {
+                        let h = hash_bytes_tagged(5, f_id.as_bytes());
+                        let s = pick_shard(h, self.shards.len(), self.config.strategy);
+                        by_shard[s].push(f_id.clone());
+                    }
+                    let mut next_frontier = Vec::new();
+                    for (s_idx, keys) in by_shard.into_iter().enumerate() {
+                        if keys.is_empty() {
+                            continue;
+                        }
+                        let list_str = keys
+                            .iter()
+                            .map(|k| format!("{k:?}"))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let edge_dsl =
+                            format!("{col_name} | id in [{list_str}] | graph {rel} | take all");
+                        let (batch, rec) = self.shards[s_idx]
+                            .query_with_consistency(&edge_dsl, self.config.client.consistency)?;
+                        max_gen = max_gen.max(rec.r#gen);
+                        for erow in batch.into_rows() {
+                            if let Some(to_s) = erow.get("to").and_then(Cell::text)
+                                && seen.insert(to_s.to_string())
+                            {
+                                next_frontier.push(to_s.to_string());
+                                reached_ids.push(to_s.to_string());
+                            }
+                        }
+                    }
+                    frontier = next_frontier;
+                }
+                let mut out_rows = if reached_ids.is_empty() {
+                    Vec::new()
+                } else {
+                    reached_ids.sort();
+                    let list_str = reached_ids
+                        .iter()
+                        .map(|k| format!("{k:?}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let target_col = self
+                        .coord_db
+                        .lock()
+                        .ok()
+                        .and_then(|db| {
+                            db.catalog
+                                .rel(rel)
+                                .and_then(|r| r.to_col.clone())
+                                .filter(|c| c != "any")
+                        })
+                        .unwrap_or_else(|| col_name.clone());
+                    let fetch_dsl = format!("{target_col} | id in [{list_str}] | take all");
+                    let (gf, mut fetched) = self.fanout_query_rows(&all_shards, &fetch_dsl)?;
+                    max_gen = max_gen.max(gf);
+                    fetched.sort_by(|a, b| {
+                        let ia = a.get("id").and_then(Cell::text).unwrap_or("");
+                        let ib = b.get("id").and_then(Cell::text).unwrap_or("");
+                        ia.cmp(ib)
+                    });
+                    fetched
+                };
+                out_rows = apply_coordinator_post_steps(out_rows, post, now, &self.quotas)?;
+                if !post.iter().any(|s| matches!(s, Step::Take { .. })) && out_rows.len() > 50 {
+                    out_rows.truncate(50);
+                }
+                let elapsed_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+                Ok(Some((
+                    out_rows,
+                    ClusterStats {
+                        shards_queried: self.shards.len(),
+                        total_shards: self.shards.len(),
+                        max_gen,
+                        elapsed_us,
+                    },
+                    q.clone(),
+                )))
+            }
+            Step::ShortestPath {
+                rel,
+                goal,
+                weighted,
+                max_depth,
+                ..
+            } => {
+                if *weighted {
+                    return Err(Error::runtime(
+                        "weighted shortest_path is not supported on a sharded cluster; run it on one shard or use unweighted shortest_path",
+                    ));
+                }
+                let goal_s = match goal {
+                    Value::String(s) => s.to_string(),
+                    Value::Name(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                let max_d = max_depth.unwrap_or(64);
+                let seed_q = Query {
+                    source: q.source.clone(),
+                    steps: {
+                        let mut s = pre.to_vec();
+                        s.push(Step::Take { n: None });
+                        s
+                    },
+                    explain: None,
+                    ignore_filter: q.ignore_filter,
+                };
+                let (g0, seed_rows) = self.fanout_query_rows(&all_shards, &fmt_query(&seed_q))?;
+                max_gen = max_gen.max(g0);
+                let mut out_rows = Vec::new();
+                for srow in &seed_rows {
+                    let Some(start_s) = srow.get("id").and_then(Cell::text) else {
+                        continue;
+                    };
+                    if start_s == goal_s {
+                        let mut mr = Row::new();
+                        mr.insert("from", Cell::from_text(start_s));
+                        mr.insert("to", Cell::from_text(&goal_s));
+                        mr.insert("hops", Cell::Int(0));
+                        mr.insert("cost", Cell::Float(0.0));
+                        mr.insert("path", Cell::from_text(start_s));
+                        out_rows.push(mr);
+                        continue;
+                    }
+                    let mut parent: BTreeMap<String, String> = BTreeMap::new();
+                    let mut visited: BTreeSet<String> = BTreeSet::from([start_s.to_string()]);
+                    let mut frontier = vec![start_s.to_string()];
+                    let mut found = false;
+                    for _ in 0..max_d {
+                        if frontier.is_empty() || found {
+                            break;
+                        }
+                        let mut by_shard: Vec<Vec<String>> =
+                            (0..self.shards.len()).map(|_| Vec::new()).collect();
+                        for f_id in &frontier {
+                            let h = hash_bytes_tagged(5, f_id.as_bytes());
+                            let s = pick_shard(h, self.shards.len(), self.config.strategy);
+                            by_shard[s].push(f_id.clone());
+                        }
+                        let mut next_frontier = Vec::new();
+                        for (s_idx, keys) in by_shard.into_iter().enumerate() {
+                            if keys.is_empty() {
+                                continue;
+                            }
+                            let list_str = keys
+                                .iter()
+                                .map(|k| format!("{k:?}"))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            let edge_dsl =
+                                format!("{col_name} | id in [{list_str}] | graph {rel} | take all");
+                            let (batch, rec) = self.shards[s_idx].query_with_consistency(
+                                &edge_dsl,
+                                self.config.client.consistency,
+                            )?;
+                            max_gen = max_gen.max(rec.r#gen);
+                            for erow in batch.into_rows() {
+                                if let (Some(fs), Some(ts)) = (
+                                    erow.get("from").and_then(Cell::text),
+                                    erow.get("to").and_then(Cell::text),
+                                ) && visited.insert(ts.to_string())
+                                {
+                                    parent.insert(ts.to_string(), fs.to_string());
+                                    if ts == goal_s {
+                                        found = true;
+                                        break;
+                                    }
+                                    next_frontier.push(ts.to_string());
+                                }
+                            }
+                        }
+                        frontier = next_frontier;
+                    }
+                    if found {
+                        let mut rev_path = vec![goal_s.clone()];
+                        let mut cur = goal_s.as_str();
+                        while cur != start_s {
+                            let Some(p) = parent.get(cur) else {
+                                break;
+                            };
+                            rev_path.push(p.clone());
+                            cur = p.as_str();
+                        }
+                        rev_path.reverse();
+                        let hops_n = rev_path.len().saturating_sub(1);
+                        let mut mr = Row::new();
+                        mr.insert("from", Cell::from_text(start_s));
+                        mr.insert("to", Cell::from_text(&goal_s));
+                        mr.insert("hops", Cell::Int(hops_n as i64));
+                        mr.insert("cost", Cell::Float(hops_n as f64));
+                        mr.insert("path", Cell::from_text(&rev_path.join(" -> ")));
+                        out_rows.push(mr);
+                    }
+                }
+                out_rows = apply_coordinator_post_steps(out_rows, post, now, &self.quotas)?;
+                let elapsed_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+                Ok(Some((
+                    out_rows,
+                    ClusterStats {
+                        shards_queried: self.shards.len(),
+                        total_shards: self.shards.len(),
+                        max_gen,
+                        elapsed_us,
+                    },
+                    q.clone(),
+                )))
+            }
+            Step::GraphAlgo(GraphAlgoOp::PageRank {
+                rel,
+                damping_bits,
+                iters,
+            }) => {
+                // Collect global edge list across shards via batched frontier scan and run exact BSP PageRank.
+                let edge_dsl = format!("{col_name} | graph {rel} | take all");
+                let (ge, edge_rows) = self.fanout_query_rows(&all_shards, &edge_dsl)?;
+                max_gen = max_gen.max(ge);
+                let mut scratch = Db::empty();
+                if scratch.catalog.rel(rel).is_none() {
+                    let _ = scratch.run(&format!("rel {rel}"));
+                }
+                for er in &edge_rows {
+                    if let (Some(f), Some(t)) = (
+                        er.get("from").and_then(Cell::text),
+                        er.get("to").and_then(Cell::text),
+                    ) {
+                        scratch.store.append_edge_parts(rel, f, t);
+                    }
+                }
+                let mut cfg = crate::graph_analytics::PageRankConfig::default();
+                if let Some(b) = damping_bits {
+                    cfg.damping = f64::from_bits(*b);
+                }
+                if let Some(it) = iters {
+                    cfg.max_iters = *it;
+                }
+                let ranked = scratch.pagerank(rel, cfg, usize::MAX)?;
+                let mut out_rows = Vec::with_capacity(ranked.len());
+                for rv in ranked {
+                    let mut mr = Row::new();
+                    mr.insert("id", Cell::Text(Arc::clone(&rv.vertex)));
+                    mr.insert("vertex", Cell::Text(rv.vertex));
+                    mr.insert("score", Cell::Float(rv.score));
+                    out_rows.push(mr);
+                }
+                out_rows = apply_coordinator_post_steps(out_rows, post, now, &self.quotas)?;
+                let elapsed_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+                Ok(Some((
+                    out_rows,
+                    ClusterStats {
+                        shards_queried: self.shards.len(),
+                        total_shards: self.shards.len(),
+                        max_gen,
+                        elapsed_us,
+                    },
+                    q.clone(),
+                )))
+            }
+            _ => Ok(None),
+        }
+    }
 }
 
 /// Embedded N-shard test/local cluster running N [`LinServer`] instances + a [`ShardRouter`].
@@ -2601,13 +3060,36 @@ impl ShardedCluster {
         shard_keys: BTreeMap<String, String>,
         strategy: ShardStrategy,
     ) -> Result<Self, Error> {
+        Self::start_in_memory_inner(num_shards, shard_keys, strategy, None)
+    }
+
+    /// Start an in-memory cluster whose shards and global re-ranker share one embedder.
+    pub fn start_in_memory_with_embedder(
+        num_shards: usize,
+        shard_keys: BTreeMap<String, String>,
+        strategy: ShardStrategy,
+        embedder: Arc<dyn crate::embed::Embedder>,
+    ) -> Result<Self, Error> {
+        Self::start_in_memory_inner(num_shards, shard_keys, strategy, Some(embedder))
+    }
+
+    fn start_in_memory_inner(
+        num_shards: usize,
+        shard_keys: BTreeMap<String, String>,
+        strategy: ShardStrategy,
+        embedder: Option<Arc<dyn crate::embed::Embedder>>,
+    ) -> Result<Self, Error> {
         if num_shards == 0 {
             return Err(Error::runtime("ShardedCluster requires num_shards >= 1"));
         }
         let mut handles = Vec::with_capacity(num_shards);
         let mut addrs = Vec::with_capacity(num_shards);
         for _ in 0..num_shards {
-            let h = LinServer::start(Db::empty(), ServerConfig::default())?;
+            let db = match &embedder {
+                Some(embedder) => Db::empty().with_embedder(Arc::clone(embedder)),
+                None => Db::empty(),
+            };
+            let h = LinServer::start(db, ServerConfig::default())?;
             addrs.push(h.local_addr().to_string());
             handles.push(h);
         }
@@ -2617,7 +3099,10 @@ impl ShardedCluster {
             strategy,
             ..ShardConfig::default()
         };
-        let router = ShardRouter::connect(cfg)?;
+        let mut router = ShardRouter::connect(cfg)?;
+        if let Some(embedder) = embedder {
+            router = router.with_embedder(embedder);
+        }
         Ok(Self { handles, router })
     }
 

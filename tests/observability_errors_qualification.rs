@@ -699,6 +699,17 @@ fn d45_capability_policy_acl_unsafe_denial_and_offline_execution() {
     );
     assert!(
         default_policy
+            .check_extension_trust(ExtensionTrustBoundary::Sandboxed)
+            .is_err()
+    );
+    assert!(
+        CapabilityPolicy::new()
+            .with_deny_unsafe_ops(false)
+            .check_extension_trust(ExtensionTrustBoundary::Sandboxed)
+            .is_ok()
+    );
+    assert!(
+        default_policy
             .check_extension_trust(ExtensionTrustBoundary::BuiltinVerified)
             .is_ok()
     );

@@ -160,6 +160,7 @@ pub(crate) fn populate_store_from_native_engine(
         tables,
         native_disk: true,
         writer_lock,
+        read_error: OnceLock::new(),
     });
     store.rebuild_indexes();
     store
@@ -198,6 +199,7 @@ fn attach_cold_disk_engine(
             tables,
             native_disk: false,
             writer_lock: None,
+            read_error: OnceLock::new(),
         });
     }
     Ok(())
@@ -233,9 +235,8 @@ impl Store {
         let mut store = populate_store_from_native_engine(eng, cat, Some(Arc::new(lock)));
         store.data_dir = Some(dir.to_path_buf());
         let native_edges_path = dir.join("edges.seg");
-        if native_edges_path.exists()
-            && let Ok(seg) = super::DiskGraphSegment::open_mmap(&native_edges_path)
-        {
+        if native_edges_path.exists() {
+            let seg = super::DiskGraphSegment::open_mmap(&native_edges_path)?;
             for e in seg.materialize_edges() {
                 if !cat.rels.contains_key(&e.rel) {
                     store
@@ -245,6 +246,9 @@ impl Store {
                             name: e.rel.clone(),
                             stub: false,
                             reverse_of: None,
+                            from_col: None,
+                            to_col: None,
+                            fields: Vec::new(),
                         });
                 }
                 store.append_edge_parts(&e.rel, &e.from, &e.to);
@@ -272,9 +276,8 @@ impl Store {
         let mut store = populate_store_from_native_engine(eng, cat, None);
         store.data_dir = Some(dir.to_path_buf());
         let native_edges_path = dir.join("edges.seg");
-        if native_edges_path.exists()
-            && let Ok(seg) = super::DiskGraphSegment::open_mmap(&native_edges_path)
-        {
+        if native_edges_path.exists() {
+            let seg = super::DiskGraphSegment::open_mmap(&native_edges_path)?;
             for e in seg.materialize_edges() {
                 if !cat.rels.contains_key(&e.rel) {
                     store
@@ -284,6 +287,9 @@ impl Store {
                             name: e.rel.clone(),
                             stub: false,
                             reverse_of: None,
+                            from_col: None,
+                            to_col: None,
+                            fields: Vec::new(),
                         });
                 }
                 store.append_edge_parts(&e.rel, &e.from, &e.to);
@@ -408,7 +414,29 @@ impl Store {
         };
 
         let fixture_hash = catalog_hash(cat);
-        if !is_cancelled() {
+        let prev_dir_enc = persist::lookup_dir_wal_encryption(dir);
+        persist::register_dir_wal_encryption(dir, cfg.wal_encryption.clone());
+        struct RestoreEncGuard<'a> {
+            dir: &'a Path,
+            prev: Option<persist::WalEncryptionConfig>,
+            armed: bool,
+        }
+        impl Drop for RestoreEncGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    persist::register_dir_wal_encryption(self.dir, self.prev.take());
+                }
+            }
+        }
+        let mut enc_guard = RestoreEncGuard {
+            dir,
+            prev: prev_dir_enc,
+            armed: true,
+        };
+        let _tls_enc_res = persist::with_wal_encryption_scope(
+            cfg.wal_encryption.as_ref(),
+            || -> Result<(Self, Persist), Error> {
+                if !is_cancelled() {
             if let Some(ref rcfg) = cfg.wal_redundancy {
                 let _ = persist::heal_wal_dir(dir, rcfg)?;
             } else if dir.exists()
@@ -644,8 +672,13 @@ impl Store {
             fault_fd_leases,
             redundancy,
             wal_archive: cfg.wal_archive,
+            encryption: cfg.wal_encryption.clone(),
         };
         Ok((store, persist))
+            },
+        )?;
+        enc_guard.armed = false;
+        Ok(_tls_enc_res)
     }
 
     pub(crate) fn open_with_profiled(
@@ -673,7 +706,29 @@ impl Store {
         }
         let (lock, lock_lease) =
             persist::acquire_writer_lock_with_fault(dir, active_fault.as_ref())?;
-        if let Some(ref rcfg) = cfg.wal_redundancy {
+        let prev_dir_enc = persist::lookup_dir_wal_encryption(dir);
+        persist::register_dir_wal_encryption(dir, cfg.wal_encryption.clone());
+        struct RestoreEncGuard<'a> {
+            dir: &'a Path,
+            prev: Option<persist::WalEncryptionConfig>,
+            armed: bool,
+        }
+        impl Drop for RestoreEncGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    persist::register_dir_wal_encryption(self.dir, self.prev.take());
+                }
+            }
+        }
+        let mut enc_guard = RestoreEncGuard {
+            dir,
+            prev: prev_dir_enc,
+            armed: true,
+        };
+        let open_res = persist::with_wal_encryption_scope(
+            cfg.wal_encryption.as_ref(),
+            || -> Result<(Self, Persist, StoreOpenPhases), Error> {
+                if let Some(ref rcfg) = cfg.wal_redundancy {
             let _ = persist::heal_wal_dir(dir, rcfg)?;
         } else if had_existing_files
             && (persist::wal_fec_path(dir).exists() || persist::head_bak_path(dir).exists())
@@ -879,8 +934,13 @@ impl Store {
             fault_fd_leases,
             redundancy,
             wal_archive: cfg.wal_archive,
+            encryption: cfg.wal_encryption.clone(),
         };
         Ok((store, persist, phases))
+            },
+        )?;
+        enc_guard.armed = false;
+        Ok(open_res)
     }
 
     /// Read-only open: replay into memory, do not truncate log or write head.
@@ -1103,11 +1163,43 @@ impl Store {
             self.promote_disk_col(&name);
         }
         self.promote_cold_graph();
+        self.capture_promoted_snapshot(catalog_hash.into(), log_offset)
+    }
+
+    /// Strict snapshot capture for durability-critical internal paths. Unlike the legacy
+    /// compatibility API above, a damaged cold segment must not become an empty backup.
+    pub fn try_capture_snapshot(
+        &mut self,
+        catalog_hash: impl Into<String>,
+    ) -> Result<Snapshot, Error> {
+        self.try_capture_snapshot_at(catalog_hash, 0)
+    }
+
+    pub fn try_capture_snapshot_at(
+        &mut self,
+        catalog_hash: impl Into<String>,
+        log_offset: u64,
+    ) -> Result<Snapshot, Error> {
+        self.ensure_facts_rows();
+        self.check_cold_read_health()?;
+        let disk_names: Vec<String> = self
+            .disk
+            .as_ref()
+            .map(|d| d.tables.keys().cloned().collect())
+            .unwrap_or_default();
+        for name in disk_names {
+            self.try_promote_disk_col(&name)?;
+        }
+        self.promote_cold_graph();
+        Ok(self.capture_promoted_snapshot(catalog_hash.into(), log_offset))
+    }
+
+    fn capture_promoted_snapshot(&mut self, catalog_hash: String, log_offset: u64) -> Snapshot {
         Snapshot {
             r#gen: self.r#gen,
             embed_id: self.embed_id.clone(),
             next_id: self.next_id,
-            catalog_hash: catalog_hash.into(),
+            catalog_hash,
             log_offset,
             collections: (*self.collections).clone(),
             edges: self.edges.to_vec(),
@@ -1206,9 +1298,17 @@ impl Store {
                     of: of.clone(),
                 }
             } else {
+                let fields = r
+                    .fields
+                    .iter()
+                    .map(|(fk, fty)| (fk.clone(), TypeExpr::from_schema_snap_str(fty)))
+                    .collect();
                 Decl::Rel {
                     name: r.name.clone(),
                     stub: r.stub,
+                    from_col: r.from_col.clone(),
+                    to_col: r.to_col.clone(),
+                    fields,
                 }
             };
             let _ = cat.apply_decl(&decl);
@@ -1253,12 +1353,12 @@ impl Store {
     ) -> Result<(), Error> {
         let rec_gen = self.r#gen.saturating_add(1);
         let prev_log_bytes = persist.log_bytes;
+        let append_sync = persist.append_sync();
         {
             let Persist {
                 log,
                 encode_buf,
                 log_bytes,
-                sync,
                 ..
             } = persist;
             persist::append_facts_v2_preencoded(
@@ -1268,7 +1368,7 @@ impl Store {
                 n,
                 encoded_spo,
                 encode_buf,
-                *sync,
+                append_sync,
                 log_bytes,
             )?;
         }
@@ -1295,12 +1395,12 @@ impl Store {
     ) -> Result<(), Error> {
         let prev_log_bytes = persist.log_bytes;
         let rec_gen = self.r#gen.saturating_add(1);
+        let append_sync = persist.append_sync();
         {
             let Persist {
                 log,
                 encode_buf,
                 log_bytes,
-                sync,
                 ..
             } = persist;
             persist::append_record_v1_ref(
@@ -1309,7 +1409,7 @@ impl Store {
                 self.next_id,
                 pack,
                 encode_buf,
-                *sync,
+                append_sync,
                 log_bytes,
             )?;
         }
@@ -1336,7 +1436,7 @@ impl Store {
             next_id: self.next_id,
             pack,
         };
-        let sync = persist.sync;
+        let sync = persist.append_sync();
         let wal_dict = persist.wal_dictionary;
         let prev_log_bytes = persist.log_bytes;
         let rec_gen = rec.r#gen;
@@ -1806,6 +1906,7 @@ impl Store {
                             tables,
                             native_disk: false,
                             writer_lock: None,
+                read_error: OnceLock::new(),
                         });
                     }
                 }
@@ -1869,6 +1970,7 @@ impl Store {
                 all_edges.as_ref(),
                 &persist.catalog_hash,
                 &cold_names,
+                persist.encryption.as_ref(),
             )
             .map_err(stage_err("snapshot_write"))?;
         }
@@ -2042,6 +2144,7 @@ impl Store {
                 tables: BTreeMap::new(),
                 native_disk: false,
                 writer_lock: None,
+                read_error: OnceLock::new(),
             });
         }
         let d = self.disk.as_mut().expect("disk tier initialized");
@@ -2088,6 +2191,7 @@ impl Store {
                 tables: BTreeMap::new(),
                 native_disk: false,
                 writer_lock: None,
+                read_error: OnceLock::new(),
             });
         }
         let (schema, meta) = {
@@ -2136,14 +2240,24 @@ impl Store {
         &mut self,
         cat: &Catalog,
     ) -> Result<(), Error> {
+        let existing_tables: Vec<String> = match self.disk {
+            Some(ref d) if d.native_disk && d.writer_lock.is_some() => {
+                d.engine.manifest.tables.keys().cloned().collect()
+            }
+            _ => return Ok(()),
+        };
+        // Promote any untouched disk-backed tables into `self.collections` BEFORE dropping
+        // tables in `DiskEngine` so unmigrated tables (and `AddFieldWithDefault(Null)`)
+        // never lose their rows (`G-01` / `A-06`).
+        for t in &existing_tables {
+            if self.is_disk_backed(t) {
+                self.try_promote_disk_col(t)?;
+            }
+        }
         let Some(ref mut d) = self.disk else {
             return Ok(());
         };
-        if !d.native_disk || d.writer_lock.is_none() {
-            return Ok(());
-        }
         let eng = d.engine_mut();
-        let existing_tables: Vec<String> = eng.manifest.tables.keys().cloned().collect();
         for t in existing_tables {
             eng.drop_table(&t)?;
         }
@@ -2224,6 +2338,7 @@ fn write_snapshot_stubbing_cold(
     all_edges: &[super::Edge],
     catalog_hash: &str,
     cold_names: &[String],
+    encryption: Option<&persist::WalEncryptionConfig>,
 ) -> Result<(), Error> {
     use std::io::Write as _;
 
@@ -2407,6 +2522,19 @@ fn write_snapshot_stubbing_cold(
         let file = writer.into_inner().map_err(persist::io_err)?;
         persist::sync_file_durable(&file).map_err(persist::io_err_from_os)?;
         drop(file);
+        // The cold snapshot is written through a streaming path, so seal the staged plaintext
+        // before publishing it. Without this, `cold: true` silently defeated WAL/snapshot AEAD.
+        if let Some(cfg) = encryption {
+            let plain = std::fs::read(&tmp).map_err(persist::io_err)?;
+            let sealed = persist::seal_snapshot_bytes(cfg, plain)?;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&tmp)
+                .map_err(persist::io_err)?;
+            f.write_all(&sealed).map_err(persist::io_err)?;
+            persist::sync_file_durable(&f).map_err(persist::io_err_from_os)?;
+        }
         persist::fault_fs::maybe_crash_point("pre_snapshot_rename");
         persist::fault_fs::check_path_op(persist::FaultOp::Rename, path, 0)
             .map_err(persist::io_err_from_os)?;

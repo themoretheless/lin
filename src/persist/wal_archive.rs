@@ -23,8 +23,8 @@ use crate::store::Store;
 
 use super::snapshot::{read_backup, write_backup};
 use super::types::{
-    LOG_MAGIC_CHAINED, LOG_MAGIC_CHECKSUM, LOG_MAGIC_V1, LOG_MAGIC_V2, LogRecord, MAX_RECORD,
-    Snapshot, SyncMode,
+    LOG_MAGIC_CHAINED, LOG_MAGIC_CHECKSUM, LOG_MAGIC_ENCRYPTED, LOG_MAGIC_V1, LOG_MAGIC_V2,
+    LogRecord, MAX_RECORD, Snapshot, SyncMode,
 };
 use super::wal::{
     atomic_write, decode_frame, ensure_dir, io_err, log_path, open_log_read, replay_log,
@@ -236,7 +236,7 @@ pub fn ensure_archive_initialized(
         write_backup(&base_snap_path(data_dir), &empty_snap)?;
         0
     } else {
-        let snap = store.capture_snapshot(catalog_hash);
+        let snap = store.try_capture_snapshot(catalog_hash)?;
         let g = snap.r#gen;
         write_backup(&base_snap_path(data_dir), &snap)?;
         g
@@ -291,6 +291,7 @@ pub fn archive_active_log_before_compact(
         let head: [u8; 4] = raw[pos..pos + 4].try_into().unwrap();
         if head != LOG_MAGIC_CHAINED
             && head != LOG_MAGIC_CHECKSUM
+            && head != LOG_MAGIC_ENCRYPTED
             && head != LOG_MAGIC_V1
             && head != LOG_MAGIC_V2
         {
@@ -444,11 +445,24 @@ pub fn recover_store_at_gen(
             if let Some(mut log) = open_log_read(data_dir)? {
                 let min_g = st.r#gen;
                 replay_log(&mut log, min_g, 0, |rec| {
-                    if rec.r#gen <= target_gen {
-                        st.apply_pack_mem_and_advance(&rec)?;
+                    if rec.r#gen > target_gen {
+                        return Ok(());
                     }
+                    if rec.r#gen != st.r#gen + 1 {
+                        return Err(Error::runtime(format!(
+                            "PITR replay gap: have generation {}, next frame is {} (target {target_gen})",
+                            st.r#gen, rec.r#gen
+                        )));
+                    }
+                    st.apply_pack_mem_and_advance(&rec)?;
                     Ok(())
                 })?;
+            }
+            if st.r#gen != target_gen {
+                return Err(Error::runtime(format!(
+                    "PITR requested generation {target_gen}, but only generation {} is available",
+                    st.r#gen
+                )));
             }
             let mut live = cat.clone();
             st.merge_extras_into(&mut live);
@@ -497,6 +511,12 @@ pub fn recover_store_at_gen(
             f.read_exact(&mut frame_buf).map_err(io_err)?;
             let magic: [u8; 4] = frame_buf[0..4].try_into().unwrap();
             let rec: LogRecord = decode_frame(&magic, &frame_buf[8..])?;
+            if rec.r#gen != store.r#gen + 1 {
+                return Err(Error::runtime(format!(
+                    "PITR archive gap: have generation {}, next archived frame is {} (target {target_gen})",
+                    store.r#gen, rec.r#gen
+                )));
+            }
             store.apply_pack_mem_and_advance(&rec)?;
         }
     }
@@ -507,11 +527,27 @@ pub fn recover_store_at_gen(
     {
         let min_g = store.r#gen;
         replay_log(&mut log, min_g, 0, |rec| {
-            if rec.r#gen <= target_gen && rec.r#gen > store.r#gen {
+            if rec.r#gen > target_gen {
+                return Ok(());
+            }
+            if rec.r#gen > store.r#gen {
+                if rec.r#gen != store.r#gen + 1 {
+                    return Err(Error::runtime(format!(
+                        "PITR live-log gap: have generation {}, next frame is {} (target {target_gen})",
+                        store.r#gen, rec.r#gen
+                    )));
+                }
                 store.apply_pack_mem_and_advance(&rec)?;
             }
             Ok(())
         })?;
+    }
+
+    if store.r#gen != target_gen {
+        return Err(Error::runtime(format!(
+            "PITR requested generation {target_gen}, but only generation {} is available",
+            store.r#gen
+        )));
     }
 
     let mut live_cat = cat.clone();

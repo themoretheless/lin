@@ -130,7 +130,7 @@ fn unknown_scope_field_err(field: &str, scope: &Scope, cat: &Catalog) -> Error {
     }
 }
 
-/// Machine-readable diagnostic category returned by [`check_diagnostics`] (`LIN-0508`).
+pub const MAX_PIPE_GRAPH_DEPTH: i64 = 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DiagnosticKind {
     SyntaxError,
@@ -306,11 +306,19 @@ fn check_in(stmt: &Stmt, cat: &Catalog, env: &Bindings) -> Result<(), Error> {
                 return Err(Error::new("empty list"));
             }
             for e in edges {
-                if cat.rel(&e.rel).is_none() {
+                let Some(rel_def) = cat.rel(&e.rel) else {
                     return Err(Error::new(format!("unknown rel: {}", e.rel)));
-                }
+                };
                 check_value_as(&e.from, Type::Id, cat)?;
                 check_value_as(&e.to, Type::Id, cat)?;
+                if let Some(props) = &e.props {
+                    check_edge_props_record(props, rel_def, cat, false)?;
+                } else if rel_def.fields.values().any(catalog::FieldInfo::is_non_null) {
+                    return Err(Error::new(format!(
+                        "rel `{}` requires non-null edge properties",
+                        e.rel
+                    )));
+                }
             }
         }
         Stmt::Insert {
@@ -334,8 +342,25 @@ fn check_in(stmt: &Stmt, cat: &Catalog, env: &Bindings) -> Result<(), Error> {
             }
             check_records_bulk(records, collection, col, cat)?;
             for e in edges {
-                if cat.rel(&e.rel).is_none() {
+                let Some(rel_def) = cat.rel(&e.rel) else {
                     return Err(Error::new(format!("unknown rel: {}", e.rel)));
+                };
+                if let Some(fc) = &rel_def.from_col
+                    && fc != "any"
+                    && fc != collection
+                {
+                    return Err(Error::new(format!(
+                        "rel `{}` requires source collection `{fc}`, found `{collection}`",
+                        e.rel
+                    )));
+                }
+                if let Some(props) = &e.props {
+                    check_edge_props_record(props, rel_def, cat, false)?;
+                } else if rel_def.fields.values().any(catalog::FieldInfo::is_non_null) {
+                    return Err(Error::new(format!(
+                        "rel `{}` requires non-null edge properties",
+                        e.rel
+                    )));
                 }
             }
         }
@@ -415,6 +440,19 @@ fn check_in(stmt: &Stmt, cat: &Catalog, env: &Bindings) -> Result<(), Error> {
             check_value_as(from, Type::Id, cat)?;
             check_value_as(to, Type::Id, cat)?;
         }
+        Stmt::UpdateEdge {
+            rel,
+            from,
+            to,
+            props,
+        } => {
+            let Some(rel_def) = cat.rel(rel) else {
+                return Err(Error::new(format!("unknown rel: {rel}")));
+            };
+            check_value_as(from, Type::Id, cat)?;
+            check_value_as(to, Type::Id, cat)?;
+            check_edge_props_record(props, rel_def, cat, true)?;
+        }
         Stmt::Let { name, query } => {
             if cat.collection(name).is_some() || name == "catalog" {
                 return Err(Error::new(format!("cannot bind over collection: {name}")));
@@ -472,9 +510,30 @@ fn check_decl(d: &Decl, cat: &Catalog) -> Result<(), Error> {
                 check_type_expr_decl(ty, true, cat)?;
             }
         }
-        Decl::Rel { name, .. } => {
+        Decl::Rel {
+            name,
+            from_col,
+            to_col,
+            fields,
+            ..
+        } => {
             if cat.rel(name).is_some() {
                 return Err(Error::new(format!("rel exists: {name}")));
+            }
+            if let Some(fc) = from_col
+                && fc != "any"
+                && cat.collection(fc).is_none()
+            {
+                return Err(unknown_collection_err(fc, cat, None));
+            }
+            if let Some(tc) = to_col
+                && tc != "any"
+                && cat.collection(tc).is_none()
+            {
+                return Err(unknown_collection_err(tc, cat, None));
+            }
+            for (_, ty) in fields {
+                check_type_expr_decl(ty, false, cat)?;
             }
         }
         Decl::RelReverse { name, of, .. } => {
@@ -651,56 +710,71 @@ fn check_query(q: &Query, cat: &Catalog, env: &Bindings) -> Result<Scope, Error>
                 scope.add_join(collection, cat)?;
             }
             Step::Hop { rel, depth } => {
-                if cat.rel(rel).is_none() {
+                let Some(rel_def) = cat.rel(rel) else {
                     return Err(Error::new(format!("unknown rel: {rel}")));
+                };
+                let d = depth.unwrap_or(1);
+                if d <= 0 {
+                    return Err(Error::new("hop depth must be ≥ 1"));
                 }
-                match depth.unwrap_or(1) {
-                    1..=3 => {}
-                    ..=0 => return Err(Error::new("hop depth must be ≥ 1")),
-                    4.. => return Err(Error::new("hop depth max 3")),
+                if d > MAX_PIPE_GRAPH_DEPTH {
+                    return Err(Error::new(format!("hop depth max {MAX_PIPE_GRAPH_DEPTH}")));
+                }
+                if let Some(tc) = &rel_def.to_col
+                    && tc != "any"
+                    && let Some(tcol) = cat.collection(tc)
+                {
+                    scope = Scope::from_col(tc, tcol);
                 }
             }
             Step::Graph { rel, depth } => {
                 if cat.rel(rel).is_none() {
                     return Err(Error::new(format!("unknown rel: {rel}")));
                 }
-                match depth.unwrap_or(1) {
-                    1..=3 => {}
-                    ..=0 => return Err(Error::new("graph depth must be ≥ 1")),
-                    4.. => return Err(Error::new("graph depth max 3")),
+                let d = depth.unwrap_or(1);
+                if d <= 0 {
+                    return Err(Error::new("graph depth must be ≥ 1"));
+                }
+                if d > MAX_PIPE_GRAPH_DEPTH {
+                    return Err(Error::new(format!("graph depth max {MAX_PIPE_GRAPH_DEPTH}")));
                 }
                 scope = Scope::edges();
             }
-            Step::Match { start, hops } => {
+            Step::Match { kind, start, hops } => {
                 if hops.is_empty() {
                     return Err(Error::new("match requires at least one hop"));
                 }
-                if hops.len() > 3 {
-                    return Err(Error::new("match hops max 3"));
-                }
+                let mut target_scope = scope.clone();
                 let mut names: smallvec::SmallVec<[&str; 8]> = smallvec::SmallVec::new();
                 if let Some(s) = start {
                     names.push(s.as_str());
-                    let primary_col = cat.collection(&scope.primary).ok_or_else(|| {
-                        Error::new(format!("unknown collection: {}", scope.primary))
+                    let primary_col = cat.collection(&target_scope.primary).ok_or_else(|| {
+                        Error::new(format!("unknown collection: {}", target_scope.primary))
                     })?;
-                    scope.add_bind_col(s, primary_col);
+                    target_scope.add_bind_col(s, primary_col);
                 }
                 let docs_col = cat.collection("docs");
                 for h in hops {
-                    if cat.rel(&h.rel).is_none() {
-                        return Err(Error::new(format!("unknown rel: {}", h.rel)));
+                    for rname in h.effective_rels() {
+                        if cat.rel(rname).is_none() {
+                            return Err(Error::new(format!("unknown rel: {rname}")));
+                        }
                     }
+                    let primary_rel = cat.rel(&h.rel);
                     if h.min_depth < 1 {
                         return Err(Error::new("match depth must be ≥ 1"));
                     }
-                    if h.max_depth > 3 {
-                        return Err(Error::new("match depth max 3"));
+                    if h.max_depth != i64::MAX && h.max_depth > MAX_PIPE_GRAPH_DEPTH {
+                        return Err(Error::new(format!(
+                            "match depth max {MAX_PIPE_GRAPH_DEPTH}"
+                        )));
                     }
                     if h.min_depth > h.max_depth {
                         return Err(Error::new("match depth min > max"));
                     }
-                    if h.edge.is_some() && (h.min_depth != 1 || h.max_depth != 1) {
+                    if (h.edge.is_some() || h.edge_pred.is_some())
+                        && (h.min_depth != 1 || h.max_depth != 1)
+                    {
                         return Err(Error::new("edge bind requires depth 1"));
                     }
                     if let Some(e) = &h.edge {
@@ -708,20 +782,127 @@ fn check_query(q: &Query, cat: &Catalog, env: &Bindings) -> Result<Scope, Error>
                             return Err(Error::new(format!("duplicate match bind: {e}")));
                         }
                         names.push(e.as_str());
-                        scope.add_edge_bind(e);
+                        target_scope.add_edge_bind_with_rel(e, primary_rel);
                     }
+                    if let Some(ep) = &h.edge_pred {
+                        let mut edge_check_scope = target_scope.clone();
+                        if h.edge.is_none() {
+                            edge_check_scope.add_edge_bind_with_rel("edge", primary_rel);
+                            edge_check_scope.fields.insert("weight".into(), Type::F64);
+                            if let Some(rd) = primary_rel {
+                                for (fk, fi) in &rd.fields {
+                                    edge_check_scope.fields.insert(fk.clone(), fi.ty);
+                                }
+                            }
+                        }
+                        check_pred(ep, &edge_check_scope, cat)?;
+                    }
+                    let is_cycle_to_start =
+                        hops.len() >= 3 && start.as_deref() == Some(h.bind.as_str());
                     if names.contains(&h.bind.as_str()) {
-                        return Err(Error::new(format!("duplicate match bind: {}", h.bind)));
+                        if !is_cycle_to_start {
+                            return Err(Error::new(format!("duplicate match bind: {}", h.bind)));
+                        }
+                    } else {
+                        names.push(h.bind.as_str());
+                        let target_col_name = primary_rel
+                            .and_then(|rd| {
+                                if h.reverse {
+                                    rd.from_col.as_deref()
+                                } else {
+                                    rd.to_col.as_deref()
+                                }
+                            })
+                            .filter(|&c| c != "any");
+                        let target_col = if let Some(tc_name) = target_col_name {
+                            cat.collection(tc_name).ok_or_else(|| {
+                                Error::new(format!("unknown collection: {tc_name}"))
+                            })?
+                        } else {
+                            match docs_col {
+                                Some(c) => c,
+                                None => cat.collection(&target_scope.primary).ok_or_else(|| {
+                                    Error::new(format!(
+                                        "unknown collection: {}",
+                                        target_scope.primary
+                                    ))
+                                })?,
+                            }
+                        };
+                        target_scope.add_bind_col(&h.bind, target_col);
                     }
-                    names.push(h.bind.as_str());
-                    let target_col = match docs_col {
-                        Some(c) => c,
-                        None => cat.collection(&scope.primary).ok_or_else(|| {
-                            Error::new(format!("unknown collection: {}", scope.primary))
-                        })?,
-                    };
-                    scope.add_bind_col(&h.bind, target_col);
+                    if let Some(np) = &h.node_pred {
+                        check_pred(np, &target_scope, cat)?;
+                    }
                 }
+                if *kind != MatchKind::Anti {
+                    scope = target_scope;
+                }
+            }
+            Step::ShortestPath { rel, goal, .. } => {
+                if cat.rel(rel).is_none() {
+                    return Err(Error::new(format!("unknown rel: {rel}")));
+                }
+                check_value_as(goal, Type::Id, cat)?;
+                let mut sp_fields = BTreeMap::new();
+                sp_fields.insert("from".into(), Type::Text);
+                sp_fields.insert("to".into(), Type::Text);
+                sp_fields.insert("hops".into(), Type::I64);
+                sp_fields.insert("cost".into(), Type::F64);
+                sp_fields.insert("path".into(), Type::Text);
+                scope.replace_fields(sp_fields);
+            }
+            Step::GraphAlgo(op) => match op {
+                GraphAlgoOp::PageRank { rel, .. } => {
+                    if cat.rel(rel).is_none() {
+                        return Err(Error::new(format!("unknown rel: {rel}")));
+                    }
+                    let mut pr_fields = BTreeMap::new();
+                    pr_fields.insert("id".into(), Type::Text);
+                    pr_fields.insert("vertex".into(), Type::Text);
+                    pr_fields.insert("score".into(), Type::F64);
+                    scope.replace_fields(pr_fields);
+                }
+                GraphAlgoOp::ConnectedComponents { rel } => {
+                    if let Some(r) = rel
+                        && cat.rel(r).is_none()
+                    {
+                        return Err(Error::new(format!("unknown rel: {r}")));
+                    }
+                    let mut cc_fields = BTreeMap::new();
+                    cc_fields.insert("id".into(), Type::Text);
+                    cc_fields.insert("vertex".into(), Type::Text);
+                    cc_fields.insert("component".into(), Type::I64);
+                    scope.replace_fields(cc_fields);
+                }
+                GraphAlgoOp::WcojTriangles {
+                    rel_ab,
+                    rel_bc,
+                    rel_ac,
+                } => {
+                    for r in [rel_ab, rel_bc, rel_ac] {
+                        if cat.rel(r).is_none() {
+                            return Err(Error::new(format!("unknown rel: {r}")));
+                        }
+                    }
+                    let mut tri_fields = BTreeMap::new();
+                    tri_fields.insert("a".into(), Type::Text);
+                    tri_fields.insert("b".into(), Type::Text);
+                    tri_fields.insert("c".into(), Type::Text);
+                    scope.replace_fields(tri_fields);
+                }
+            },
+            Step::GraphRag { rel, .. } => {
+                if let Some(r) = rel
+                    && cat.rel(r).is_none()
+                {
+                    return Err(Error::new(format!("unknown rel: {r}")));
+                }
+                scope.insert_field("_score".into(), Type::F64, cat);
+                scope.insert_field("_bm25_score".into(), Type::F64, cat);
+                scope.insert_field("_vec_score".into(), Type::F64, cat);
+                scope.insert_field("_graph_ppr_score".into(), Type::F64, cat);
+                scope.insert_field("highlighted_snippet".into(), Type::Text, cat);
             }
             Step::Search { mode, .. } => {
                 let col = cat
@@ -1091,6 +1272,40 @@ fn pred_fields_present_in_record(pred: &Pred, record: &Record) -> bool {
         | Pred::Contains { field, .. }
         | Pred::Regex { field, .. } => record_literal_val(record, field).is_some(),
     }
+}
+
+fn check_edge_props_record(
+    rec: &Record,
+    rel: &catalog::Rel,
+    cat: &Catalog,
+    is_update: bool,
+) -> Result<(), Error> {
+    for (fname, val) in &rec.fields {
+        if let Some(info) = rel.fields.get(fname) {
+            check_field_value(val, &rel.name, fname, info, cat)?;
+        } else if fname == "weight" {
+            check_value_as(val, Type::F64, cat)?;
+        } else if !rel.fields.is_empty() {
+            return Err(Error::new(format!(
+                "unknown edge property `{fname}` on typed rel `{}`",
+                rel.name
+            )));
+        } else {
+            // Untyped rel: allow arbitrary valid scalar literal
+            let _ = value_type(val, cat)?;
+        }
+    }
+    if !is_update {
+        for (fname, info) in &rel.fields {
+            if info.is_non_null() && !rec.fields.iter().any(|(k, _)| k == fname) {
+                return Err(Error::new(format!(
+                    "non-null edge property `{}.{fname}` cannot be missing",
+                    rel.name
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn check_field_value(
@@ -1727,10 +1942,16 @@ impl Scope {
         }
     }
 
-    fn add_edge_bind(&mut self, bind: &str) {
+    fn add_edge_bind_with_rel(&mut self, bind: &str, rel: Option<&catalog::Rel>) {
         self.fields.insert(format!("{bind}.rel"), Type::Rel);
         self.fields.insert(format!("{bind}.from"), Type::Text);
         self.fields.insert(format!("{bind}.to"), Type::Text);
+        self.fields.insert(format!("{bind}.weight"), Type::F64);
+        if let Some(r) = rel {
+            for (fname, info) in &r.fields {
+                self.fields.insert(format!("{bind}.{fname}"), info.ty);
+            }
+        }
     }
 
     fn agg(primary: String, by: String, by_ty: Type, metric_ty: Type, metric: String) -> Self {
@@ -2283,7 +2504,7 @@ pub(crate) fn collect_param_expectations(
                     }
                 }
             }
-            Stmt::DeleteEdge { from, to, .. } => {
+            Stmt::DeleteEdge { from, to, .. } | Stmt::UpdateEdge { from, to, .. } => {
                 for val in [from, to] {
                     if let Value::Param(pname) = val {
                         push_exp(

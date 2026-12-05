@@ -1307,3 +1307,299 @@ impl<T> FairGpuQueue<T> {
         }
     }
 }
+
+// ============================================================================
+// Graph Engine 2.0 Wave 5: Device-Resident CSR Graph & WGSL Frontier BFS / PageRank
+// ============================================================================
+
+const RESIDENT_CSR_BFS_WGSL: &str = r#"
+@group(0) @binding(0) var<storage, read> offsets: array<u32>;
+@group(0) @binding(1) var<storage, read> targets: array<u32>;
+@group(0) @binding(2) var<storage, read> frontier: array<u32>;
+@group(0) @binding(3) var<storage, read> params: array<u32>; // [num_vertices]
+@group(0) @binding(4) var<storage, read_write> visited: array<atomic<u32>>;
+@group(0) @binding(5) var<storage, read_write> next_frontier: array<atomic<u32>>;
+@group(0) @binding(6) var<storage, read_write> next_count: atomic<u32>;
+
+@compute @workgroup_size(64)
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+) {
+    let u = gid.y * (num_wg.x * 64u) + gid.x;
+    let nv = params[0];
+    if (u >= nv || frontier[u] == 0u) {
+        return;
+    }
+    let start = offsets[u];
+    let end = offsets[u + 1u];
+    for (var idx = start; idx < end; idx = idx + 1u) {
+        let v = targets[idx];
+        let prev = atomicExchange(&visited[v], 1u);
+        if (prev == 0u) {
+            atomicStore(&next_frontier[v], 1u);
+            atomicAdd(&next_count, 1u);
+        }
+    }
+}
+"#;
+
+const RESIDENT_CSR_PAGERANK_WGSL: &str = r#"
+@group(0) @binding(0) var<storage, read> rev_offsets: array<u32>;
+@group(0) @binding(1) var<storage, read> rev_sources: array<u32>;
+@group(0) @binding(2) var<storage, read> out_deg: array<u32>;
+@group(0) @binding(3) var<storage, read> ranks_in: array<f32>;
+@group(0) @binding(4) var<storage, read> params_u32: array<u32>; // [num_vertices]
+@group(0) @binding(5) var<storage, read> params_f32: array<f32>; // [base_rank, damping]
+@group(0) @binding(6) var<storage, read_write> ranks_out: array<f32>;
+
+@compute @workgroup_size(64)
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+) {
+    let v = gid.y * (num_wg.x * 64u) + gid.x;
+    let nv = params_u32[0];
+    if (v >= nv) {
+        return;
+    }
+    let start = rev_offsets[v];
+    let end = rev_offsets[v + 1u];
+    var sum: f32 = 0.0;
+    for (var idx = start; idx < end; idx = idx + 1u) {
+        let u = rev_sources[idx];
+        let deg = out_deg[u];
+        if (deg > 0u) {
+            sum = sum + (ranks_in[u] / f32(deg));
+        }
+    }
+    ranks_out[v] = params_f32[0] + params_f32[1] * sum;
+}
+"#;
+
+/// Epoch-keyed device-resident CSR+CSC buffers (`fwd_offsets`, `fwd_targets`, `rev_offsets`,
+/// `rev_sources`, `out_deg`) uploaded once per graph generation and reused across repeated
+/// WGSL frontier-BFS and SpMV PageRank dispatches.
+pub struct GpuResidentCsr {
+    gpu: Arc<GpuCompute>,
+    epoch: u64,
+    num_vertices: usize,
+    edge_count: usize,
+    fwd_offsets_buf: wgpu::Buffer,
+    fwd_targets_buf: wgpu::Buffer,
+    rev_offsets_buf: wgpu::Buffer,
+    rev_sources_buf: wgpu::Buffer,
+    out_deg_buf: wgpu::Buffer,
+    bfs_kernel: ComputeKernel,
+    pr_kernel: ComputeKernel,
+}
+
+impl GpuResidentCsr {
+    /// Upload a [`crate::store::graph_csr::CsrGraph`] relation slice to GPU storage buffers.
+    pub fn upload_from_csr(
+        gpu: Arc<GpuCompute>,
+        csr: &crate::store::graph_csr::CsrGraph,
+        rel: &str,
+        epoch: u64,
+    ) -> Result<Self, Error> {
+        let nv = csr.num_vertices();
+        let (fwd_off, fwd_tgt, rev_off, rev_src, edge_count) = match csr.rel_by_name(rel) {
+            Some(rc) => (
+                rc.fwd_offsets.to_vec(),
+                rc.fwd_targets.to_vec(),
+                rc.rev_offsets.to_vec(),
+                rc.rev_sources.to_vec(),
+                rc.edge_count,
+            ),
+            None => (vec![0u32; nv + 1], Vec::new(), vec![0u32; nv + 1], Vec::new(), 0),
+        };
+        let mut out_deg = Vec::with_capacity(nv.max(1));
+        for u in 0..nv {
+            out_deg.push(fwd_off[u + 1] - fwd_off[u]);
+        }
+        if out_deg.is_empty() {
+            out_deg.push(0);
+        }
+        fn nonempty_u32(v: &[u32]) -> &[u32] {
+            if v.is_empty() { &[0u32] } else { v }
+        }
+        let fwd_offsets_buf = gpu.storage_buffer(bytemuck::cast_slice(nonempty_u32(&fwd_off)))?;
+        let fwd_targets_buf = gpu.storage_buffer(bytemuck::cast_slice(nonempty_u32(&fwd_tgt)))?;
+        let rev_offsets_buf = gpu.storage_buffer(bytemuck::cast_slice(nonempty_u32(&rev_off)))?;
+        let rev_sources_buf = gpu.storage_buffer(bytemuck::cast_slice(nonempty_u32(&rev_src)))?;
+        let out_deg_buf = gpu.storage_buffer(bytemuck::cast_slice(&out_deg))?;
+        let bfs_kernel = gpu.compile_wgsl(RESIDENT_CSR_BFS_WGSL, "main")?;
+        let pr_kernel = gpu.compile_wgsl(RESIDENT_CSR_PAGERANK_WGSL, "main")?;
+
+        Ok(Self {
+            gpu,
+            epoch,
+            num_vertices: nv,
+            edge_count,
+            fwd_offsets_buf,
+            fwd_targets_buf,
+            rev_offsets_buf,
+            rev_sources_buf,
+            out_deg_buf,
+            bfs_kernel,
+            pr_kernel,
+        })
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    pub fn num_vertices(&self) -> usize {
+        self.num_vertices
+    }
+
+    pub fn edge_count(&self) -> usize {
+        self.edge_count
+    }
+
+    /// Execute `max_depth` frontier-BFS steps on the device-resident CSR without re-uploading edges!
+    pub fn frontier_bfs(&self, seed_vids: &[u32], max_depth: usize) -> Result<Vec<u32>, Error> {
+        if self.num_vertices == 0 || seed_vids.is_empty() || max_depth == 0 {
+            return Ok(Vec::new());
+        }
+        let nv = self.num_vertices;
+        let mut frontier_host = vec![0u32; nv];
+        let mut visited_host = vec![0u32; nv];
+        for &s in seed_vids {
+            if (s as usize) < nv {
+                frontier_host[s as usize] = 1;
+                visited_host[s as usize] = 1;
+            }
+        }
+        let nv_u32 = u32::try_from(nv).map_err(|_| Error::resource_limit("CSR nv overflow"))?;
+        let params_buf = self.gpu.storage_buffer(bytemuck::bytes_of(&nv_u32))?;
+        let visited_buf = self.gpu.storage_buffer(bytemuck::cast_slice(&visited_host))?;
+        let mut cur_frontier = self.gpu.storage_buffer(bytemuck::cast_slice(&frontier_host))?;
+        let layout = self.gpu.bind_group_layout(&self.bfs_kernel, 0)?;
+        let wg = workgroups_2d_for_rows(nv);
+
+        for _ in 0..max_depth {
+            let next_frontier = self.gpu.zeroed_storage_buffer((nv as u64) * 4)?;
+            let next_count = self.gpu.zeroed_storage_buffer(4)?;
+            let group = self.gpu.checked(|device, _| {
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("resident csr bfs"),
+                    layout: &layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: self.fwd_offsets_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: self.fwd_targets_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: cur_frontier.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: params_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: visited_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 5,
+                            resource: next_frontier.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 6,
+                            resource: next_count.as_entire_binding(),
+                        },
+                    ],
+                })
+            })?;
+            self.gpu.dispatch(&self.bfs_kernel, &[&group], wg)?;
+            let cnt_bytes = self.gpu.read_buffer(&next_count)?;
+            let cnt = u32::from_le_bytes([cnt_bytes[0], cnt_bytes[1], cnt_bytes[2], cnt_bytes[3]]);
+            cur_frontier = next_frontier;
+            if cnt == 0 {
+                break;
+            }
+        }
+
+        let vis_bytes = self.gpu.read_buffer(&visited_buf)?;
+        let vis_slice: &[u32] = &bytemuck::cast_slice(&vis_bytes)[..nv];
+        let mut out = Vec::new();
+        for (vid, &flag) in vis_slice.iter().enumerate() {
+            if flag != 0 && !seed_vids.contains(&(vid as u32)) {
+                out.push(vid as u32);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Execute `iters` pull-based SpMV PageRank iterations on the device-resident CSC buffers!
+    pub fn pagerank_spmv(&self, damping: f32, iters: usize) -> Result<Vec<f32>, Error> {
+        if self.num_vertices == 0 {
+            return Ok(Vec::new());
+        }
+        let nv = self.num_vertices;
+        let inv_n = 1.0f32 / (nv as f32);
+        let init_ranks = vec![inv_n; nv];
+        let nv_u32 = u32::try_from(nv).map_err(|_| Error::resource_limit("CSR nv overflow"))?;
+        let params_u32_buf = self.gpu.storage_buffer(bytemuck::bytes_of(&nv_u32))?;
+        let base_rank = (1.0f32 - damping) * inv_n;
+        let params_f32_arr = [base_rank, damping];
+        let params_f32_buf = self
+            .gpu
+            .storage_buffer(bytemuck::cast_slice(&params_f32_arr))?;
+        let mut ranks_a = self.gpu.storage_buffer(bytemuck::cast_slice(&init_ranks))?;
+        let mut ranks_b = self.gpu.zeroed_storage_buffer((nv as u64) * 4)?;
+        let layout = self.gpu.bind_group_layout(&self.pr_kernel, 0)?;
+        let wg = workgroups_2d_for_rows(nv);
+
+        for _ in 0..iters.max(1) {
+            let group = self.gpu.checked(|device, _| {
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("resident csr pagerank"),
+                    layout: &layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: self.rev_offsets_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: self.rev_sources_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: self.out_deg_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: ranks_a.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: params_u32_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 5,
+                            resource: params_f32_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 6,
+                            resource: ranks_b.as_entire_binding(),
+                        },
+                    ],
+                })
+            })?;
+            self.gpu.dispatch(&self.pr_kernel, &[&group], wg)?;
+            std::mem::swap(&mut ranks_a, &mut ranks_b);
+        }
+
+        let raw = self.gpu.read_buffer(&ranks_a)?;
+        Ok(bytemuck::cast_slice(&raw)[..nv].to_vec())
+    }
+}

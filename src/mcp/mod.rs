@@ -3,7 +3,7 @@
 //!
 //! Supports:
 //! - Dual transport: `stdio` (default) and loopback-only `Streamable HTTP` + SSE (`127.0.0.1:<port>`)
-//! - 27 typed Lin backend tools across `query`, `dml`, `search`, `schema`, `inspect`, and `ops`
+//! - 31 typed Lin backend tools across `query`, `dml`, `search`, `schema`, `inspect`, and `ops`
 //! - Code Mode progressive discovery (`.d.ts` + LinQL/Pipeline guides) and triple execution
 //!   (isolated Node.js `node:vm` TypeScript/JavaScript, zero-subprocess `linql`, and structured JSON `pipeline`)
 //! - OpenCLI `1.0.0-alpha.16` specification generation and deterministic JSON-first CLI execution

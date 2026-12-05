@@ -1,0 +1,14 @@
+ac3f543f5c62df2707dc0f37e0537d7782f2557f3f5a41a96ea0f7fed5d52c39  src/exec/join.rs
+a7572d35e8c9f5fc0eecbb1d863b24cfd1cef5516ed22e1e82f4f88eebe6b4b2  target/release/build/lin/f36aec66e6f33346/out/compare-f36aec66e6f33346
+
+# Corrected run (same day): the first pair had no case that could trigger the probe, so both arms
+# were rebuilt from benches/compare.rs with compare/join_pushdown/lin added.
+51f493cc5cb546535417a292622e330628084304df85f6a649a2698b68fb9144  bin-pushdown (src/exec/join.rs ac3f543f...)
+78f1bc17175acdd82808c44deaa1220552e69b01e2a4ede12de0bde5c95733b4  bin-nopush   (src/exec/join.rs e384b79f...)
+
+# Extended round (Amendment 3+5), arm A saved at 14:0x from the current tree:
+f9162305ba623539d91ab270915af42a2aeff24be87c9343ee26a5de542d65d4  bin-pushdown (join.rs ac3f543f..., disk/mod.rs f1dededb..., compare.rs with LIN_BENCH_PLAN gate)
+sanity on arm A (--filter join --profile quick, load ~320, contention-inflated, not a verdict):
+| compare/join_pushdown/lin [candidate] | wall | 3617.3906 | ns | current thread wall clock; scheduler included / batch_total | 8 | 1 |
+| compare/join_pushdown_generic/lin [candidate] | wall | 5715.2510 | ns | current thread wall clock; scheduler included / batch_total | 8 | 1 |
+| compare/cold_join_pushdown/lin [candidate] | wall | 143488.2969 | ns | current thread wall clock; scheduler included / batch_total | 8 | 1 |

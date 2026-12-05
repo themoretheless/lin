@@ -382,8 +382,13 @@ impl Db {
         let cap = limit.unwrap_or(usize::MAX);
         let mut out = Vec::new();
         let nv = gv.num_vertices() as u32;
+        let rls_mask = self.graph_rls_mask("docs");
+        let visible = |i: usize| rls_mask.as_ref().is_none_or(|m| m[i]);
 
         'outer: for a in 0..nv {
+            if !visible(a as usize) {
+                continue;
+            }
             let ab_list = gv.neighbors(r_ab, a, false);
             if ab_list.is_empty() {
                 continue;
@@ -393,7 +398,7 @@ impl Db {
                 continue;
             }
             for &b in ab_list {
-                if b == a {
+                if b == a || !visible(b as usize) {
                     continue;
                 }
                 let bc_list = gv.neighbors(r_bc, b, false);
@@ -401,7 +406,7 @@ impl Db {
                     continue;
                 }
                 intersect_sorted_vids(bc_list, ac_list, |c| {
-                    if c != a && c != b && out.len() < cap {
+                    if c != a && c != b && visible(c as usize) && out.len() < cap {
                         out.push((
                             Arc::<str>::from(gv.vertex_str(a)),
                             Arc::<str>::from(gv.vertex_str(b)),
@@ -473,6 +478,23 @@ impl Db {
     // 3. Graph Analytics (`PageRank`, `Personalized PageRank`, `WCC`)
     // ========================================================================
 
+    /// Visibility mask for graph analytics over `primary`, or `None` when no RLS filter is active.
+    ///
+    /// Analytics must run on the RLS-visible subgraph (not just filter the returned list),
+    /// otherwise hidden vertices still leak through ranks, component sizes and neighbor counts.
+    fn graph_rls_mask(&self, primary: &str) -> Option<Vec<bool>> {
+        if !self.has_active_graph_rls(primary) {
+            return None;
+        }
+        let gv = self.store.graph_view();
+        let now = crate::store::now_ms();
+        Some(
+            (0..gv.num_vertices())
+                .map(|i| self.vertex_passes_rls(primary, gv.vertex_str(i as u32), now))
+                .collect(),
+        )
+    }
+
     /// Compute global **PageRank** over `rel` directly on `GraphView` (`CsrGraph` or cold `mmap`),
     /// redistributing dangling-node mass uniformly across all active vertices.
     pub fn pagerank(
@@ -495,40 +517,75 @@ impl Db {
         if n == 0 {
             return Ok(Vec::new());
         }
+        // RLS: analytics operate on the visible subgraph, not merely on the returned list.
+        let rls_mask = self.graph_rls_mask("docs");
+        let visible = |i: usize| rls_mask.as_ref().is_none_or(|m| m[i]);
+        let visible_count = rls_mask
+            .as_ref()
+            .map_or(n, |m| m.iter().filter(|&&v| v).count());
+        if visible_count == 0 {
+            return Ok(Vec::new());
+        }
 
         let d = cfg.damping.clamp(0.0, 0.999);
-        let inv_n = 1.0 / (n as f64);
+        let inv_n = 1.0 / (visible_count as f64);
         let base_teleport = (1.0 - d) * inv_n;
 
-        let mut rank = vec![inv_n; n];
+        let mut rank = vec![0.0f64; n];
+        for i in 0..n {
+            if visible(i) {
+                rank[i] = inv_n;
+            }
+        }
         let mut next_rank = vec![0.0f64; n];
-        let out_deg: Vec<usize> = (0..n as u32)
-            .map(|u| gv.neighbors(rid, u, false).len())
+        let out_deg: Vec<usize> = (0..n)
+            .map(|u| {
+                if !visible(u) {
+                    0
+                } else {
+                    gv.neighbors(rid, u as u32, false)
+                        .iter()
+                        .filter(|&&v| visible(v as usize))
+                        .count()
+                }
+            })
             .collect();
 
         for _ in 0..cfg.max_iters.max(1) {
             let mut dangling_sum = 0.0f64;
             for (u, &deg) in out_deg.iter().enumerate() {
-                if deg == 0 {
+                if deg == 0 && visible(u) {
                     dangling_sum += rank[u];
                 }
             }
             let base = base_teleport + d * dangling_sum * inv_n;
-            next_rank.fill(base);
+            next_rank.fill(0.0);
+            for i in 0..n {
+                if visible(i) {
+                    next_rank[i] = base;
+                }
+            }
 
             for u in 0..n {
+                if !visible(u) {
+                    continue;
+                }
                 let deg = out_deg[u];
                 if deg > 0 {
                     let share = d * (rank[u] / (deg as f64));
                     for &v in gv.neighbors(rid, u as u32, false) {
-                        next_rank[v as usize] += share;
+                        if visible(v as usize) {
+                            next_rank[v as usize] += share;
+                        }
                     }
                 }
             }
 
             let mut diff = 0.0f64;
             for i in 0..n {
-                diff += (next_rank[i] - rank[i]).abs();
+                if visible(i) {
+                    diff += (next_rank[i] - rank[i]).abs();
+                }
             }
             std::mem::swap(&mut rank, &mut next_rank);
             if diff <= cfg.tolerance {
@@ -562,6 +619,8 @@ impl Db {
         if n == 0 {
             return Ok(Vec::new());
         }
+        let rls_mask = self.graph_rls_mask("docs");
+        let visible = |i: usize| rls_mask.as_ref().is_none_or(|m| m[i]);
 
         let mut seed_vec: SmallVec<[(usize, f64); 16]> = SmallVec::new();
         let mut total_w = 0.0f64;
@@ -569,6 +628,7 @@ impl Db {
             if w > 0.0
                 && w.is_finite()
                 && let Some(vid) = gv.lookup_vid(k)
+                && visible(vid as usize)
             {
                 seed_vec.push((vid as usize, w));
                 total_w += w;
@@ -587,14 +647,23 @@ impl Db {
             rank[idx] += w;
         }
         let mut next_rank = vec![0.0f64; n];
-        let out_deg: Vec<usize> = (0..n as u32)
-            .map(|u| gv.neighbors(rid, u, false).len())
+        let out_deg: Vec<usize> = (0..n)
+            .map(|u| {
+                if !visible(u) {
+                    0
+                } else {
+                    gv.neighbors(rid, u as u32, false)
+                        .iter()
+                        .filter(|&&v| visible(v as usize))
+                        .count()
+                }
+            })
             .collect();
 
         for _ in 0..cfg.max_iters.max(1) {
             let mut dangling_sum = 0.0f64;
             for (u, &deg) in out_deg.iter().enumerate() {
-                if deg == 0 && rank[u] > 0.0 {
+                if deg == 0 && rank[u] > 0.0 && visible(u) {
                     dangling_sum += rank[u];
                 }
             }
@@ -605,19 +674,26 @@ impl Db {
             }
 
             for u in 0..n {
+                if !visible(u) {
+                    continue;
+                }
                 let ru = rank[u];
                 let deg = out_deg[u];
                 if ru > 0.0 && deg > 0 {
                     let share = d * (ru / (deg as f64));
                     for &v in gv.neighbors(rid, u as u32, false) {
-                        next_rank[v as usize] += share;
+                        if visible(v as usize) {
+                            next_rank[v as usize] += share;
+                        }
                     }
                 }
             }
 
             let mut diff = 0.0f64;
             for i in 0..n {
-                diff += (next_rank[i] - rank[i]).abs();
+                if visible(i) {
+                    diff += (next_rank[i] - rank[i]).abs();
+                }
             }
             std::mem::swap(&mut rank, &mut next_rank);
             if diff <= cfg.tolerance {
@@ -651,13 +727,15 @@ impl Db {
             });
         };
         let n = gv.num_vertices();
+        let rls_mask = self.graph_rls_mask("docs");
+        let visible = |i: usize| rls_mask.as_ref().is_none_or(|m| m[i]);
         let mut comp_of = vec![u32::MAX; n];
         let mut queue = Vec::with_capacity(64);
         let mut comp_id = 0u32;
         let mut largest = 0usize;
 
         for start in 0..n {
-            if comp_of[start] != u32::MAX {
+            if comp_of[start] != u32::MAX || !visible(start) {
                 continue;
             }
             let out_n = gv.neighbors(rid, start as u32, false);
@@ -678,7 +756,7 @@ impl Db {
                     .chain(gv.neighbors(rid, u, true).iter())
                 {
                     let vi = v as usize;
-                    if comp_of[vi] == u32::MAX {
+                    if visible(vi) && comp_of[vi] == u32::MAX {
                         comp_of[vi] = comp_id;
                         queue.push(v);
                     }
@@ -690,7 +768,7 @@ impl Db {
 
         let mut assignments = Vec::new();
         for (i, &cid) in comp_of.iter().enumerate() {
-            if cid != u32::MAX {
+            if cid != u32::MAX && visible(i) {
                 assignments.push((Arc::<str>::from(gv.vertex_str(i as u32)), cid));
             }
         }
@@ -926,7 +1004,7 @@ fn top_k_vertices(
     scores: &[f64],
     top_k: usize,
 ) -> Vec<RankedVertex> {
-    let mut heap: BinaryHeap<MinRankEntry> = BinaryHeap::with_capacity(top_k + 1);
+    let mut heap: BinaryHeap<MinRankEntry> = BinaryHeap::with_capacity(top_k.min(scores.len()));
     for (i, &s) in scores.iter().enumerate() {
         if s <= 0.0 {
             continue;

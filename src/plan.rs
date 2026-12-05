@@ -460,6 +460,29 @@ pub fn plan(stmt: &Stmt, cat: &Catalog) -> Result<Plan, Error> {
             ),
             ExplainKind::Tree,
         )),
+        Stmt::UpdateEdge {
+            rel,
+            from,
+            to,
+            props,
+        } => Ok(write_plan(
+            cat,
+            vec![Effect::Meta],
+            node(
+                NodeKind::Schema {
+                    detail: format!(
+                        "update edge {rel} {} -> {} {}",
+                        fmt_value(from),
+                        fmt_value(to),
+                        record_preview(props)
+                    ),
+                },
+                Backend::Native,
+                Effect::Meta,
+                vec![],
+            ),
+            ExplainKind::Tree,
+        )),
         Stmt::Reembed { collection, to } => Ok(write_plan(
             cat,
             vec![Effect::Embed],
@@ -676,6 +699,7 @@ fn plan_query_inner(q: &Query, cat: &Catalog, allow_implicit_take: bool) -> Resu
             Step::Hop { .. } => {}
             Step::Graph { .. } => {}
             Step::Match { .. } => {}
+            Step::ShortestPath { .. } | Step::GraphAlgo(_) | Step::GraphRag { .. } => {}
             Step::Union(_) => {}
         }
     }
@@ -769,11 +793,17 @@ fn plan_query_inner(q: &Query, cat: &Catalog, allow_implicit_take: bool) -> Resu
             }
             Step::Hop { rel, depth } => {
                 let depth = depth.unwrap_or(1);
+                let cap = match take_n {
+                    Some(Some(k)) if k > 300 => k,
+                    Some(None) => 100_000,
+                    _ if depth > 3 => 100_000,
+                    _ => 300,
+                };
                 cur = node(
                     NodeKind::Hop {
                         rel: rel.clone(),
                         depth,
-                        cap: 300,
+                        cap,
                     },
                     Backend::Native,
                     Effect::Read,
@@ -782,24 +812,112 @@ fn plan_query_inner(q: &Query, cat: &Catalog, allow_implicit_take: bool) -> Resu
             }
             Step::Graph { rel, depth } => {
                 let depth = depth.unwrap_or(1);
+                let cap = match take_n {
+                    Some(Some(k)) if k > 300 => k,
+                    Some(None) => 100_000,
+                    _ if depth > 3 => 100_000,
+                    _ => 300,
+                };
                 cur = node(
                     NodeKind::Graph {
                         rel: rel.clone(),
                         depth,
-                        cap: 300,
+                        cap,
                     },
                     Backend::Native,
                     Effect::Read,
                     vec![cur],
                 );
             }
-            Step::Match { start, hops } => {
-                let hops: Vec<String> = hops.iter().map(|h| h.label()).collect();
+            Step::Match { kind, start, hops } => {
+                let has_deep = hops.iter().any(|h| h.max_depth > 3);
+                let cap = match take_n {
+                    Some(Some(k)) if k > 300 => k,
+                    Some(None) => 100_000,
+                    _ if has_deep || hops.len() > 3 => 100_000,
+                    _ => 300,
+                };
+                let mut hop_labels: Vec<String> = hops.iter().map(|h| h.label()).collect();
+                let eff_start = match kind {
+                    MatchKind::Required => start.clone(),
+                    MatchKind::Optional => Some(match start {
+                        Some(s) => format!("optional {s}"),
+                        None => "optional".into(),
+                    }),
+                    MatchKind::Anti => Some(match start {
+                        Some(s) => format!("not {s}"),
+                        None => "not".into(),
+                    }),
+                };
+                if hop_labels.len() == 3
+                    && let Some(s) = start
+                    && hops[2].bind == *s
+                {
+                    hop_labels.push("[WCOJ-triangle]".into());
+                }
                 cur = node(
                     NodeKind::Match {
-                        start: start.clone(),
-                        hops,
-                        cap: 300,
+                        start: eff_start,
+                        hops: hop_labels,
+                        cap,
+                    },
+                    Backend::Native,
+                    Effect::Read,
+                    vec![cur],
+                );
+            }
+            Step::ShortestPath {
+                rel,
+                goal,
+                weighted,
+                max_depth,
+            } => {
+                cur = node(
+                    NodeKind::Hop {
+                        rel: format!(
+                            "shortest_path({rel}->{}{})",
+                            fmt_value(goal),
+                            if *weighted { ",weighted" } else { "" }
+                        ),
+                        depth: max_depth.unwrap_or(64) as i64,
+                        cap: 100_000,
+                    },
+                    Backend::Native,
+                    Effect::Read,
+                    vec![cur],
+                );
+            }
+            Step::GraphAlgo(op) => {
+                let label = match op {
+                    GraphAlgoOp::PageRank { rel, .. } => format!("pagerank({rel})"),
+                    GraphAlgoOp::ConnectedComponents { rel } => {
+                        format!("connected_components({})", rel.as_deref().unwrap_or("<missing-rel>"))
+                    }
+                    GraphAlgoOp::WcojTriangles {
+                        rel_ab,
+                        rel_bc,
+                        rel_ac,
+                    } => format!("wcoj_triangles({rel_ab},{rel_bc},{rel_ac})"),
+                };
+                cur = node(
+                    NodeKind::Agg {
+                        op: label,
+                        by: "*".into(),
+                    },
+                    Backend::Native,
+                    Effect::Read,
+                    vec![cur],
+                );
+            }
+            Step::GraphRag { query, rel } => {
+                cur = node(
+                    NodeKind::Search {
+                        mode: SearchMode::Hybrid,
+                        query: format!(
+                            "graph_rag:{query}({})",
+                            rel.as_deref().unwrap_or("wikilink")
+                        ),
+                        k: search_k,
                     },
                     Backend::Native,
                     Effect::Read,
@@ -1436,11 +1554,21 @@ fn decl_detail(d: &Decl) -> String {
                 format!("col {name}")
             }
         }
-        Decl::Rel { name, stub } => {
+        Decl::Rel {
+            name,
+            stub,
+            from_col,
+            to_col,
+            ..
+        } => {
+            let endpoints = match (from_col.as_deref(), to_col.as_deref()) {
+                (Some(fc), Some(tc)) => format!(": {fc} -> {tc}"),
+                _ => String::new(),
+            };
             if *stub {
-                format!("rel {name} stub")
+                format!("rel {name} stub{endpoints}")
             } else {
-                format!("rel {name}")
+                format!("rel {name}{endpoints}")
             }
         }
         Decl::RelReverse { name, of } => format!("rel {name} = reverse {of}"),
@@ -3192,12 +3320,54 @@ fn plan_query_physical_opts(
                     vec![cur],
                 );
             }
-            Step::Match { start, hops } => {
+            Step::Match { kind, start, hops } => {
+                let eff_start = match kind {
+                    MatchKind::Required => start.clone(),
+                    MatchKind::Optional => Some("optional".into()),
+                    MatchKind::Anti => Some("not".into()),
+                };
                 cur = node(
                     NodeKind::Match {
-                        start: start.clone(),
+                        start: eff_start,
                         hops: hops.iter().map(MatchHop::label).collect(),
                         cap: 300,
+                    },
+                    Backend::Native,
+                    Effect::Read,
+                    vec![cur],
+                );
+            }
+            Step::ShortestPath {
+                rel, max_depth, ..
+            } => {
+                cur = node(
+                    NodeKind::Hop {
+                        rel: rel.clone(),
+                        depth: max_depth.unwrap_or(64) as i64,
+                        cap: 100_000,
+                    },
+                    Backend::Native,
+                    Effect::Read,
+                    vec![cur],
+                );
+            }
+            Step::GraphAlgo(_) => {
+                cur = node(
+                    NodeKind::Agg {
+                        op: "graph_algo".into(),
+                        by: "*".into(),
+                    },
+                    Backend::Native,
+                    Effect::Read,
+                    vec![cur],
+                );
+            }
+            Step::GraphRag { query, .. } => {
+                cur = node(
+                    NodeKind::Search {
+                        mode: SearchMode::Hybrid,
+                        query: query.clone(),
+                        k: search_k,
                     },
                     Backend::Native,
                     Effect::Read,

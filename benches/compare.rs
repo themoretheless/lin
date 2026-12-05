@@ -788,6 +788,7 @@ struct JoinLin {
     db: lin::Db,
     inner: lin::Prepared,
     filter: lin::Prepared,
+    push: lin::Prepared,
     inner_q: LinQueryable,
     filter_q: LinQueryable,
     orders_q: LinQueryable,
@@ -819,6 +820,23 @@ fn seed_join_lin() -> JoinLin {
     assert_eq!(got.done.n, JOIN_ORDERS, "inner join should keep all orders");
     let got_f = filter.run(&mut db).expect("lin join filter sanity");
     assert_eq!(got_f.done.n, JOIN_FILTER_N);
+    // Pushdown needs an equality on an indexed column: `user_id` is indexed while `total` is not,
+    // so the `filter` fixture above never reaches the seek path.
+    let push_q =
+        r#"orders | user_id == "u-42" | join users on user_id | { id, users.email, total } | take all"#;
+    let push = db.prepare(push_q).expect("lin prepare join pushdown");
+    let got_p = push.run(&mut db).expect("lin join pushdown sanity");
+    assert_eq!(got_p.done.n, JOIN_ORDERS / JOIN_USERS);
+    // Opt-in so the plan line lands in a probe log without printing on every fixture build. Both arms
+    // print the same tree, so this documents the route taken, it does not identify the arm.
+    if std::env::var_os("LIN_BENCH_PLAN").is_some() {
+        eprintln!(
+            "join_pushdown plan: {}",
+            db.explain_as(push_q, None)
+                .expect("lin join pushdown plan")
+                .replace('\n', " ")
+        );
+    }
     let batch_n = inner.run_batch(&mut db).expect("lin join batch").n();
     assert_eq!(batch_n, JOIN_ORDERS);
     let inner_q = LinQueryable::from("orders")
@@ -868,6 +886,7 @@ fn seed_join_lin() -> JoinLin {
         db,
         inner,
         filter,
+        push,
         inner_q,
         filter_q,
         orders_q,
@@ -876,6 +895,58 @@ fn seed_join_lin() -> JoinLin {
         window_sum,
         window_rank,
     }
+}
+
+const GENERIC_SUPPLIERS: usize = 1_000;
+const GENERIC_PARTS: usize = 10_000;
+
+/// Same selectivity as `join_pushdown/lin`, but on collection names the specialized
+/// `orders`/`users` path does not know, so the general left-source branch runs and the scan
+/// fallback goes through the columnar mirror instead of the SOA arrays.
+struct GenericJoinLin {
+    db: lin::Db,
+    push: lin::Prepared,
+}
+
+fn seed_generic_join_lin() -> GenericJoinLin {
+    let mut db = lin::Db::empty();
+    db.run("col suppliers { id: text, name: text }")
+        .expect("lin suppliers");
+    db.run("col parts { id: text, sid: text, qty: i64 }")
+        .expect("lin parts");
+    db.run("fk parts.sid -> suppliers.id")
+        .expect("lin parts fk");
+    db.run("index parts [sid]").expect("lin parts index");
+    let mut sup = String::from("insert suppliers [");
+    for i in 0..GENERIC_SUPPLIERS {
+        if i > 0 {
+            sup.push(',');
+        }
+        sup.push_str(&format!(r#"{{ id: "s-{i}", name: "n-{i}" }}"#));
+    }
+    sup.push(']');
+    db.run(&sup).expect("lin seed suppliers");
+    for chunk in 0..GENERIC_PARTS.div_ceil(500) {
+        let mut stmt = String::from("insert parts [");
+        for i in chunk * 500..(chunk * 500 + 500).min(GENERIC_PARTS) {
+            if i > chunk * 500 {
+                stmt.push(',');
+            }
+            stmt.push_str(&format!(
+                r#"{{ id: "p-{i}", sid: "s-{}", qty: {} }}"#,
+                i % GENERIC_SUPPLIERS,
+                (i % 97) + 1
+            ));
+        }
+        stmt.push(']');
+        db.run(&stmt).expect("lin seed parts");
+    }
+    let push_q =
+        r#"parts | sid == "s-42" | join suppliers on sid | { id, suppliers.name, qty } | take all"#;
+    let push = db.prepare(push_q).expect("lin prepare generic join");
+    let got = push.run(&mut db).expect("lin generic join sanity");
+    assert_eq!(got.done.n, GENERIC_PARTS / GENERIC_SUPPLIERS);
+    GenericJoinLin { db, push }
 }
 
 fn consume_join_cursor(db: &lin::Db, q: &LinQueryable) -> usize {
@@ -1005,6 +1076,7 @@ struct ColdJoinLin {
     db: lin::Db,
     inner: lin::Prepared,
     filter: lin::Prepared,
+    push: lin::Prepared,
     agg_sum: lin::Prepared,
     agg_sum_by: lin::Prepared,
 }
@@ -1037,6 +1109,17 @@ fn seed_cold_join_lin() -> ColdJoinLin {
             r#"orders | total > 100 | join users on user_id | { id, users.email, total } | take all"#,
         )
         .expect("lin cold prepare join filter");
+    // `index orders [user_id]` is declared before the rows are loaded, so this is the disk join
+    // case that can actually reach the pushdown; the `filter` fixture above runs on `total`.
+    let push = db
+        .prepare(
+            r#"orders | user_id == "u-42" | join users on user_id | { id, users.email, total } | take all"#,
+        )
+        .expect("lin cold prepare join pushdown");
+    assert_eq!(
+        push.run_batch(&mut db).expect("lin cold join pushdown sanity").n(),
+        JOIN_ORDERS / JOIN_USERS
+    );
     let agg_sum = db
         .prepare(r#"orders | sum total"#)
         .expect("lin cold prepare agg_sum");
@@ -1067,6 +1150,7 @@ fn seed_cold_join_lin() -> ColdJoinLin {
         db,
         inner,
         filter,
+        push,
         agg_sum,
         agg_sum_by,
     }
@@ -2346,6 +2430,7 @@ fn main() -> airbug_bench::Result<()> {
     };
 
     let lin_join = Fixture::new(seed_join_lin);
+    let lin_generic_join = Fixture::new(seed_generic_join_lin);
     let sql_join = Fixture::new(seed_join_sqlite);
     let duck_join = Fixture::new(seed_join_duck);
     let pg_join = pg_url.clone().map(|url| {
@@ -2752,6 +2837,33 @@ fn main() -> airbug_bench::Result<()> {
         .parameter("users", JOIN_USERS)
         .parameter("orders", JOIN_ORDERS)
         .work_units("rows", JOIN_ORDERS as u64);
+    suite
+        .bench_fixture("join_pushdown/lin", lin_join.clone(), |s| {
+            black_box(s.push.run_batch(&mut s.db).expect("lin join pushdown").n())
+        })
+        .tag("join_inner")
+        .tag("phase")
+        .tag("lin")
+        .tag("pushdown")
+        .parameter("users", JOIN_USERS)
+        .parameter("orders", JOIN_ORDERS)
+        .work_units("rows", (JOIN_ORDERS / JOIN_USERS) as u64);
+    suite
+        .bench_fixture("join_pushdown_generic/lin", lin_generic_join.clone(), |s| {
+            black_box(
+                s.push
+                    .run_batch(&mut s.db)
+                    .expect("lin generic join pushdown")
+                    .n(),
+            )
+        })
+        .tag("join_inner")
+        .tag("phase")
+        .tag("lin")
+        .tag("pushdown")
+        .parameter("suppliers", GENERIC_SUPPLIERS)
+        .parameter("parts", GENERIC_PARTS)
+        .work_units("rows", (GENERIC_PARTS / GENERIC_SUPPLIERS) as u64);
     suite
         .bench_fixture("join_inner/lin_cursor", lin_join.clone(), |s| {
             black_box(consume_join_cursor(&s.db, &s.inner_q))
@@ -3892,6 +4004,21 @@ fn main() -> airbug_bench::Result<()> {
         .parameter("users", JOIN_USERS)
         .parameter("orders", JOIN_ORDERS)
         .work_units("rows", JOIN_FILTER_N as u64);
+    suite
+        .bench_fixture("cold_join_pushdown/lin", lin_cold_join.clone(), |s| {
+            black_box(
+                s.push
+                    .run_batch(&mut s.db)
+                    .expect("lin cold join_pushdown")
+                    .n(),
+            )
+        })
+        .tag("cold")
+        .tag("join_pushdown")
+        .tag("lin")
+        .parameter("users", JOIN_USERS)
+        .parameter("orders", JOIN_ORDERS)
+        .work_units("rows", (JOIN_ORDERS / JOIN_USERS) as u64);
     suite
         .bench_fixture("cold_join_filter/sqlite", sql_cold_join.clone(), |s| {
             black_box(sqlite_join_n(&s.conn, JOIN_FILTER_SQL))

@@ -414,6 +414,7 @@ where
     })
 }
 
+#[cfg(unix)]
 fn read_rusage() -> (u64, u64, u64) {
     let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
     let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
@@ -432,6 +433,11 @@ fn read_rusage() -> (u64, u64, u64) {
         .saturating_mul(1_000_000)
         .saturating_add(usage.ru_stime.tv_usec.max(0) as u64);
     (rss_bytes, user_us, sys_us)
+}
+
+#[cfg(not(unix))]
+fn read_rusage() -> (u64, u64, u64) {
+    (0, 0, 0)
 }
 
 fn run_sqlite_control() -> Result<(f64, f64), String> {

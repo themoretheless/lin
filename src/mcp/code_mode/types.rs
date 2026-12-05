@@ -48,12 +48,48 @@ impl CodeLanguage {
                     && val.get("steps").is_some_and(Value::is_array)
                 {
                     ResolvedLanguage::Pipeline
+                } else if looks_like_bare_linql(trimmed) {
+                    ResolvedLanguage::Linql
                 } else {
                     ResolvedLanguage::JsTs
                 }
             }
         }
     }
+}
+
+fn looks_like_bare_linql(src: &str) -> bool {
+    if src.is_empty() {
+        return false;
+    }
+    for kw in [
+        "const ",
+        "let ",
+        "var ",
+        "await ",
+        "async ",
+        "function ",
+        "return ",
+        "return;",
+        "import ",
+        "interface ",
+        "type ",
+        "for (",
+        "for(",
+        "if (",
+        "if(",
+        "try {",
+        "try{",
+        "console.",
+        "tools.",
+        "lin.",
+        "=>",
+    ] {
+        if src.starts_with(kw) || src.contains(kw) {
+            return false;
+        }
+    }
+    crate::parse::parse_program(src).is_ok()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

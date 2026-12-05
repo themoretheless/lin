@@ -14,8 +14,8 @@ use super::codec::{
 };
 use super::types::{
     FENCE_NAME, HEAD_NAME, Head, LOCK_NAME, LOG_MAGIC_CHAINED, LOG_MAGIC_CHECKSUM,
-    LOG_MAGIC_DICTIONARY, LOG_MAGIC_SPARSE, LOG_MAGIC_V1, LOG_MAGIC_V2, LOG_NAME, LogRecord,
-    MAX_RECORD, Pack, SNAPSHOT_NAME, SyncMode, V2_FACTS_BULK, V2_INSERT_COLS,
+    LOG_MAGIC_DICTIONARY, LOG_MAGIC_ENCRYPTED, LOG_MAGIC_SPARSE, LOG_MAGIC_V1, LOG_MAGIC_V2,
+    LOG_NAME, LogRecord, MAX_RECORD, Pack, SNAPSHOT_NAME, SyncMode, V2_FACTS_BULK, V2_INSERT_COLS,
 };
 
 pub fn io_err(e: impl std::fmt::Display) -> Error {
@@ -1117,11 +1117,12 @@ pub(super) fn read_one_reader<R: Read>(
         Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return ReadOne::Truncated,
         Err(e) => return ReadOne::Io(io_err(e)),
     }
-    // v1/v2/v3/v7 framed: magic + u32 len + payload
+    // v1/v2/v3/v7/v8 framed: magic + u32 len + payload
     if head == LOG_MAGIC_V1
         || head == LOG_MAGIC_V2
         || head == LOG_MAGIC_CHECKSUM
         || head == LOG_MAGIC_CHAINED
+        || head == LOG_MAGIC_ENCRYPTED
     {
         let mut len_buf = [0u8; 4];
         match log.read_exact(&mut len_buf) {
@@ -1188,6 +1189,12 @@ pub(super) fn read_one_reader<R: Read>(
         }
         let rec = match decode_frame(&head, &buf[8..]) {
             Ok(r) => r,
+            Err(e)
+                if e.details.as_ref().and_then(|d| d.code)
+                    == Some(crate::error::ErrorCode::PermissionDenied) =>
+            {
+                return ReadOne::Io(e);
+            }
             Err(_) => return ReadOne::Corrupt,
         };
         return ReadOne::Ok {
@@ -1444,6 +1451,7 @@ pub fn peek_wal_bounds(dir: &Path) -> Result<(u64, Option<u64>, u64), Error> {
             || head == LOG_MAGIC_V2
             || head == LOG_MAGIC_CHECKSUM
             || head == LOG_MAGIC_CHAINED
+            || head == LOG_MAGIC_ENCRYPTED
         {
             let mut len_buf = [0u8; 4];
             match reader.read_exact(&mut len_buf) {
@@ -1496,7 +1504,15 @@ pub fn peek_wal_bounds(dir: &Path) -> Result<(u64, Option<u64>, u64), Error> {
                     Err(e) => return Err(io_err(e)),
                 }
             }
-            let rec = decode_frame(&head, &buf).map_err(|_| io_err("corrupt log"))?;
+            let rec = decode_frame(&head, &buf).map_err(|e| {
+                if e.details.as_ref().and_then(|d| d.code)
+                    == Some(crate::error::ErrorCode::PermissionDenied)
+                {
+                    e
+                } else {
+                    io_err("corrupt log")
+                }
+            })?;
             if first_wal_gen.is_none() {
                 first_wal_gen = Some(rec.r#gen);
             }
@@ -1570,6 +1586,38 @@ pub(super) fn expand_segment_pack_for_export(
 pub(super) const MAX_COMPRESSED_RECORD_DECODED: usize = super::types::MAX_SPARSE_DECODED_BYTES;
 
 pub(super) fn decode_frame(magic: &[u8; 4], payload: &[u8]) -> Result<LogRecord, Error> {
+    if *magic == LOG_MAGIC_ENCRYPTED {
+        let (_key_id, inner_codec, inner_payload) =
+            super::wal_crypto::decrypt_wal_frame_payload(payload, None)?;
+        if !super::inspect::CodecCapabilities::supports_wal_codec(inner_codec) {
+            return Err(io_err("unknown wal codec"));
+        }
+        let codec = match inner_codec {
+            1 => LOG_MAGIC_V1,
+            2 => LOG_MAGIC_V2,
+            3 => LOG_MAGIC_SPARSE,
+            5 => LOG_MAGIC_DICTIONARY,
+            #[cfg(any(feature = "compress-wal", feature = "compress-flate"))]
+            4 => {
+                use flate2::read::GzDecoder;
+                use std::io::Read;
+                let limit = MAX_COMPRESSED_RECORD_DECODED as u64;
+                let mut raw = Vec::new();
+                GzDecoder::new(inner_payload.as_slice())
+                    .take(limit + 1)
+                    .read_to_end(&mut raw)
+                    .map_err(io_err)?;
+                if raw.len() as u64 > limit {
+                    return Err(io_err(
+                        "compressed wal record exceeds the decoded size limit",
+                    ));
+                }
+                return rmp_serde::from_slice(&raw).map_err(io_err);
+            }
+            _ => return Err(io_err("unknown wal codec")),
+        };
+        return decode_frame(&codec, &inner_payload);
+    }
     if *magic == LOG_MAGIC_CHAINED {
         let env = super::wal_redundant::verify_v7_frame_payload(payload)?;
         if !super::inspect::CodecCapabilities::supports_wal_codec(env.codec) {
@@ -1684,8 +1732,14 @@ pub fn for_each_wal_frame_raw<'a>(
         }
         let end = pos + 8 + len;
         let payload = &frames[pos + 8..end];
-        let rec = decode_frame(&magic, payload)
-            .map_err(|e| Error::runtime(format!("{} (at wal byte offset {pos})", e.message)))?;
+        let rec = decode_frame(&magic, payload).map_err(|e| {
+            let code = e.details.as_ref().and_then(|d| d.code);
+            let err = Error::runtime(format!("{} (at wal byte offset {pos})", e.message));
+            match code {
+                Some(c) => err.with_code(c),
+                None => err,
+            }
+        })?;
         on_frame(&frames[pos..end], rec)?;
         n += 1;
         pos = end;

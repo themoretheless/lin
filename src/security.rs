@@ -274,19 +274,35 @@ impl CapabilityPolicy {
                 }
                 merged
             };
+        let has_parent_dir = |p: &Path| {
+            p.components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+                || p.as_os_str().as_encoded_bytes().contains(&b'\\')
+        };
         let allowed_import_root = match (&self.allowed_import_root, &other.allowed_import_root) {
-            (None, r) | (r, None) => r.clone(),
-            (Some(a), Some(b)) => {
-                let norm_a = a.canonicalize().unwrap_or_else(|_| a.clone());
-                let norm_b = b.canonicalize().unwrap_or_else(|_| b.clone());
-                if norm_a.starts_with(&norm_b) {
-                    Some(a.clone())
-                } else if norm_b.starts_with(&norm_a) {
-                    Some(b.clone())
-                } else {
-                    // Disjoint sandbox roots intersect to an unreachable sentinel so
-                    // `validate_sandboxed_path` rejects every import/export path.
+            (None, None) => None,
+            (None, Some(r)) | (Some(r), None) => {
+                if has_parent_dir(r) {
                     Some(PathBuf::from("\0__disjoint_import_root__"))
+                } else {
+                    Some(r.clone())
+                }
+            }
+            (Some(a), Some(b)) => {
+                if has_parent_dir(a) || has_parent_dir(b) {
+                    Some(PathBuf::from("\0__disjoint_import_root__"))
+                } else {
+                    let norm_a = resolve_with_existing_ancestor(a).unwrap_or_else(|_| a.clone());
+                    let norm_b = resolve_with_existing_ancestor(b).unwrap_or_else(|_| b.clone());
+                    if norm_a.starts_with(&norm_b) {
+                        Some(norm_a)
+                    } else if norm_b.starts_with(&norm_a) {
+                        Some(norm_b)
+                    } else {
+                        // Disjoint sandbox roots intersect to an unreachable sentinel so
+                        // `validate_sandboxed_path` rejects every import/export path.
+                        Some(PathBuf::from("\0__disjoint_import_root__"))
+                    }
                 }
             }
         };
@@ -462,6 +478,7 @@ impl CapabilityPolicy {
                 self.check_stmt_allowed("delete", Some(collection.as_str()))
             }
             Stmt::DeleteEdge { .. } => self.check_stmt_allowed("delete", None),
+            Stmt::UpdateEdge { .. } => self.check_stmt_allowed("update", None),
             Stmt::Reembed { collection, .. } => {
                 self.check_stmt_allowed("ddl", Some(collection.as_str()))
             }
@@ -517,7 +534,12 @@ impl CapabilityPolicy {
                 Step::Join { collection, .. } => {
                     self.check_stmt_allowed("query", Some(collection.as_str()))?;
                 }
-                Step::Hop { .. } | Step::Match { .. } | Step::Graph { .. } => {
+                Step::Hop { .. }
+                | Step::Match { .. }
+                | Step::Graph { .. }
+                | Step::ShortestPath { .. }
+                | Step::GraphAlgo(_)
+                | Step::GraphRag { .. } => {
                     self.check_stmt_allowed("query", Some("docs"))?;
                 }
                 Step::Union(rhs) => {

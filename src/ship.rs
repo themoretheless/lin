@@ -37,8 +37,24 @@ pub use ship_faults::*;
 pub const MAX_PULL_BYTES: u64 = 256 * 1024 * 1024;
 const PROTO_MAGIC: [u8; 4] = *b"LIN\x06";
 const PROTO_MAGIC_V7: [u8; 4] = *b"LIN\x07";
+const PROTO_MAGIC_ACK: [u8; 4] = *b"LACK";
 const MAX_TOKEN: usize = 4096;
 const MAX_FOLLOWER_ID: usize = 256;
+
+/// Synchronous / semi-synchronous `M-of-N` quorum commit policy for [`ShipWalHub`] and [`crate::server::LinServer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ReplicationQuorum {
+    /// Minimum number of distinct followers (`M`) that must durably acknowledge `>= target_gen`.
+    pub min_acks: usize,
+    /// Maximum wait duration before failing the quorum barrier with `ErrorCode::DeadlineExceeded`.
+    pub timeout: Duration,
+}
+
+impl ReplicationQuorum {
+    pub const fn new(min_acks: usize, timeout: Duration) -> Self {
+        Self { min_acks, timeout }
+    }
+}
 
 /// Outcome of an extended WAL pull ([`pull_wait`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -229,11 +245,12 @@ pub fn verify_promotion_fence(
     })
 }
 
-/// Push-wakeup and replica-lag coordinator for standalone [`serve_dir_live`] WAL fanout.
+/// Push-wakeup, replica-lag, and `M-of-N` quorum coordinator for standalone [`serve_dir_live`] WAL fanout.
 #[derive(Default)]
 pub struct ShipWalHub {
     gen_state: std::sync::Mutex<u64>,
     gen_cv: std::sync::Condvar,
+    ack_cv: std::sync::Condvar,
     max_lag_gens: std::sync::atomic::AtomicU64,
     replicas: std::sync::Mutex<std::collections::BTreeMap<String, ShipReplicaStatus>>,
     lag_bytes: std::sync::atomic::AtomicU64,
@@ -326,6 +343,97 @@ impl ShipWalHub {
         }
     }
 
+    /// Record an explicit durable WAL generation acknowledgment from `follower_id`, waking any
+    /// primary threads blocked inside [`ShipWalHub::wait_for_quorum`].
+    pub fn record_ack(&self, follower_id: &str, acked_gen: u64) {
+        let id = follower_id.trim();
+        if id.is_empty() {
+            return;
+        }
+        // Never trust an ack beyond what this primary has published: a follower restored
+        // from a newer clone must not pre-satisfy future quorum targets.
+        let primary_gen = self.gen_state.lock().map(|g| *g).unwrap_or(0);
+        let acked_gen = acked_gen.min(primary_gen);
+        let now_ms = crate::store::now_ms();
+        if let Ok(mut map) = self.replicas.lock() {
+            if let Some(existing) = map.get_mut(id) {
+                if acked_gen > existing.since_gen {
+                    existing.since_gen = acked_gen;
+                }
+                existing.primary_gen = existing.primary_gen.max(primary_gen);
+                existing.lag_gens = existing.primary_gen.saturating_sub(existing.since_gen);
+                existing.last_pull_ms = now_ms;
+            } else {
+                if map.len() >= 256
+                    && let Some(oldest) = map
+                        .iter()
+                        .min_by_key(|(_, v)| v.last_pull_ms)
+                        .map(|(k, _)| k.clone())
+                {
+                    map.remove(&oldest);
+                }
+                let owned = id.to_owned();
+                map.insert(
+                    owned.clone(),
+                    ShipReplicaStatus {
+                        follower_id: owned,
+                        since_gen: acked_gen,
+                        primary_gen,
+                        lag_gens: primary_gen.saturating_sub(acked_gen),
+                        lag_exceeded: false,
+                        last_pull_ms: now_ms,
+                    },
+                );
+            }
+            self.ack_cv.notify_all();
+        }
+    }
+
+    /// Count distinct followers that have durably acknowledged `since_gen >= target_gen`.
+    pub fn count_acked_replicas(&self, target_gen: u64) -> usize {
+        self.replicas
+            .lock()
+            .map(|m| m.values().filter(|s| s.since_gen >= target_gen).count())
+            .unwrap_or(0)
+    }
+
+    /// Wait until at least `quorum.min_acks` distinct followers report durable `since_gen >= target_gen`
+    /// (`M-of-N` synchronous/semi-synchronous replication barrier).
+    pub fn wait_for_quorum(
+        &self,
+        target_gen: u64,
+        quorum: ReplicationQuorum,
+    ) -> Result<usize, Error> {
+        if quorum.min_acks == 0 || target_gen == 0 {
+            return Ok(self.count_acked_replicas(target_gen));
+        }
+        let deadline = std::time::Instant::now() + quorum.timeout;
+        let mut map = self
+            .replicas
+            .lock()
+            .map_err(|_| Error::runtime("wal ship: replica quorum lock poisoned"))?;
+        loop {
+            let acks = map.values().filter(|s| s.since_gen >= target_gen).count();
+            if acks >= quorum.min_acks {
+                return Ok(acks);
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return Err(Error::runtime(format!(
+                    "wal ship: quorum timeout waiting for gen {target_gen} (got {acks}/{} follower acks within {:?})",
+                    quorum.min_acks, quorum.timeout
+                ))
+                .with_code(crate::error::ErrorCode::DeadlineExceeded));
+            }
+            let wait = (deadline - now).min(Duration::from_millis(25));
+            let (guard, _) = self
+                .ack_cv
+                .wait_timeout(map, wait)
+                .map_err(|_| Error::runtime("wal ship: replica quorum condvar poisoned"))?;
+            map = guard;
+        }
+    }
+
     fn record_pull(
         &self,
         follower_id: Option<&str>,
@@ -340,11 +448,12 @@ impl ShipWalHub {
         let now_ms = crate::store::now_ms();
         if let Ok(mut map) = self.replicas.lock() {
             if let Some(existing) = map.get_mut(id) {
-                existing.since_gen = since_gen;
+                existing.since_gen = existing.since_gen.max(since_gen);
                 existing.primary_gen = primary_gen;
-                existing.lag_gens = lag_gens;
+                existing.lag_gens = primary_gen.saturating_sub(existing.since_gen);
                 existing.lag_exceeded = lag_exceeded;
                 existing.last_pull_ms = now_ms;
+                self.ack_cv.notify_all();
                 return;
             }
             if map.len() >= 256
@@ -367,6 +476,7 @@ impl ShipWalHub {
                     last_pull_ms: now_ms,
                 },
             );
+            self.ack_cv.notify_all();
         }
     }
 }
@@ -757,6 +867,60 @@ pub fn pull_wait(
     })
 }
 
+/// Send an explicit durable WAL generation acknowledgment (`b"LACK"`) from `follower_id`
+/// to a running [`serve_dir_live`] primary so `M-of-N` quorum commits unblock immediately.
+pub fn ack_durable_gen(
+    addr: impl ToSocketAddrs,
+    follower_id: &str,
+    acked_gen: u64,
+    opts: &PullOpts,
+) -> Result<(), Error> {
+    let fid = follower_id.trim();
+    if fid.is_empty() || fid.len() > MAX_FOLLOWER_ID {
+        return Err(Error::runtime("wal ship: invalid follower_id for ack"));
+    }
+    let token = opts.token.as_deref().unwrap_or("");
+    if token.len() > MAX_TOKEN {
+        return Err(Error::runtime("wal ship: token too long"));
+    }
+    let mut stream = connect_net_stream_addrs(addr, opts, Duration::from_secs(10))?;
+    let mut buf = Vec::with_capacity(4 + 2 + token.len() + 8 + 2 + fid.len());
+    buf.extend_from_slice(&PROTO_MAGIC_ACK);
+    buf.extend_from_slice(&(token.len() as u16).to_le_bytes());
+    buf.extend_from_slice(token.as_bytes());
+    buf.extend_from_slice(&acked_gen.to_le_bytes());
+    buf.extend_from_slice(&(fid.len() as u16).to_le_bytes());
+    buf.extend_from_slice(fid.as_bytes());
+    stream.write_all(&buf).map_err(io_err)?;
+    stream.flush().map_err(io_err)?;
+    let mut ok_byte = [0u8; 1];
+    stream.read_exact(&mut ok_byte).map_err(io_err)?;
+    if ok_byte[0] != 0 {
+        return Err(Error::runtime("wal ship: ack rejected by server"));
+    }
+    Ok(())
+}
+
+/// Pull WAL frames via [`pull_wait`], durably apply them to `follower_db`, and send an immediate
+/// durable generation acknowledgment (`ack_durable_gen`) back to `addr` for `M-of-N` quorum commits.
+pub fn pull_apply_and_ack(
+    addr: impl ToSocketAddrs + Copy,
+    follower_db: &mut Db,
+    wait_ms: u32,
+    follower_id: &str,
+    opts: &PullOpts,
+) -> Result<ShipPullResult, Error> {
+    let since = follower_db.r#gen();
+    let res = pull_wait(addr, since, wait_ms, Some(follower_id), opts)?;
+    if res.status == ShipPullStatus::Ok && !res.frames.is_empty() {
+        follower_db.apply_wal(&res.frames)?;
+        ack_durable_gen(addr, follower_id, follower_db.r#gen(), opts)?;
+    } else if res.status == ShipPullStatus::Ok && follower_db.r#gen() >= res.primary_gen {
+        ack_durable_gen(addr, follower_id, follower_db.r#gen(), opts)?;
+    }
+    Ok(res)
+}
+
 fn pull_io<S: Read + Write>(
     mut stream: S,
     since: u64,
@@ -859,6 +1023,7 @@ fn write_hello_v7<W: Write>(
 
 struct ShipHello {
     v7: bool,
+    is_ack: bool,
     token: String,
     since: u64,
     wait_ms: u32,
@@ -868,6 +1033,40 @@ struct ShipHello {
 fn read_hello_any<R: Read>(r: &mut R) -> Result<ShipHello, Error> {
     let mut hdr6 = [0u8; 6];
     r.read_exact(&mut hdr6).map_err(io_err)?;
+    if [hdr6[0], hdr6[1], hdr6[2], hdr6[3]] == PROTO_MAGIC_ACK {
+        let n = u16::from_le_bytes([hdr6[4], hdr6[5]]) as usize;
+        if n > MAX_TOKEN {
+            return Err(Error::runtime("wal ship: token too long"));
+        }
+        let rem_len = n + 10;
+        let mut rem = vec![0u8; rem_len];
+        r.read_exact(&mut rem).map_err(io_err)?;
+        let token = if n == 0 {
+            String::new()
+        } else {
+            std::str::from_utf8(&rem[..n])
+                .map(str::to_owned)
+                .map_err(io_err)?
+        };
+        let acked_gen = u64::from_le_bytes(rem[n..n + 8].try_into().unwrap());
+        let fn_len = u16::from_le_bytes([rem[n + 8], rem[n + 9]]) as usize;
+        if fn_len == 0 || fn_len > MAX_FOLLOWER_ID {
+            return Err(Error::runtime("wal ship: invalid follower_id length in ack"));
+        }
+        let mut raw = [0u8; MAX_FOLLOWER_ID];
+        r.read_exact(&mut raw[..fn_len]).map_err(io_err)?;
+        let fid = std::str::from_utf8(&raw[..fn_len])
+            .map(str::to_owned)
+            .map_err(io_err)?;
+        return Ok(ShipHello {
+            v7: true,
+            is_ack: true,
+            token,
+            since: acked_gen,
+            wait_ms: 0,
+            follower_id: Some(fid),
+        });
+    }
     let v7 = match HandshakeFailureCategory::inspect_magic([hdr6[0], hdr6[1], hdr6[2], hdr6[3]]) {
         Ok(6) => false,
         Ok(7) => true,
@@ -910,6 +1109,7 @@ fn read_hello_any<R: Read>(r: &mut R) -> Result<ShipHello, Error> {
     if !v7 {
         return Ok(ShipHello {
             v7: false,
+            is_ack: false,
             token,
             since,
             wait_ms: 0,
@@ -934,6 +1134,7 @@ fn read_hello_any<R: Read>(r: &mut R) -> Result<ShipHello, Error> {
     };
     Ok(ShipHello {
         v7: true,
+        is_ack: false,
         token,
         since,
         wait_ms,
@@ -1394,7 +1595,19 @@ fn handle_dir_conn(
     let hello = read_hello_any(&mut net)?;
     let want = expect_token.unwrap_or("");
     if !token_eq(&hello.token, want) {
+        if hello.is_ack {
+            let _ = net.write_all(&[1u8]);
+            let _ = net.flush();
+        }
         return Err(Error::runtime("wal ship: bad token"));
+    }
+    if hello.is_ack {
+        if let Some(ref fid) = hello.follower_id {
+            hub.record_ack(fid, hello.since);
+        }
+        net.write_all(&[0u8]).map_err(io_err)?;
+        net.flush().map_err(io_err)?;
+        return Ok(());
     }
     if hello.wait_ms > 0 {
         net.set_timeout(Some(

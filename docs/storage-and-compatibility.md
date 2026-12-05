@@ -12,8 +12,10 @@ This document defines Lin's durability guarantees, binary file/wire format versi
 | `Db::open` / `OpenOpts { sync: SyncMode::Full, cold: false }` | **Strict ACID**: every acknowledged commit writes a framed WAL record and flushes drive caches (`fcntl(F_BARRIERFSYNC)` on macOS, `fdatasync` on Linux, `FlushFileBuffers` on Windows) before returning | Exclusive `LOCK` file prevents dual writers; shared `FENCE` coordinates cross-process `Db::open_read` with `checkpoint` | Per-frame CRC32C (`LOG_MAGIC_CHECKSUM`) + monotonic `ReplayOrder` generation gap detection + snapshot/FTS `LCRC` CRC32C trailers |
 | `OpenOpts { sync: SyncMode::Normal, .. }` | Process-crash durable (OS page cache); power-loss durable after `Db::checkpoint()` / `Db::close()` | Same `LOCK` + `FENCE` | Same CRC32C frame & snapshot trailers; torn trailing WAL frame after power loss is truncated to last valid prefix |
 | Hybrid Cold Tier (`OpenOpts { cold: true, .. }`) | **Strict ACID** (under `SyncMode::Full`): collections `>= COLD_MIN_ROWS` spill to immutable `mmap` `DiskSegment`s on checkpoint; point/bulk mutations between checkpoints log to `Persist::log` and update `MemTable`/tombstone overlays | Lock-free `Arc<DiskEngine>` reads across threads; zero cold-table promotion on point DML, composite/partial unique checks, and `Pack::RegisterSegment` batch ingest | Per-file `(byte_len, crc32c)` in `manifest.json` for all columns, hash indexes, and `tombstones.bin`; damaged optional `.zmap`/`.tgram`/`.vivf` sidecars fall back to exact scans |
-| Standalone `DiskEngine` (`is_pure_disk_dir`) | Durable via `cold/wal.log` + atomic `manifest.json` + segment `sync_dir` | Single writer `LOCK` + `open_read_only` | Per-segment file length/header validation + manifest `(byte_len, crc32c)` checksums |
+| Standalone `DiskEngine` (`is_pure_disk_dir`) | Durable via `cold/wal.log` + atomic `manifest.json` + segment `sync_dir` | Single writer `DISK_LOCK` + `open_read_only` | Per-segment file length/header validation + manifest `(byte_len, crc32c)` checksums |
 | Follower Hot Standby (`open_follower` / `LinServer` replica) | Durable WAL append + replay before advancing follower `gen`; refuses writes on primary WAL gaps | Read-only queries at `Consistency::{Weak, Session, AtLeastGen}` | Wire CRC32C (`LCRC`) + WAL frame CRC32C + generation continuity enforcement |
+
+**Platform lock limitation:** on Unix, `DiskEngine` rejects a second writer with its `DISK_LOCK` file and coordinates readers through `FENCE`. On non-Unix platforms, including Windows, the current `DISK_LOCK`/`FENCE` implementation is a no-op. Consequently, only one writer process may open a given data directory there; multi-process writer exclusion is not guaranteed until native OS file locking is implemented.
 
 ---
 
@@ -42,7 +44,8 @@ This document defines Lin's durability guarantees, binary file/wire format versi
 - **Supported without migration (`v0.7.x <-> HEAD`):** Databases using default WAL codecs (`1..=3`), `DISK_FORMAT_VERSION <= 3` cold segments (including `.zmap`, `.tgram`, `.vivf` sidecars and `file_crcs` in `manifest.json`), and `LCRC` trailers are bidirectionally verified on every CI run by [`./scripts/format-compat.sh`](../scripts/format-compat.sh).
 - **Requires action before downgrade:**
   1. If `wal_dictionary` (codec 5) or `compress-wal` (codec 4) was enabled, run `db.checkpoint()` (or `lin checkpoint --data <dir>`) so `log` is compacted to `0` bytes before opening with an older binary.
-  2. Never force-open a directory whose `manifest.json` reports a higher `DISK_FORMAT_VERSION` in read-write mode; use logical backup (`lin backup export` / JSONL export) when crossing major format boundaries.
+  2. If named constraints (`add_constraint`, `drop_constraint`, or constraint DDL) were used, run `db.checkpoint()` before downgrading to `1.0.0`. Constraint packs use baseline codec 1 enum variants unknown to that release, so an uncompacted WAL is refused; older snapshot readers ignore `extra_constraints` and would silently drop the constraint catalog. Verify the downgraded schema explicitly after reopening.
+  3. Never force-open a directory whose `manifest.json` reports a higher `DISK_FORMAT_VERSION` in read-write mode; use logical backup (`lin backup export` / JSONL export) when crossing major format boundaries.
 
 ---
 

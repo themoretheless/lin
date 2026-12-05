@@ -15,11 +15,11 @@ export default defineOpenCliAdapter({
   columns: ["name", "domain", "read_only", "required_args", "description"],
   func: async ({ args }) => {
     const cliArgs = ["tools"];
-    if (args.query) cliArgs.push(String(args.query));
     if (args.domain) cliArgs.push("--domain", String(args.domain));
     if (args.dts) cliArgs.push("--dts");
     if (args.linql) cliArgs.push("--linql");
     if (args.limit !== undefined) cliArgs.push("--limit", String(args.limit));
+    if (args.query) cliArgs.push("--", String(args.query));
     const res = await runLinJson<Record<string, any>>(cliArgs);
     if (args.dts && res.typescript) {
       return [{ typescript: res.typescript }];

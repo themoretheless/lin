@@ -524,6 +524,11 @@ impl CsrGraph {
     }
 
     #[inline]
+    pub fn vertex_keys(&self) -> &[Arc<str>] {
+        &self.vertex_keys
+    }
+
+    #[inline]
     pub fn vertex_str(&self, vid: Vid) -> &str {
         self.vertex_keys[vid as usize].as_ref()
     }
@@ -1154,9 +1159,10 @@ impl DiskGraphSegment {
         let offs = self.u32_slice(self.vertex_offsets_off, self.num_vertices + 1);
         let s = u32::from_le(offs[idx]) as usize;
         let e = u32::from_le(offs[idx + 1]) as usize;
-        let blob = &self.mmap[self.vertex_bytes_off..self.vertex_bytes_off + self.vertex_bytes_len];
-        // SAFETY: Validated UTF-8 and char boundaries for all `offs` in `open_mmap`.
-        Some(unsafe { std::str::from_utf8_unchecked(&blob[s..e]) })
+        let blob = self
+            .mmap
+            .get(self.vertex_bytes_off..self.vertex_bytes_off.saturating_add(self.vertex_bytes_len))?;
+        blob.get(s..e).and_then(|slice| std::str::from_utf8(slice).ok())
     }
 
     /// Zero-allocation `O(log V)` binary search over the memory-mapped string dictionary.
@@ -1179,10 +1185,11 @@ impl DiskGraphSegment {
     #[inline]
     pub fn rel_name(&self, rel_id: RelId) -> Option<&str> {
         let m = self.rels.get(rel_id as usize)?;
-        let start = self.rel_names_off + m.name_off;
-        let end = start + m.name_len;
-        // SAFETY: Validated UTF-8 and char boundaries in `open_mmap`.
-        Some(unsafe { std::str::from_utf8_unchecked(&self.mmap[start..end]) })
+        let start = self.rel_names_off.checked_add(m.name_off)?;
+        let end = start.checked_add(m.name_len)?;
+        self.mmap
+            .get(start..end)
+            .and_then(|slice| std::str::from_utf8(slice).ok())
     }
 
     /// Zero-allocation `O(log R)` binary search over the sorted relation directory.
@@ -1203,25 +1210,34 @@ impl DiskGraphSegment {
     }
 
     /// Borrow sorted neighbor `Vid`s directly from the memory-mapped segment (`O(1)`, zero-copy).
-    #[cfg(target_endian = "little")]
     #[inline]
     pub fn neighbors_vids(&self, rel_id: RelId, vid: Vid, reverse: bool) -> &[Vid] {
-        let Some(m) = self.rels.get(rel_id as usize) else {
-            return &[];
-        };
-        let u = vid as usize;
-        if u >= self.num_vertices {
+        #[cfg(not(target_endian = "little"))]
+        {
+            let _ = (rel_id, vid, reverse);
             return &[];
         }
-        let (offs_off, tgts_off) = if reverse {
-            (m.rev_offsets_off, m.rev_sources_off)
-        } else {
-            (m.fwd_offsets_off, m.fwd_targets_off)
-        };
-        let offs = self.u32_slice(offs_off, self.num_vertices + 1);
-        let start = offs[u] as usize;
-        let end = offs[u + 1] as usize;
-        &self.u32_slice(tgts_off, m.edge_count)[start..end]
+        #[cfg(target_endian = "little")]
+        {
+            let Some(m) = self.rels.get(rel_id as usize) else {
+                return &[];
+            };
+            let u = vid as usize;
+            if u >= self.num_vertices {
+                return &[];
+            }
+            let (offs_off, tgts_off) = if reverse {
+                (m.rev_offsets_off, m.rev_sources_off)
+            } else {
+                (m.fwd_offsets_off, m.fwd_targets_off)
+            };
+            let offs = self.u32_slice(offs_off, self.num_vertices + 1);
+            let start = u32::from_le(offs[u]) as usize;
+            let end = u32::from_le(offs[u + 1]) as usize;
+            self.u32_slice(tgts_off, m.edge_count)
+                .get(start..end)
+                .unwrap_or(&[])
+        }
     }
 
     #[inline]

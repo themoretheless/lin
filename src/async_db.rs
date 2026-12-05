@@ -634,15 +634,6 @@ impl AsyncDb {
         }
     }
 
-    /// Attach or remove a pluggable [`crate::persist::FaultFs`] I/O fault shim on the underlying writer.
-    #[allow(dead_code)]
-    pub(crate) async fn set_fault_fs(&self, fault_fs: Option<Arc<crate::persist::FaultFs>>) {
-        let mut g = self.inner.lock().await;
-        let cur_bytes = g.persist.as_ref().map_or(0, |p| p.log_bytes);
-        self.sync_group.set_durable_log_bytes(cur_bytes);
-        g.set_fault_fs(fault_fs);
-    }
-
     /// Run a write closure under the writer lock for in-memory + OS page-cache WAL append,
     /// release the writer lock immediately, and join the shared [`WalSyncGroup`] barrier.
     async fn run_write_op_sized<T, F>(&self, input_bytes: usize, op: F) -> Result<T, Error>

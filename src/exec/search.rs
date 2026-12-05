@@ -254,6 +254,68 @@ impl Db {
         if rank_limit == Some(0) {
             return Ok(Some(Vec::new()));
         }
+        if mode == SearchMode::Bm25 || (mode == SearchMode::Lex && crate::fts_engine::has_fts_v3_dsl(query)) {
+            let generation = self.store.r#gen;
+            let cached = self.cold_bm25_cache.read().ok().and_then(|m| {
+                m.get(name)
+                    .filter(|(g, _, _)| *g == generation)
+                    .map(|(_, engine, ids)| (Arc::clone(engine), Arc::clone(ids)))
+            });
+            let (v3, ids) = match cached {
+                Some(hit) => hit,
+                None => {
+                    let mut rows_proj = Vec::with_capacity(eng.count_table(name));
+                    let mut ids = Vec::with_capacity(eng.count_table(name));
+                    let mut fcols: Vec<&str> = Vec::with_capacity(fts.fields.len() + 2);
+                    fcols.push("id");
+                    for f in &fts.fields {
+                        if f != "id" && !fcols.contains(&f.as_str()) {
+                            fcols.push(f.as_str());
+                        }
+                    }
+                    // `FtsEngineV3::build` always indexes `snippet`, so the cold projection
+                    // must carry it too or warm/cold rankings diverge.
+                    if self
+                        .catalog
+                        .collection(name)
+                        .is_some_and(|c| c.fields.contains_key("snippet"))
+                        && !fcols.contains(&"snippet")
+                    {
+                        fcols.push("snippet");
+                    }
+                    let mut id_slot = FieldSlot::new("id");
+                    eng.scan_projected(name, Some(&fcols), |row| {
+                        ids.push(
+                            id_slot
+                                .get(row)
+                                .and_then(Cell::text_shared)
+                                .unwrap_or_default(),
+                        );
+                        rows_proj.push(row.clone());
+                        Ok(true)
+                    })?;
+                    let engine = Arc::new(crate::fts_engine::FtsEngineV3::build(
+                        &rows_proj,
+                        &fts.fields,
+                    ));
+                    let ids: Arc<[Arc<str>]> = ids.into();
+                    if let Ok(mut cache) = self.cold_bm25_cache.write() {
+                        cache.insert(
+                            name.to_string(),
+                            (generation, Arc::clone(&engine), Arc::clone(&ids)),
+                        );
+                    }
+                    (engine, ids)
+                }
+            };
+            let k = rank_limit.unwrap_or_else(|| ids.len().max(1));
+            let hits = v3.search_dsl(query, &crate::fts_engine::Bm25fConfig::default(), k);
+            let out_ids = hits
+                .into_iter()
+                .filter_map(|h| ids.get(h.doc_id as usize).cloned())
+                .collect();
+            return Ok(Some(out_ids));
+        }
         let hybrid = mode == SearchMode::Hybrid;
         let leg_limit = if hybrid {
             rank_limit.map(|k| k.saturating_mul(8).max(128))
@@ -398,6 +460,27 @@ impl Db {
         query: &str,
         rank_limit: Option<usize>,
     ) -> Result<Vec<usize>, Error> {
+        if collection == "docs"
+            && !self.store.fts_deferred_doc_swaps.is_empty()
+            && (matches!(mode, SearchMode::Bm25)
+                || (mode == SearchMode::Lex && crate::fts_engine::has_fts_v3_dsl(query)))
+        {
+            if rank_limit == Some(0) {
+                return Ok(Vec::new());
+            }
+            let fts = self
+                .store
+                .fts_get(collection)
+                .expect("checked FTS collection");
+            let rows = self.store.collection(collection);
+            let eng = crate::fts_engine::FtsEngineV3::build(rows, &fts.fields);
+            let k = rank_limit.unwrap_or_else(|| rows.len().max(1));
+            return Ok(eng
+                .search_dsl(query, &crate::fts_engine::Bm25fConfig::default(), k)
+                .into_iter()
+                .map(|h| h.doc_id as usize)
+                .collect());
+        }
         match mode {
             SearchMode::Bm25 => {
                 if rank_limit == Some(0) {

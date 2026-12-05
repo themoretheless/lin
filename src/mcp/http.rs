@@ -3,7 +3,7 @@
 use crate::mcp::context::{NotificationScope, OutboundSink};
 use crate::mcp::router::{DispatchOutcome, McpHandler, Router};
 use crate::mcp::types::{
-    INVALID_REQUEST, PARSE_ERROR, SUPPORTED_PROTOCOL_VERSIONS, content_digest_hex, jsonrpc_error,
+    INVALID_REQUEST, PARSE_ERROR, SUPPORTED_PROTOCOL_VERSIONS, jsonrpc_error,
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
@@ -15,7 +15,7 @@ use std::sync::{
     mpsc,
 };
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
@@ -24,6 +24,7 @@ const MAX_CONNECTIONS: usize = 64;
 const MAX_SSE_CONNECTIONS: usize = 16;
 const MAX_SSE_PER_SESSION: usize = 2;
 const MAX_SESSIONS: usize = 32;
+const MAX_SSE_SUBSCRIBER_QUEUE: usize = 128;
 
 #[derive(Clone, Debug)]
 struct SseEvent {
@@ -39,7 +40,7 @@ enum PostStreamMsg {
 #[derive(Debug)]
 struct SseSubscriber {
     id: u64,
-    tx: mpsc::Sender<SseEvent>,
+    tx: mpsc::SyncSender<SseEvent>,
 }
 
 #[derive(Debug)]
@@ -81,7 +82,10 @@ impl<H: McpHandler> HttpSession<H> {
             history.push_back(event.clone());
         }
         if let Ok(mut subs) = self.subscribers.lock() {
-            subs.retain(|sub| sub.tx.send(event.clone()).is_ok());
+            subs.retain(|sub| match sub.tx.try_send(event.clone()) {
+                Ok(()) => true,
+                Err(mpsc::TrySendError::Full(_) | mpsc::TrySendError::Disconnected(_)) => false,
+            });
         }
         event
     }
@@ -94,7 +98,7 @@ impl<H: McpHandler> HttpSession<H> {
         self: &Arc<Self>,
         last_event_id: Option<u64>,
     ) -> (Vec<SseEvent>, mpsc::Receiver<SseEvent>, SubscriberGuard<H>) {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(MAX_SSE_SUBSCRIBER_QUEUE);
         let sub_id = self.subscriber_seq.fetch_add(1, Ordering::Relaxed) + 1;
         let replay = self
             .history
@@ -247,21 +251,26 @@ impl<H: McpHandler> ServerState<H> {
     }
 
     fn create_session(&self) -> Option<Arc<HttpSession<H>>> {
-        let seq = self.session_seq.fetch_add(1, Ordering::Relaxed) + 1;
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let seed = format!("lin-mcp:{}:{seq}:{nanos}", std::process::id());
-        let session_id = content_digest_hex(seed.as_bytes());
+        let _ = self.session_seq.fetch_add(1, Ordering::Relaxed);
+        let session_id = csprng_session_id_hex();
         let mut guard = self.sessions.lock().ok()?;
         if guard.len() >= MAX_SESSIONS {
-            let idle = guard
+            let candidate = guard
                 .values()
                 .filter(|s| Arc::strong_count(s) == 1)
                 .min_by_key(|s| s.last_used.load(Ordering::Relaxed))
+                .or_else(|| {
+                    // Evict oldest session even if an idle GET SSE subscriber holds an Arc.
+                    guard
+                        .values()
+                        .min_by_key(|s| s.last_used.load(Ordering::Relaxed))
+                })
                 .map(|s| s.id.clone())?;
-            if let Some(evicted) = guard.remove(&idle) {
+            if let Some(evicted) = guard.remove(&candidate) {
                 evicted.terminated.store(true, Ordering::Release);
+                if let Ok(mut subs) = evicted.subscribers.lock() {
+                    subs.clear();
+                }
             }
         }
         let session = Arc::new(HttpSession::new(
@@ -659,6 +668,14 @@ fn validate_common_headers(req: &ParsedRequest) -> Option<(&'static str, String)
             r#"{"error":"endpoint not found"}"#.to_owned(),
         ));
     }
+    if let Some(host) = req.headers.get("host")
+        && !is_loopback_host_port(host.trim())
+    {
+        return Some((
+            "403 Forbidden",
+            r#"{"error":"non-loopback Host header rejected (DNS rebinding guard)"}"#.to_owned(),
+        ));
+    }
     if let Some(origin) = req.headers.get("origin")
         && !is_loopback_origin(origin)
     {
@@ -678,6 +695,31 @@ fn validate_common_headers(req: &ParsedRequest) -> Option<(&'static str, String)
     None
 }
 
+fn is_loopback_host_port(host_port: &str) -> bool {
+    if host_port.is_empty() || host_port.contains(['/', '?', '#', '@', ' ']) {
+        return false;
+    }
+    if let Some(after_open) = host_port.strip_prefix('[') {
+        let Some((v6_host, rest)) = after_open.split_once(']') else {
+            return false;
+        };
+        if !rest.is_empty() && !rest.strip_prefix(':').is_some_and(|p| p.parse::<u16>().is_ok()) {
+            return false;
+        }
+        return v6_host == "::1" || v6_host == "0:0:0:0:0:0:0:1";
+    }
+    let host = match host_port.rsplit_once(':') {
+        Some((h, port)) if !h.contains(':') => {
+            if port.parse::<u16>().is_err() {
+                return false;
+            }
+            h
+        }
+        _ => host_port,
+    };
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1"
+}
+
 fn is_loopback_origin(origin: &str) -> bool {
     let rest = origin
         .strip_prefix("http://")
@@ -685,11 +727,18 @@ fn is_loopback_origin(origin: &str) -> bool {
     let Some(host_port) = rest else {
         return false;
     };
-    if host_port.contains(['/', '?', '#', '@']) {
-        return false;
+    is_loopback_host_port(host_port)
+}
+
+fn csprng_session_id_hex() -> String {
+    let u1 = crate::scalars::UuidVal::new_v4();
+    let u2 = crate::scalars::UuidVal::new_v4();
+    let mut out = String::with_capacity(64);
+    for b in u1.as_bytes().iter().chain(u2.as_bytes().iter()) {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
     }
-    let host = host_port.split(':').next().unwrap_or("");
-    matches!(host, "127.0.0.1" | "localhost")
+    out
 }
 
 fn accept_flags(req: &ParsedRequest) -> (bool, bool, bool) {
@@ -805,28 +854,33 @@ fn handle_post<H: McpHandler + 'static>(
             return;
         }
     };
-    if state.sse_connections.load(Ordering::Relaxed) >= MAX_SSE_CONNECTIONS
-        || session
-            .subscribers
-            .lock()
-            .is_ok_and(|s| s.len() >= MAX_SSE_PER_SESSION)
-    {
-        let _ = write_simple_response(
-            stream,
-            "503 Service Unavailable",
-            "application/json",
-            br#"{"error":"too many concurrent SSE streams"}"#,
-        );
-        return;
-    }
     struct SseCountGuard<'a, H: McpHandler>(&'a ServerState<H>);
     impl<H: McpHandler> Drop for SseCountGuard<'_, H> {
         fn drop(&mut self) {
             self.0.sse_connections.fetch_sub(1, Ordering::Relaxed);
         }
     }
-    state.sse_connections.fetch_add(1, Ordering::Relaxed);
-    let _sse_guard = SseCountGuard(state);
+    // Only an SSE-capable request can turn into a stream; a plain JSON-RPC POST must not
+    // consume the SSE budget (16 concurrent tool calls otherwise starve the 17th).
+    let mut _sse_guard: Option<SseCountGuard<'_, H>> = None;
+    if accepts_sse {
+        if state.sse_connections.load(Ordering::Relaxed) >= MAX_SSE_CONNECTIONS
+            || session
+                .subscribers
+                .lock()
+                .is_ok_and(|s| s.len() >= MAX_SSE_PER_SESSION)
+        {
+            let _ = write_simple_response(
+                stream,
+                "503 Service Unavailable",
+                "application/json",
+                br#"{"error":"too many concurrent SSE streams"}"#,
+            );
+            return;
+        }
+        state.sse_connections.fetch_add(1, Ordering::Relaxed);
+        _sse_guard = Some(SseCountGuard(state));
+    }
     if !obj.contains_key("id") {
         let sink: Arc<dyn OutboundSink> =
             Arc::new(PostSink::new(Arc::clone(&session), false, None));
@@ -858,28 +912,33 @@ fn handle_post_batch<H: McpHandler + 'static>(
             return;
         }
     };
-    if state.sse_connections.load(Ordering::Relaxed) >= MAX_SSE_CONNECTIONS
-        || session
-            .subscribers
-            .lock()
-            .is_ok_and(|s| s.len() >= MAX_SSE_PER_SESSION)
-    {
-        let _ = write_simple_response(
-            stream,
-            "503 Service Unavailable",
-            "application/json",
-            br#"{"error":"too many concurrent SSE streams"}"#,
-        );
-        return;
-    }
     struct SseCountGuard<'a, H: McpHandler>(&'a ServerState<H>);
     impl<H: McpHandler> Drop for SseCountGuard<'_, H> {
         fn drop(&mut self) {
             self.0.sse_connections.fetch_sub(1, Ordering::Relaxed);
         }
     }
-    state.sse_connections.fetch_add(1, Ordering::Relaxed);
-    let _sse_guard = SseCountGuard(state);
+    // Only an SSE-capable request can turn into a stream; a plain JSON-RPC POST must not
+    // consume the SSE budget (16 concurrent tool calls otherwise starve the 17th).
+    let mut _sse_guard: Option<SseCountGuard<'_, H>> = None;
+    if accepts_sse {
+        if state.sse_connections.load(Ordering::Relaxed) >= MAX_SSE_CONNECTIONS
+            || session
+                .subscribers
+                .lock()
+                .is_ok_and(|s| s.len() >= MAX_SSE_PER_SESSION)
+        {
+            let _ = write_simple_response(
+                stream,
+                "503 Service Unavailable",
+                "application/json",
+                br#"{"error":"too many concurrent SSE streams"}"#,
+            );
+            return;
+        }
+        state.sse_connections.fetch_add(1, Ordering::Relaxed);
+        _sse_guard = Some(SseCountGuard(state));
+    }
     let mut remainder = Vec::with_capacity(batch.len());
     let mut has_requests = false;
     for item in batch {

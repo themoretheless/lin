@@ -36,6 +36,8 @@ pub(super) const SPARSE_VECTOR_THRESHOLD: usize = 64 * 1024;
 pub(super) const LOG_MAGIC_CHECKSUM: [u8; 4] = *b"LIN\x06";
 /// Hash-chained dual-CRC envelope (`lsn` + `prev_chain_crc` + `xxh_tag` + `crc32c`).
 pub const LOG_MAGIC_CHAINED: [u8; 4] = *b"LIN\x07";
+/// ChaCha20-Poly1305 AEAD encrypted WAL envelope (`key_id` + `nonce` + `ciphertext` + `tag` + `crc32c`).
+pub const LOG_MAGIC_ENCRYPTED: [u8; 4] = *b"LIN\x08";
 pub(super) const V2_FACTS_BULK: u8 = 1;
 pub(super) const V2_INSERT_COLS: u8 = 2;
 
@@ -118,6 +120,12 @@ pub enum Pack {
         name: String,
         stub: bool,
         reverse_of: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_col: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to_col: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        fields: Vec<(String, String)>,
     },
     SchemaIndex {
         collection: String,
@@ -244,6 +252,12 @@ pub struct RelSnap {
     pub name: String,
     pub stub: bool,
     pub reverse_of: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_col: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_col: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -397,6 +411,7 @@ impl OpenMemOpts {
             fault_fs: None,
             wal_redundancy: None,
             wal_archive: None,
+            wal_encryption: None,
         }
     }
 
@@ -408,6 +423,7 @@ impl OpenMemOpts {
             fault_fs: Some(fault_fs),
             wal_redundancy: None,
             wal_archive: None,
+            wal_encryption: None,
         }
     }
 
@@ -422,6 +438,7 @@ impl OpenMemOpts {
             fault_fs: None,
             wal_redundancy: Some(redundancy),
             wal_archive: None,
+            wal_encryption: None,
         }
     }
 
@@ -436,6 +453,22 @@ impl OpenMemOpts {
             fault_fs: None,
             wal_redundancy: None,
             wal_archive: Some(archive),
+            wal_encryption: None,
+        }
+    }
+
+    /// Enable at-rest ChaCha20-Poly1305 AEAD encryption for WAL frames (`LIN\x08`) and snapshots (`LENC`).
+    pub fn with_wal_encryption(
+        self,
+        encryption: super::wal_crypto::WalEncryptionConfig,
+    ) -> OpenConfig {
+        OpenConfig {
+            opts: self,
+            wal_dictionary: None,
+            fault_fs: None,
+            wal_redundancy: None,
+            wal_archive: None,
+            wal_encryption: Some(encryption),
         }
     }
 
@@ -464,6 +497,8 @@ pub struct OpenConfig {
     pub wal_redundancy: Option<super::wal_redundant::WalRedundancyConfig>,
     /// Optional segmented WAL archive configuration for Point-in-Time Recovery (`PITR`).
     pub wal_archive: Option<super::wal_archive::WalArchiveConfig>,
+    /// Optional ChaCha20-Poly1305 AEAD keyring for at-rest WAL & snapshot encryption.
+    pub wal_encryption: Option<super::wal_crypto::WalEncryptionConfig>,
 }
 
 impl PartialEq for OpenConfig {
@@ -472,6 +507,7 @@ impl PartialEq for OpenConfig {
             && self.wal_dictionary == other.wal_dictionary
             && self.wal_redundancy == other.wal_redundancy
             && self.wal_archive == other.wal_archive
+            && self.wal_encryption == other.wal_encryption
             && match (&self.fault_fs, &other.fault_fs) {
                 (None, None) => true,
                 (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
@@ -490,6 +526,7 @@ impl OpenConfig {
             fault_fs: None,
             wal_redundancy: None,
             wal_archive: None,
+            wal_encryption: None,
         }
     }
 
@@ -525,6 +562,14 @@ impl OpenConfig {
             mirror_dir,
         ))
     }
+
+    pub fn with_wal_encryption(
+        mut self,
+        encryption: super::wal_crypto::WalEncryptionConfig,
+    ) -> Self {
+        self.wal_encryption = Some(encryption);
+        self
+    }
 }
 
 impl From<OpenMemOpts> for OpenConfig {
@@ -535,6 +580,7 @@ impl From<OpenMemOpts> for OpenConfig {
             fault_fs: None,
             wal_redundancy: None,
             wal_archive: None,
+            wal_encryption: None,
         }
     }
 }
@@ -572,27 +618,56 @@ pub struct Persist {
     pub(crate) redundancy: Option<super::wal_redundant::WalRedundancyState>,
     /// Optional segmented WAL archive & PITR configuration.
     pub(crate) wal_archive: Option<super::wal_archive::WalArchiveConfig>,
+    /// Optional active ChaCha20-Poly1305 AEAD encryption keyring (`LIN\x08` + `LENC`).
+    pub(crate) encryption: Option<super::wal_crypto::WalEncryptionConfig>,
 }
 
 impl Persist {
+    /// Sync mode used by the raw frame-append helpers. With AEAD enabled the plaintext frame
+    /// is only staged in the page cache and `note_frames_appended` fsyncs the sealed `LIN\x08`
+    /// frame, so a crash can never make a plaintext commit durable.
+    #[inline]
+    pub(crate) fn append_sync(&self) -> SyncMode {
+        if self.encryption.is_some() {
+            SyncMode::Normal
+        } else {
+            self.sync
+        }
+    }
+
     #[inline]
     pub(crate) fn note_frames_appended(
         &mut self,
         prev_log_bytes: u64,
     ) -> Result<(), crate::error::Error> {
-        let Some(mut red) = self.redundancy.take() else {
-            return Ok(());
-        };
-        let res = red.on_frames_appended(
-            &self.dir,
-            &mut self.log,
-            prev_log_bytes,
-            &mut self.log_bytes,
-            &mut self.wal_index,
-            self.sync,
-        );
-        self.redundancy = Some(red);
-        res
+        if let Some(ref enc_cfg) = self.encryption {
+            super::wal_crypto::seal_appended_wal_frames_in_place(
+                enc_cfg,
+                &mut self.log,
+                prev_log_bytes,
+                &mut self.log_bytes,
+                &mut self.wal_index,
+            )?;
+        }
+        if let Some(mut red) = self.redundancy.take() {
+            let res = red.on_frames_appended(
+                &self.dir,
+                &mut self.log,
+                prev_log_bytes,
+                &mut self.log_bytes,
+                &mut self.wal_index,
+                self.sync,
+            );
+            self.redundancy = Some(red);
+            res?;
+        }
+        // An already-encrypted frame (e.g. shipped from an encrypted primary) is not rewritten
+        // by the seal step, so the post-seal fsync must be explicit for `SyncMode::Full`.
+        if self.encryption.is_some() && self.sync == SyncMode::Full {
+            super::wal::durable_sync(&mut self.log)
+                .map_err(super::wal::io_err_from_os)?;
+        }
+        Ok(())
     }
 
     #[inline]
@@ -620,12 +695,30 @@ impl Persist {
         saved_log_bytes: u64,
         sync: SyncMode,
     ) -> Result<(), crate::error::Error> {
+        let mirrored = self
+            .redundancy
+            .as_ref()
+            .is_some_and(|r| r.cfg.mirror_dir.is_some());
+        if mirrored {
+            // Persist the target length before touching either log; a crash between the
+            // primary and mirror truncations must not let heal resurrect the rolled-back tail.
+            // The watermark itself must survive a crash even on a Normal-sync rollback;
+            // otherwise heal could see a longer mirror with no marker and restore it.
+            super::wal_redundant::write_rollback_marker(
+                &self.dir,
+                saved_log_bytes,
+                SyncMode::Full,
+            )?;
+        }
         super::wal::truncate_log_with_sync(&mut self.log, saved_log_bytes, sync)?;
         self.log_bytes = saved_log_bytes;
         if let Some(mut red) = self.redundancy.take() {
             let res = red.on_wal_rolled_back(&self.dir, saved_log_bytes, sync);
             self.redundancy = Some(red);
             res?;
+        }
+        if mirrored {
+            super::wal_redundant::clear_rollback_marker(&self.dir, sync)?;
         }
         Ok(())
     }
@@ -675,6 +768,9 @@ impl Persist {
 
 impl Drop for Persist {
     fn drop(&mut self) {
+        if self.encryption.is_some() {
+            super::wal_crypto::register_dir_wal_encryption(&self.dir, None);
+        }
         if self.fault_fs.is_some() {
             super::fault_fs::unregister_wal_fd(&self.log);
             self.fault_fd_leases.clear();

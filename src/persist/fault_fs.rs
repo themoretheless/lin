@@ -393,9 +393,9 @@ struct FdShimEntry {
     last_synced_len: u64,
 }
 
-static FD_SHIMS: OnceLock<Mutex<FxHashMap<i32, FdShimEntry>>> = OnceLock::new();
+static FD_SHIMS: OnceLock<Mutex<FxHashMap<usize, FdShimEntry>>> = OnceLock::new();
 
-fn fd_shims() -> &'static Mutex<FxHashMap<i32, FdShimEntry>> {
+fn fd_shims() -> &'static Mutex<FxHashMap<usize, FdShimEntry>> {
     FD_SHIMS.get_or_init(|| Mutex::new(FxHashMap::default()))
 }
 
@@ -462,20 +462,27 @@ pub fn lookup_fault_fs_for_path(path: &Path) -> Option<Arc<FaultFs>> {
 
 #[cfg(unix)]
 #[inline]
-fn file_raw_fd(file: &File) -> i32 {
+fn file_key(file: &File) -> usize {
     use std::os::unix::io::AsRawFd;
-    file.as_raw_fd()
+    file.as_raw_fd() as usize
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
 #[inline]
-fn file_raw_fd(_file: &File) -> i32 {
-    -1
+fn file_key(file: &File) -> usize {
+    use std::os::windows::io::AsRawHandle;
+    file.as_raw_handle() as usize
+}
+
+#[cfg(not(any(unix, windows)))]
+#[inline]
+fn file_key(_file: &File) -> usize {
+    usize::MAX
 }
 
 pub(crate) fn register_wal_fd(file: &File, path: PathBuf, fs: Arc<FaultFs>, synced_len: u64) {
-    let fd = file_raw_fd(file);
-    if fd >= 0 {
+    let fd = file_key(file);
+    if fd != usize::MAX {
         let mut map = fd_shims().lock().unwrap_or_else(|e| e.into_inner());
         map.insert(
             fd,
@@ -492,8 +499,8 @@ pub(crate) fn unregister_wal_fd(file: &File) {
     if !has_active_fault_fs() {
         return;
     }
-    let fd = file_raw_fd(file);
-    if fd >= 0 {
+    let fd = file_key(file);
+    if fd != usize::MAX {
         let mut map = fd_shims().lock().unwrap_or_else(|e| e.into_inner());
         map.remove(&fd);
     }
@@ -503,8 +510,8 @@ pub(crate) fn note_wal_fd_synced(file: &File, synced_len: u64) {
     if !has_active_fault_fs() {
         return;
     }
-    let fd = file_raw_fd(file);
-    if fd >= 0 {
+    let fd = file_key(file);
+    if fd != usize::MAX {
         let mut map = fd_shims().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = map.get_mut(&fd) {
             entry.last_synced_len = synced_len;
@@ -516,8 +523,8 @@ fn lookup_wal_fd(file: &File) -> Option<FdShimEntry> {
     if !has_active_fault_fs() {
         return None;
     }
-    let fd = file_raw_fd(file);
-    if fd < 0 {
+    let fd = file_key(file);
+    if fd == usize::MAX {
         return None;
     }
     let map = fd_shims().lock().unwrap_or_else(|e| e.into_inner());
@@ -673,10 +680,10 @@ pub(crate) fn check_sync_data(file: &File) -> io::Result<Option<u64>> {
     Ok(None)
 }
 
-fn lookup_wal_fd_or_inode(file: &File) -> Option<(Option<i32>, FdShimEntry)> {
-    let fd = file_raw_fd(file);
+fn lookup_wal_fd_or_inode(file: &File) -> Option<(Option<usize>, FdShimEntry)> {
+    let fd = file_key(file);
     let map = fd_shims().lock().unwrap_or_else(|e| e.into_inner());
-    if fd >= 0
+    if fd != usize::MAX
         && let Some(e) = map.get(&fd)
     {
         return Some((Some(fd), e.clone()));

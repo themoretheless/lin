@@ -301,14 +301,20 @@ impl Db {
             let col_opt = (!primary.is_empty()).then_some(primary);
             policy.check_stmt_allowed("hop", col_opt)?;
         }
+        let target_primary = self
+            .catalog
+            .rel(rel)
+            .and_then(|r| r.to_col.as_deref())
+            .filter(|&c| c != "any")
+            .unwrap_or(primary);
         let (edge_rel, reverse) = match self.catalog.rel(rel).and_then(|r| r.reverse_of.as_deref())
         {
             Some(of) => (of, true),
             _ => (rel, false),
         };
         #[cfg(feature = "gpu")]
-        if self.gpu.is_some() {
-            return self.gpu_walk_rows(primary, rows, edge_rel, reverse, depth, false);
+        if self.gpu.is_some() && depth <= 3 {
+            return self.gpu_walk_rows(target_primary, rows, edge_rel, reverse, depth, false);
         }
         if rows.is_empty() || !self.store.has_any_edges() {
             return Ok(Vec::new());
@@ -325,7 +331,7 @@ impl Db {
                 seeds.push(uri);
             }
         }
-        self.hop_seeds(primary, &seeds, edge_rel, reverse, depth)
+        self.hop_seeds(target_primary, &seeds, edge_rel, reverse, depth)
     }
 
     pub(crate) fn hop_seeds(
@@ -369,7 +375,12 @@ impl Db {
             } else {
                 0
             };
-            let depth = depth.clamp(1, 3);
+            let row_cap = if depth > 3 {
+                self.quotas.max_graph_expansion
+            } else {
+                300
+            };
+            let depth = depth.max(1);
             for _ in 0..depth {
                 next.clear();
                 for &src in &frontier {
@@ -393,7 +404,7 @@ impl Db {
                         self.quotas.max_graph_expansion
                     )));
                 }
-                if reached.len() >= 300 || next.is_empty() {
+                if reached.len() >= row_cap || next.is_empty() {
                     break;
                 }
                 std::mem::swap(&mut frontier, &mut next);
@@ -413,7 +424,12 @@ impl Db {
             return Ok(Vec::new());
         }
         reached.sort_unstable();
-        self.materialize_hop_keys(primary, reached.into_iter())
+        let row_cap = if depth > 3 {
+            self.quotas.max_graph_expansion
+        } else {
+            300
+        };
+        self.materialize_hop_keys_capped(primary, reached.into_iter(), row_cap)
     }
 
     fn hop_seeds_csr<'a>(
@@ -456,7 +472,12 @@ impl Db {
         } else {
             0
         };
-        let depth = depth.clamp(1, 3);
+        let row_cap = if depth > 3 {
+            self.quotas.max_graph_expansion
+        } else {
+            300
+        };
+        let depth = depth.max(1);
         for _ in 0..depth {
             next.clear();
             for &u in &frontier {
@@ -478,7 +499,7 @@ impl Db {
                     total_seen, self.quotas.max_graph_expansion
                 )));
             }
-            if reached_vids.len() >= 300 || next.is_empty() {
+            if reached_vids.len() >= row_cap || next.is_empty() {
                 break;
             }
             std::mem::swap(&mut frontier, &mut next);
@@ -489,9 +510,10 @@ impl Db {
         }
         // `Vid` order IS UTF-8 lexicographical order — integer sort replaces string comparisons!
         reached_vids.sort_unstable();
-        self.materialize_hop_keys(
+        self.materialize_hop_keys_capped(
             primary,
             reached_vids.into_iter().map(|vid| gv.vertex_str(vid)),
+            row_cap,
         )
     }
 
@@ -552,10 +574,11 @@ impl Db {
         true
     }
 
-    fn materialize_hop_keys<'a>(
+    fn materialize_hop_keys_capped<'a>(
         &self,
         primary: &str,
         reached: impl Iterator<Item = &'a str>,
+        row_cap: usize,
     ) -> Result<Vec<Row>, Error> {
         let now = crate::store::now_ms();
         let docs_allowed = self.capability_policy.as_ref().is_none_or(|p| {
@@ -594,7 +617,7 @@ impl Db {
                 };
                 if let Some(row) = row {
                     out.push(row);
-                    if out.len() >= 300 {
+                    if out.len() >= row_cap {
                         break;
                     }
                 }
@@ -609,29 +632,29 @@ impl Db {
         };
         let mut prim_id_slot = FieldSlot::new("id");
         for key in reached {
-            if docs_allowed
+            if primary != "docs" && primary_allowed
+                && let Some(row) = self
+                    .store
+                    .get_by_id(primary, key)
+                    .filter(|r| self.row_passes_col_filter(primary, r, now))
+            {
+                out.push(row.clone());
+            } else if docs_allowed
                 && let Some(row) = self
                     .store
                     .find_doc_key(key)
                     .filter(|r| self.row_passes_col_filter("docs", r, now))
             {
                 out.push(row.clone());
-            } else if primary != "docs" && primary_allowed {
-                if let Some(row) = self
-                    .store
-                    .get_by_id(primary, key)
-                    .filter(|r| self.row_passes_col_filter(primary, r, now))
-                {
-                    out.push(row.clone());
-                } else if let Some(row) = primary_rows
+            } else if primary != "docs" && primary_allowed
+                && let Some(row) = primary_rows
                     .iter()
                     .find(|r| prim_id_slot.get(r).and_then(Cell::text) == Some(key))
                     .filter(|r| self.row_passes_col_filter(primary, r, now))
-                {
-                    out.push(row.clone());
-                }
+            {
+                out.push(row.clone());
             }
-            if out.len() >= 300 {
+            if out.len() >= row_cap {
                 break;
             }
         }
@@ -651,7 +674,7 @@ impl Db {
             _ => (rel, false),
         };
         #[cfg(feature = "gpu")]
-        if self.gpu.is_some() {
+        if self.gpu.is_some() && depth <= 3 {
             return self.gpu_walk_rows("docs", rows, edge_rel, reverse, depth, true);
         }
         if rows.is_empty() || !self.store.has_any_edges() {
@@ -719,7 +742,12 @@ impl Db {
 
         let mut seen_edges = VisitedStrEdges::new();
         let mut out = Vec::new();
-        let depth = depth.clamp(1, 3);
+        let row_cap = if depth > 3 {
+            self.quotas.max_graph_expansion
+        } else {
+            300
+        };
+        let depth = depth.max(1);
         let shape = edge_shape();
 
         for _ in 0..depth {
@@ -750,7 +778,7 @@ impl Db {
                                 Arc::clone(shape),
                                 [from_cell, rel_cell.clone_for_borrow(), to_cell],
                             ));
-                            if out.len() >= 300 {
+                            if out.len() >= row_cap {
                                 return Ok(out);
                             }
                         }
@@ -809,7 +837,12 @@ impl Db {
 
         let mut seen_edges = VisitedPackedEdges::new();
         let mut out = Vec::new();
-        let depth = depth.clamp(1, 3);
+        let row_cap = if depth > 3 {
+            self.quotas.max_graph_expansion
+        } else {
+            300
+        };
+        let depth = depth.max(1);
         let shape = edge_shape();
 
         for _ in 0..depth {
@@ -839,7 +872,7 @@ impl Db {
                             Arc::clone(shape),
                             [from_cell, rel_cell.clone_for_borrow(), to_cell],
                         ));
-                        if out.len() >= 300 {
+                        if out.len() >= row_cap {
                             return Ok(out);
                         }
                     }
@@ -863,18 +896,73 @@ impl Db {
         Ok(out)
     }
 
-    /// Expand `match` hops; bound nodes as `bind.field`, optional edge as `e.rel|from|to`.
+    /// Expand `match` hops (`Required`, `Optional`, `Anti`), supporting alternation `-(r1|r2)->`,
+    /// undirected `-rel-`, inline edge/node `where` predicates, `_edge_props` hydration, uncapped
+    /// `*1..N` / `*` depth, and WCOJ CSR sorted-list intersection for triangle cycles.
     pub(super) fn match_path(
+        &self,
+        primary: &str,
+        rows: Vec<Row>,
+        kind: crate::ast::MatchKind,
+        start: Option<&str>,
+        hops: &[MatchHop],
+    ) -> Result<Vec<Row>, Error> {
+        use crate::ast::MatchKind;
+        if let Some(policy) = &self.capability_policy {
+            let col_opt = (!primary.is_empty()).then_some(primary);
+            policy.check_stmt_allowed("match", col_opt)?;
+        }
+        if rows.is_empty() || hops.is_empty() {
+            return Ok(rows);
+        }
+        if kind == MatchKind::Anti {
+            let mut kept = Vec::with_capacity(rows.len());
+            for row in rows {
+                let probe = self.match_path_inner(primary, vec![row.clone()], start, hops, Some(1))?;
+                if probe.is_empty() {
+                    kept.push(row);
+                }
+            }
+            return Ok(kept);
+        }
+        if kind == MatchKind::Optional {
+            let mut out = Vec::with_capacity(rows.len());
+            for row in rows {
+                let mut base = row.clone();
+                if let Some(alias) = start {
+                    for (k, v) in &row {
+                        super::join::insert_prefixed(&mut base, alias, k, v.clone_for_borrow());
+                    }
+                }
+                let expanded = self.match_path_inner(primary, vec![row], start, hops, None)?;
+                if expanded.is_empty() {
+                    for h in hops {
+                        super::join::insert_prefixed(&mut base, &h.bind, "id", Cell::Null);
+                        if let Some(ref eb) = h.edge {
+                            super::join::insert_prefixed(&mut base, eb, "rel", Cell::Null);
+                            super::join::insert_prefixed(&mut base, eb, "from", Cell::Null);
+                            super::join::insert_prefixed(&mut base, eb, "to", Cell::Null);
+                            super::join::insert_prefixed(&mut base, eb, "weight", Cell::Null);
+                        }
+                    }
+                    out.push(base);
+                } else {
+                    out.extend(expanded);
+                }
+            }
+            return Ok(out);
+        }
+        self.match_path_inner(primary, rows, start, hops, None)
+    }
+
+    fn match_path_inner(
         &self,
         primary: &str,
         rows: Vec<Row>,
         start: Option<&str>,
         hops: &[MatchHop],
+        limit_override: Option<usize>,
     ) -> Result<Vec<Row>, Error> {
-        if let Some(policy) = &self.capability_policy {
-            let col_opt = (!primary.is_empty()).then_some(primary);
-            policy.check_stmt_allowed("match", col_opt)?;
-        }
         let mut cur = rows;
         if let Some(alias) = start {
             for row in &mut cur {
@@ -892,20 +980,148 @@ impl Db {
             };
         }
         let gv = self.store.graph_view();
+        let has_extended = hops.iter().any(|h| {
+            h.max_depth > 3
+                || !h.alt_rels.is_empty()
+                || h.undirected
+                || h.edge_pred.is_some()
+                || h.node_pred.is_some()
+        }) || hops.len() > 3;
+        let row_cap = limit_override.unwrap_or(if has_extended {
+            self.quotas.max_graph_expansion
+        } else {
+            300
+        });
+
+        // Fast WCOJ sorted-slice triangle cycle: `match a -r1-> b -r2-> c -r3-> a` (or `<-r3- a` closing cycle)
+        if hops.len() == 3
+            && let Some(s_alias) = start
+            && hops[2].bind == s_alias
+            && hops.iter().all(|h| {
+                h.min_depth == 1
+                    && h.max_depth == 1
+                    && h.alt_rels.is_empty()
+                    && !h.undirected
+                    && h.edge.is_none()
+                    && h.edge_pred.is_none()
+                    && h.node_pred.is_none()
+            })
+        {
+            let resolve_rel = |rname: &str, rev_flag: bool| -> Option<(RelId, bool)> {
+                let (er, rc) = match self.catalog.rel(rname).and_then(|r| r.reverse_of.as_deref()) {
+                    Some(of) => (of, true),
+                    None => (rname, false),
+                };
+                gv.lookup_rel(er).map(|rid| (rid, rev_flag ^ rc))
+            };
+            if let (Some((r0, rev0)), Some((r1, rev1)), Some((r2, rev2))) = (
+                resolve_rel(&hops[0].rel, hops[0].reverse),
+                resolve_rel(&hops[1].rel, hops[1].reverse),
+                resolve_rel(&hops[2].rel, hops[2].reverse),
+            ) {
+                let mut out = Vec::new();
+                let a_id_key = format!("{s_alias}.id");
+                let a_uri_key = format!("{s_alias}.uri");
+                let mut a_id_slot = FieldSlot::new(&a_id_key);
+                let mut a_uri_slot = FieldSlot::new(&a_uri_key);
+                for row in &cur {
+                    let mut a_keys: SmallVec<[&str; 2]> = SmallVec::new();
+                    if let Some(id) = a_id_slot.get(row).and_then(Cell::text) {
+                        a_keys.push(id);
+                    }
+                    if let Some(uri) = a_uri_slot.get(row).and_then(Cell::text) {
+                        a_keys.push(uri);
+                    }
+                    for &ak in &a_keys {
+                        let Some(a_vid) = gv.lookup_vid(ak) else {
+                            continue;
+                        };
+                        let ab_nbrs = gv.neighbors(r0, a_vid, rev0);
+                        // c -> a via (r2, rev2) means c is in neighbors(r2, a_vid, !rev2)
+                        let ca_nbrs = gv.neighbors(r2, a_vid, !rev2);
+                        if ab_nbrs.is_empty() || ca_nbrs.is_empty() {
+                            continue;
+                        }
+                        for &b_vid in ab_nbrs {
+                            if b_vid == a_vid {
+                                continue;
+                            }
+                            let bc_nbrs = gv.neighbors(r1, b_vid, rev1);
+                            if bc_nbrs.is_empty() {
+                                continue;
+                            }
+                            let mut common_c: SmallVec<[Vid; 8]> = SmallVec::new();
+                            crate::store::graph_csr::intersect_sorted_vids(
+                                bc_nbrs,
+                                ca_nbrs,
+                                |vid| common_c.push(vid),
+                            );
+                            if common_c.is_empty() {
+                                continue;
+                            }
+                            let Some(b_node) = self.resolve_node_for_rel(
+                                primary,
+                                &hops[0].rel,
+                                hops[0].reverse,
+                                gv.vertex_str(b_vid),
+                            ) else {
+                                continue;
+                            };
+                            for c_vid in common_c {
+                                if c_vid == a_vid || c_vid == b_vid {
+                                    continue;
+                                }
+                                let Some(c_node) = self.resolve_node_for_rel(
+                                    primary,
+                                    &hops[1].rel,
+                                    hops[1].reverse,
+                                    gv.vertex_str(c_vid),
+                                ) else {
+                                    continue;
+                                };
+                                let mut merged = row.clone();
+                                for (k, v) in b_node.as_ref() {
+                                    super::join::insert_prefixed(
+                                        &mut merged,
+                                        &hops[0].bind,
+                                        k,
+                                        v.clone_for_borrow(),
+                                    );
+                                }
+                                for (k, v) in c_node.as_ref() {
+                                    super::join::insert_prefixed(
+                                        &mut merged,
+                                        &hops[1].bind,
+                                        k,
+                                        v.clone_for_borrow(),
+                                    );
+                                }
+                                out.push(merged);
+                                if out.len() >= row_cap {
+                                    return Ok(out);
+                                }
+                            }
+                        }
+                    }
+                }
+                return Ok(out);
+            }
+        }
+
+        let mut seen_binds: SmallVec<[&str; 8]> = SmallVec::new();
+        if let Some(s) = start {
+            seen_binds.push(s);
+        }
         let mut prev_bind = start;
+        let now = crate::store::now_ms();
         for hop in hops {
             if cur.is_empty() {
                 break;
             }
-            let (edge_rel, rev_catalog) = match self
-                .catalog
-                .rel(&hop.rel)
-                .and_then(|r| r.reverse_of.as_deref())
-            {
-                Some(of) => (of, true),
-                _ => (hop.rel.as_str(), false),
-            };
-            let reverse = hop.reverse ^ rev_catalog;
+            let already_bound = seen_binds.contains(&hop.bind.as_str());
+            if !already_bound {
+                seen_binds.push(hop.bind.as_str());
+            }
             let (id_key_buf, uri_key_buf);
             let (id_key, uri_key): (&str, &str) = match prev_bind {
                 Some(b) => {
@@ -922,12 +1138,11 @@ impl Db {
                     format!("{eb}.to"),
                 )
             });
-            let rel_cell = Cell::from_text(edge_rel);
-            let rid_opt = gv.lookup_rel(edge_rel);
 
             let mut id_slot = FieldSlot::new(id_key);
             let mut uri_slot = FieldSlot::new(uri_key);
             let mut next_rows = Vec::new();
+            let can_use_gpu = !has_extended && !already_bound && hop.edge.is_none();
             for row in &cur {
                 let mut keys: SmallVec<[&str; 2]> = SmallVec::new();
                 if let Some(id) = id_slot.get(row).and_then(Cell::text) {
@@ -940,7 +1155,15 @@ impl Db {
                     continue;
                 }
                 #[cfg(feature = "gpu")]
-                if self.gpu.is_some() {
+                if can_use_gpu && self.gpu.is_some() {
+                    let (edge_rel, rev_cat) = match self
+                        .catalog
+                        .rel(&hop.rel)
+                        .and_then(|r| r.reverse_of.as_deref())
+                    {
+                        Some(of) => (of, true),
+                        _ => (hop.rel.as_str(), false),
+                    };
                     let owned_keys: Vec<String> = keys.iter().map(|s| (*s).to_owned()).collect();
                     self.gpu_match_expand(
                         primary,
@@ -948,30 +1171,29 @@ impl Db {
                         hop,
                         &owned_keys,
                         edge_rel,
-                        reverse,
+                        hop.reverse ^ rev_cat,
                         &mut next_rows,
                     )?;
-                    if next_rows.len() >= 300 {
+                    if next_rows.len() >= row_cap {
                         return Ok(next_rows);
                     }
                     continue;
                 }
-                if let Some(rid) = rid_opt {
-                    self.match_expand_hop_csr(
-                        gv,
-                        rid,
-                        primary,
-                        row,
-                        hop,
-                        &keys,
-                        &rel_cell,
-                        reverse,
-                        edge_out_keys.as_ref(),
-                        &mut next_rows,
-                    )?;
-                    if next_rows.len() >= 300 {
-                        return Ok(next_rows);
-                    }
+                let _ = can_use_gpu;
+                self.match_expand_hop_csr_rich(
+                    gv,
+                    primary,
+                    row,
+                    hop,
+                    already_bound,
+                    &keys,
+                    edge_out_keys.as_ref(),
+                    now,
+                    row_cap,
+                    &mut next_rows,
+                )?;
+                if next_rows.len() >= row_cap {
+                    return Ok(next_rows);
                 }
             }
             cur = next_rows;
@@ -981,27 +1203,65 @@ impl Db {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn match_expand_hop_csr(
+    fn match_expand_hop_csr_rich(
         &self,
         gv: GraphView<'_>,
-        rid: RelId,
         primary: &str,
         row: &Row,
         hop: &MatchHop,
+        already_bound: bool,
         keys: &[&str],
-        rel_cell: &Cell,
-        reverse: bool,
         edge_out_keys: Option<&(String, String, String)>,
+        now: i64,
+        row_cap: usize,
         out: &mut Vec<Row>,
     ) -> Result<(), Error> {
         type VisitedPath = SmallVec<[Vid; 8]>;
-        type GraphSearchFrame = (Vid, i64, VisitedPath, Option<(Vid, Vid)>);
+        type GraphSearchFrame<'r> = (Vid, i64, VisitedPath, Option<(&'r str, Vid, Vid, bool)>);
+
+        let mut resolved_rels: SmallVec<[(&str, RelId, bool); 4]> = SmallVec::new();
+        for rname in hop.effective_rels() {
+            let (edge_rel, rev_cat) = match self
+                .catalog
+                .rel(rname)
+                .and_then(|r| r.reverse_of.as_deref())
+            {
+                Some(of) => (of, true),
+                None => (rname, false),
+            };
+            if let Some(rid) = gv.lookup_rel(edge_rel) {
+                resolved_rels.push((edge_rel, rid, hop.reverse ^ rev_cat));
+                if hop.undirected {
+                    resolved_rels.push((edge_rel, rid, !(hop.reverse ^ rev_cat)));
+                }
+            }
+        }
+        if resolved_rels.is_empty() {
+            return Ok(());
+        }
+
+        let bound_id_key = already_bound.then(|| format!("{}.id", hop.bind));
+        let bound_uri_key = already_bound.then(|| format!("{}.uri", hop.bind));
+        let expected_bound_val: Option<(&str, Option<&str>)> = if already_bound {
+            let bid = bound_id_key
+                .as_deref()
+                .and_then(|k| row.get(k))
+                .and_then(Cell::text);
+            let buri = bound_uri_key
+                .as_deref()
+                .and_then(|k| row.get(k))
+                .and_then(Cell::text);
+            bid.map(|i| (i, buri))
+        } else {
+            None
+        };
 
         for &start_key in keys {
             let Some(start_vid) = gv.lookup_vid(start_key) else {
                 continue;
             };
-            let mut stack: Vec<GraphSearchFrame> = vec![(start_vid, 0, SmallVec::new(), None)];
+            let mut stack: Vec<GraphSearchFrame<'_>> =
+                vec![(start_vid, 0, SmallVec::new(), None)];
             let mut expansions = 0usize;
             while let Some((at, depth, mut visited, last_edge)) = stack.pop() {
                 expansions += 1;
@@ -1011,30 +1271,124 @@ impl Db {
                         expansions, self.quotas.max_graph_expansion
                     )));
                 }
-                if depth > 0
-                    && depth >= hop.min_depth
-                    && depth <= hop.max_depth
-                    && let Some(node) = self.resolve_node_cow(primary, gv.vertex_str(at))
-                {
-                    let mut merged = row.clone();
-                    for (k, v) in node.as_ref() {
-                        super::join::insert_prefixed(
-                            &mut merged,
-                            &hop.bind,
-                            k,
-                            v.clone_for_borrow(),
-                        );
-                    }
-                    if let (Some((k_rel, k_from, k_to)), Some((f_vid, t_vid))) =
-                        (edge_out_keys, last_edge)
-                    {
-                        merged.insert(k_rel.as_str(), rel_cell.clone_for_borrow());
-                        merged.insert(k_from.as_str(), gv.vertex_cell(f_vid));
-                        merged.insert(k_to.as_str(), gv.vertex_cell(t_vid));
-                    }
-                    out.push(merged);
-                    if out.len() >= 300 {
-                        return Ok(());
+                if depth > 0 && depth >= hop.min_depth && depth <= hop.max_depth {
+                    let at_key = gv.vertex_str(at);
+                    let matches_existing = match expected_bound_val {
+                        Some((exp_id, exp_uri)) => {
+                            at_key == exp_id || exp_uri.is_some_and(|u| u == at_key)
+                        }
+                        None => true,
+                    };
+                    if matches_existing {
+                        let used_rel = last_edge.map(|(r, _, _, _)| r).unwrap_or(hop.rel.as_str());
+                        let used_rev = last_edge.map(|(_, _, _, rev)| rev).unwrap_or(hop.reverse);
+                        if let Some(node) =
+                            self.resolve_node_for_rel(primary, used_rel, used_rev, at_key)
+                        {
+                            let mut merged = row.clone();
+                            if !already_bound {
+                                for (k, v) in node.as_ref() {
+                                    super::join::insert_prefixed(
+                                        &mut merged,
+                                        &hop.bind,
+                                        k,
+                                        v.clone_for_borrow(),
+                                    );
+                                }
+                            }
+                            if let Some((erel, f_vid, t_vid, _)) = last_edge
+                                && (edge_out_keys.is_some() || hop.edge_pred.is_some())
+                            {
+                                let f_str = gv.vertex_str(f_vid);
+                                let t_str = gv.vertex_str(t_vid);
+                                if let Some((k_rel, k_from, k_to)) = edge_out_keys {
+                                    merged.insert(k_rel.as_str(), Cell::from_text(erel));
+                                    merged.insert(k_from.as_str(), gv.vertex_cell(f_vid));
+                                    merged.insert(k_to.as_str(), gv.vertex_cell(t_vid));
+                                }
+                                let eb_prefix = hop.edge.as_deref().unwrap_or("edge");
+                                if let Some((w, js)) = self.get_edge_props(erel, f_str, t_str) {
+                                    merged.insert(format!("{eb_prefix}.weight"), Cell::Float(w));
+                                    if hop.edge.is_none() {
+                                        merged.insert("weight", Cell::Float(w));
+                                    }
+                                    if let Some(obj) = js.as_object() {
+                                        for (pk, pv) in obj {
+                                            // Property JSON is untyped for scalar numbers; restore the
+                                            // declared field type so `time` comparisons and `vec`
+                                            // round-trips behave like ordinary columns.
+                                            let field_ty = self
+                                                .catalog
+                                                .rel(erel)
+                                                .and_then(|rd| rd.fields.get(pk))
+                                                .map(|fi| fi.ty.clone());
+                                            let pcell = match pv {
+                                                serde_json::Value::Null => Cell::Null,
+                                                serde_json::Value::Bool(b) => Cell::Bool(*b),
+                                                serde_json::Value::Number(n) => {
+                                                    if let Some(i) = n.as_i64() {
+                                                        match field_ty {
+                                                            Some(crate::catalog::Type::Time) => {
+                                                                Cell::Time(i)
+                                                            }
+                                                            Some(crate::catalog::Type::F64) => {
+                                                                Cell::Float(i as f64)
+                                                            }
+                                                            _ if pk == "weight" => {
+                                                                Cell::Float(i as f64)
+                                                            }
+                                                            _ => Cell::Int(i),
+                                                        }
+                                                    } else if let Some(f) = n.as_f64() {
+                                                        Cell::Float(f)
+                                                    } else {
+                                                        Cell::Null
+                                                    }
+                                                }
+                                                serde_json::Value::Array(items)
+                                                    if field_ty.as_ref()
+                                                        == Some(&crate::catalog::Type::Vec) =>
+                                                {
+                                                    Cell::Vec(std::sync::Arc::from(
+                                                        items
+                                                            .iter()
+                                                            .filter_map(serde_json::Value::as_f64)
+                                                            .map(|f| f as f32)
+                                                            .collect::<Vec<f32>>(),
+                                                    ))
+                                                }
+                                                serde_json::Value::String(s) => Cell::from_text(s),
+                                                other => Cell::from_text(&other.to_string()),
+                                            };
+                                            merged.insert(format!("{eb_prefix}.{pk}"), pcell.clone_for_borrow());
+                                            if hop.edge.is_none() {
+                                                merged.insert(pk.as_str(), pcell);
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    merged.insert(format!("{eb_prefix}.weight"), Cell::Float(1.0));
+                                    if hop.edge.is_none() {
+                                        merged.insert("weight", Cell::Float(1.0));
+                                    }
+                                }
+                            }
+                            let edge_ok = hop
+                                .edge_pred
+                                .as_ref()
+                                .is_none_or(|ep| crate::eval::eval_pred(ep, &merged, now));
+                            let node_ok = edge_ok
+                                && hop
+                                    .node_pred
+                                    .as_ref()
+                                    .is_none_or(|np| crate::eval::eval_pred(np, &merged, now));
+                            if node_ok {
+                                out.push(merged);
+                                if out.len() >= row_cap {
+                                    return Ok(());
+                                }
+                            }
+                        }
                     }
                 }
                 if depth >= hop.max_depth {
@@ -1042,21 +1396,75 @@ impl Db {
                 }
                 if depth > 0
                     && self.has_active_graph_rls(primary)
-                    && !self.vertex_passes_rls(primary, gv.vertex_str(at), crate::store::now_ms())
+                    && !self.vertex_passes_rls(primary, gv.vertex_str(at), now)
                 {
                     continue;
                 }
                 visited.push(at);
-                for &dst in gv.neighbors(rid, at, reverse) {
-                    if visited.contains(&dst) {
-                        continue;
+                for &(erel, rid, rev) in &resolved_rels {
+                    for &dst in gv.neighbors(rid, at, rev) {
+                        if visited.contains(&dst) {
+                            continue;
+                        }
+                        let (from_v, to_v) = if rev { (dst, at) } else { (at, dst) };
+                        stack.push((
+                            dst,
+                            depth + 1,
+                            visited.clone(),
+                            Some((erel, from_v, to_v, rev)),
+                        ));
                     }
-                    let (from_v, to_v) = if reverse { (dst, at) } else { (at, dst) };
-                    stack.push((dst, depth + 1, visited.clone(), Some((from_v, to_v))));
                 }
             }
         }
         Ok(())
+    }
+
+    fn resolve_node_for_rel(
+        &self,
+        primary: &str,
+        rel: &str,
+        reverse: bool,
+        key: &str,
+    ) -> Option<Cow<'_, Row>> {
+        if let Some(rd) = self.catalog.rel(rel) {
+            let col_opt = if reverse {
+                rd.from_col.as_deref()
+            } else {
+                rd.to_col.as_deref()
+            };
+            if let Some(target_col) = col_opt.filter(|&c| c != "any") {
+                return self.resolve_node_in_col(target_col, key);
+            }
+        }
+        self.resolve_node_cow(primary, key)
+    }
+
+    fn resolve_node_in_col(&self, col_name: &str, key: &str) -> Option<Cow<'_, Row>> {
+        let now = crate::store::now_ms();
+        if col_name == "docs" {
+            return self.resolve_node_cow("docs", key);
+        }
+        if self.store.is_disk_backed(col_name) {
+            return self
+                .store
+                .disk_point_row(col_name, "id", key)
+                .filter(|r| self.row_passes_col_filter(col_name, r, now))
+                .map(Cow::Owned);
+        }
+        if let Some(row) = self
+            .store
+            .get_by_id(col_name, key)
+            .filter(|r| self.row_passes_col_filter(col_name, r, now))
+        {
+            return Some(Cow::Borrowed(row));
+        }
+        self.store
+            .collection(col_name)
+            .iter()
+            .find(|r| row_text(r, "id") == Some(key))
+            .filter(|r| self.row_passes_col_filter(col_name, r, now))
+            .map(Cow::Borrowed)
     }
 
     #[cfg(feature = "gpu")]

@@ -73,20 +73,20 @@ pub(crate) fn execute_linql_script<H: McpHandler>(
     let tool_name = if tracker.is_read_only() {
         "lin_query"
     } else {
-        let check = tracker.call_backend_tool("lin_check_syntax", json!({ "source": cleaned }))?;
-        if check.value.get("valid").and_then(Value::as_bool) != Some(true) {
-            let err_msg = check
-                .value
-                .get("error")
-                .and_then(|e| e.get("message"))
-                .and_then(Value::as_str)
-                .unwrap_or("invalid LinQL syntax");
-            return Err(format!("LinQL compile check failed: {err_msg}"));
-        }
-        if check.value.get("read_only").and_then(Value::as_bool) == Some(true) {
-            "lin_query"
-        } else {
-            "lin_execute"
+        match crate::parse::parse_program(cleaned) {
+            Ok(stmts) if !stmts.is_empty() => {
+                let is_ro = stmts.iter().all(|s| {
+                    matches!(
+                        s,
+                        crate::ast::Stmt::Query(_)
+                            | crate::ast::Stmt::Let { .. }
+                            | crate::ast::Stmt::IdbSlice { .. }
+                    )
+                });
+                if is_ro { "lin_query" } else { "lin_execute" }
+            }
+            Ok(_) => return Err("empty LinQL Code Mode script".to_owned()),
+            Err(e) => return Err(format!("LinQL compile check failed: {}", e.message)),
         }
     };
 

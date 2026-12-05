@@ -12,10 +12,13 @@ pub fn infer_tool_domain(name: &str) -> &'static str {
         "query"
     } else if matches!(
         name,
-        "lin_execute" | "lin_transaction" | "lin_insert_rows"
+        "lin_execute" | "lin_transaction" | "lin_insert_rows" | "lin_upsert_property_edge"
     ) {
         "dml"
-    } else if matches!(name, "lin_search" | "lin_graph_hop" | "lin_graph_edges") {
+    } else if matches!(
+        name,
+        "lin_search" | "lin_graph_hop" | "lin_graph_edges" | "lin_graph_rag" | "lin_graph_algo"
+    ) {
         "search"
     } else if matches!(
         name,
@@ -36,6 +39,7 @@ pub fn infer_tool_domain(name: &str) -> &'static str {
             | "lin_export_rows"
             | "lin_cold_cluster"
             | "lin_cold_compact"
+            | "lin_pitr_time_travel"
     ) {
         "ops"
     } else if name.starts_with("lin_code_") {
@@ -47,7 +51,7 @@ pub fn infer_tool_domain(name: &str) -> &'static str {
 
 #[must_use]
 pub fn build_backend_tool_catalog() -> Vec<ToolDef> {
-    let mut out = Vec::with_capacity(27);
+    let mut out = Vec::with_capacity(31);
     out.extend(query_tools());
     out.extend(dml_tools());
     out.extend(search_graph_tools());
@@ -257,6 +261,40 @@ fn dml_tools() -> Vec<ToolDef> {
         )
         .with_title("Bulk Insert Structured Rows")
         .with_annotations(ToolAnnotations::mutating(false, false)),
+        ToolDef::new(
+            "lin_upsert_property_edge",
+            "Insert or update an ACID-durable Property Graph 2.0 edge `(rel, from, to)` carrying a numeric `weight` and structured JSON properties.",
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["rel", "from", "to"],
+                "properties": {
+                    "rel": {
+                        "type": "string",
+                        "description": "Edge relation name (e.g. `cites`, `wikilink`, `depends_on`)."
+                    },
+                    "from": {
+                        "type": "string",
+                        "description": "Source vertex ID."
+                    },
+                    "to": {
+                        "type": "string",
+                        "description": "Target vertex ID."
+                    },
+                    "weight": {
+                        "type": "number",
+                        "default": 1.0,
+                        "description": "Non-negative finite edge weight (`1.0` default)."
+                    },
+                    "props": {
+                        "type": "object",
+                        "description": "Optional JSON key/value properties attached to the edge."
+                    }
+                }
+            }),
+        )
+        .with_title("Upsert Property Graph Edge")
+        .with_annotations(ToolAnnotations::mutating(false, true)),
     ]
 }
 
@@ -264,7 +302,7 @@ fn search_graph_tools() -> Vec<ToolDef> {
     vec![
         ToolDef::new(
             "lin_search",
-            "Run full-text BM25 (`lex`), cosine vector/HNSW (`vec`), or Reciprocal Rank Fusion (`hybrid`) search on a collection with optional LinQL filter and field projection.",
+            "Run full-text BM25F/WAND (`bm25`), lexical/DSL (`lex`), cosine vector/HNSW (`vec`), or Reciprocal Rank Fusion (`hybrid`) search on a collection with optional LinQL filter and field projection.",
             json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -277,11 +315,11 @@ fn search_graph_tools() -> Vec<ToolDef> {
                     },
                     "query": {
                         "type": "string",
-                        "description": "Search text query."
+                        "description": "Search text or FTS v3 DSL (`+must -not \"exact phrase\"~3 title:term`)."
                     },
                     "mode": {
                         "type": "string",
-                        "enum": ["hybrid", "lex", "vec"],
+                        "enum": ["hybrid", "lex", "bm25", "vec"],
                         "default": "hybrid",
                         "description": "Search ranking mode."
                     },
@@ -390,6 +428,88 @@ fn search_graph_tools() -> Vec<ToolDef> {
             }),
         )
         .with_title("Inspect Graph Edges")
+        .with_annotations(ToolAnnotations::read_only()),
+        ToolDef::new(
+            "lin_graph_rag",
+            "Run tri-modal GraphRAG retrieval (`BM25F/WAND` + `HNSW` vector + `Personalized PageRank` graph centrality) with score decomposition and UTF-8 snippet highlighting.",
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["query"],
+                "properties": {
+                    "collection": {
+                        "type": "string",
+                        "default": "docs",
+                        "description": "Target document collection (defaults to `docs`)."
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "Retrieval query string."
+                    },
+                    "rel": {
+                        "type": "string",
+                        "default": "wikilink",
+                        "description": "Edge relation name for Personalized PageRank (defaults to `wikilink`)."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 200,
+                        "default": 10,
+                        "description": "Maximum ranked GraphRAG hits to return."
+                    }
+                }
+            }),
+        )
+        .with_title("Tri-Modal GraphRAG Retrieval")
+        .with_annotations(ToolAnnotations::read_only()),
+        ToolDef::new(
+            "lin_graph_algo",
+            "Execute Graph Engine 2.0 analytics (`pagerank`, `ppr`, `connected_components`, `wcoj_triangles`, `shortest_property_path`) over CSR / Cold `mmap`.",
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["algorithm"],
+                "properties": {
+                    "algorithm": {
+                        "type": "string",
+                        "enum": ["pagerank", "ppr", "connected_components", "wcoj_triangles", "shortest_property_path"],
+                        "description": "Graph algorithm to run."
+                    },
+                    "collection": {
+                        "type": "string",
+                        "default": "docs",
+                        "description": "Vertex collection for RLS filtering (`docs` default)."
+                    },
+                    "rel": {
+                        "type": "string",
+                        "default": "wikilink",
+                        "description": "Edge relation name (`wikilink` default)."
+                    },
+                    "seeds": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Anchor vertex IDs for `ppr` (Personalized PageRank)."
+                    },
+                    "start": {
+                        "type": "string",
+                        "description": "Start vertex ID for `shortest_property_path`."
+                    },
+                    "goal": {
+                        "type": "string",
+                        "description": "Goal vertex ID for `shortest_property_path`."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 1000,
+                        "default": 25,
+                        "description": "Maximum ranked vertices or triangles to return."
+                    }
+                }
+            }),
+        )
+        .with_title("Run Graph Analytics & WCOJ")
         .with_annotations(ToolAnnotations::read_only()),
     ]
 }
@@ -691,5 +811,45 @@ fn ops_tools() -> Vec<ToolDef> {
         )
         .with_title("Compact Cold-Tier Collection")
         .with_annotations(ToolAnnotations::mutating(false, true)),
+        ToolDef::new(
+            "lin_pitr_time_travel",
+            "Verify the `LIN\\x07` rolling WAL hash chain (`verify_chain`), query historical state at `target_gen` via Point-in-Time Recovery (`query_at_gen`), or clone a durable database at `target_gen` (`clone_at_gen`).",
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["action"],
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["verify_chain", "query_at_gen", "clone_at_gen"],
+                        "description": "WAL v7 / PITR operation."
+                    },
+                    "target_gen": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Historical generation `gen` for `query_at_gen` or `clone_at_gen`."
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "Read-only LinQL query to evaluate at `target_gen` (`query_at_gen`)."
+                    },
+                    "dst_dir": {
+                        "type": "string",
+                        "description": "Destination directory path for `clone_at_gen`."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 5000,
+                        "default": 200,
+                        "description": "Maximum rows returned for `query_at_gen`."
+                    }
+                }
+            }),
+        )
+        .with_title("WAL v7 Chain Verify & PITR Time-Travel")
+        // `clone_at_gen` writes a whole database copy; a multi-action tool cannot advertise
+        // itself read-only just because some actions are (Code Mode gates on this hint).
+        .with_annotations(ToolAnnotations::mutating(false, false)),
     ]
 }

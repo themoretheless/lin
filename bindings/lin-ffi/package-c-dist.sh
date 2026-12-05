@@ -49,10 +49,10 @@ ARCH_NAME="$(uname -m)"
 
 if [[ -z "${LIB_DIR}" ]]; then
   if [[ "${PROFILE}" == "release" ]]; then
-    cargo build --manifest-path "${SCRIPT_DIR}/Cargo.toml" --release
+    cargo build --manifest-path "${SCRIPT_DIR}/Cargo.toml" --locked --release
     LIB_DIR="${SCRIPT_DIR}/target/release"
   else
-    cargo build --manifest-path "${SCRIPT_DIR}/Cargo.toml"
+    cargo build --manifest-path "${SCRIPT_DIR}/Cargo.toml" --locked
     LIB_DIR="${SCRIPT_DIR}/target/debug"
   fi
 fi

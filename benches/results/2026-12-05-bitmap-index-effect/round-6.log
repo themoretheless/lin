@@ -1,0 +1,73 @@
+bitmap bench: proving the effect before timing (N=100000)
+bitmap bench: effect proven, bitmap postings are read and answers match scans
+lin bitmap index bench: N=100000 | 50 regions (2000 rows per posting list) |
+before = identical query with no index (column scan), after = bitmap posting lists
+bench: bitmap/eq_lowcard/scan_no_index — validating and calibrating
+bench: bitmap/eq_lowcard/scan_no_index — measuring 40 samples
+bench: bitmap/eq_lowcard/bitmap_index — validating and calibrating
+bench: bitmap/eq_lowcard/bitmap_index — measuring 40 samples
+bench: bitmap/and_two_lowcard/scan_no_index — validating and calibrating
+bench: bitmap/and_two_lowcard/scan_no_index — measuring 40 samples
+bench: bitmap/and_two_lowcard/bitmap_index — validating and calibrating
+bench: bitmap/and_two_lowcard/bitmap_index — measuring 40 samples
+bench: bitmap/in_list_lowcard/scan_no_index — validating and calibrating
+bench: bitmap/in_list_lowcard/scan_no_index — measuring 40 samples
+bench: bitmap/in_list_lowcard/bitmap_index — validating and calibrating
+bench: bitmap/in_list_lowcard/bitmap_index — measuring 40 samples
+bench: bitmap/materialize_lowcard/scan_no_index — validating and calibrating
+bench: bitmap/materialize_lowcard/scan_no_index — measuring 40 samples
+bench: bitmap/materialize_lowcard/bitmap_index — validating and calibrating
+bench: bitmap/materialize_lowcard/bitmap_index — measuring 40 samples
+bench: bitmap/build_index/lin — validating and calibrating
+bench: bitmap/build_index/lin — measuring 40 samples
+# bench 1796434139193851000-10172
+
+Status: Complete
+
+| Case | Metric | Median | Unit | Scope / statistic | Observations | Processes |
+|---|---|---:|---|---|---:|---:|
+| bitmap/eq_lowcard/scan_no_index [candidate] | wall | 30333.5000 | ns | current thread wall clock; scheduler included / batch_total | 40 | 1 |
+| bitmap/eq_lowcard/bitmap_index [candidate] | wall | 208.0000 | ns | current thread wall clock; scheduler included / batch_total | 40 | 1 |
+| bitmap/and_two_lowcard/scan_no_index [candidate] | wall | 43125.0000 | ns | current thread wall clock; scheduler included / batch_total | 40 | 1 |
+| bitmap/and_two_lowcard/bitmap_index [candidate] | wall | 43083.5000 | ns | current thread wall clock; scheduler included / batch_total | 40 | 1 |
+| bitmap/in_list_lowcard/scan_no_index [candidate] | wall | 29729.5000 | ns | current thread wall clock; scheduler included / batch_total | 40 | 1 |
+| bitmap/in_list_lowcard/bitmap_index [candidate] | wall | 500.0000 | ns | current thread wall clock; scheduler included / batch_total | 40 | 1 |
+| bitmap/materialize_lowcard/scan_no_index [candidate] | wall | 76145.5000 | ns | current thread wall clock; scheduler included / batch_total | 40 | 1 |
+| bitmap/materialize_lowcard/bitmap_index [candidate] | wall | 46395.5000 | ns | current thread wall clock; scheduler included / batch_total | 40 | 1 |
+| bitmap/build_index/lin [candidate] | wall | 7914625.0000 | ns | current thread wall clock; scheduler included / batch_total | 40 | 1 |
+
+# Useful work throughput
+
+| Case | Median batch throughput | Unit |
+|---|---:|---|
+| bitmap/eq_lowcard/scan_no_index [candidate] | 3296685183.9442 | rows/s |
+| bitmap/eq_lowcard/bitmap_index [candidate] | 480769230769.2308 | rows/s |
+| bitmap/and_two_lowcard/scan_no_index [candidate] | 2318840579.7101 | rows/s |
+| bitmap/and_two_lowcard/bitmap_index [candidate] | 2321076346.7298 | rows/s |
+| bitmap/in_list_lowcard/scan_no_index [candidate] | 3363663954.9286 | rows/s |
+| bitmap/in_list_lowcard/bitmap_index [candidate] | 200000000000.0000 | rows/s |
+| bitmap/materialize_lowcard/scan_no_index [candidate] | 1313275337.9782 | rows/s |
+| bitmap/materialize_lowcard/bitmap_index [candidate] | 2155381869.4362 | rows/s |
+
+Derived from positive wall batches and declared units per operation; zero/unavailable durations omitted.
+
+Medians above summarize observations, not pooled operation-latency percentiles. Comparisons aggregate within each process first.
+
+- Raw batches are not independent process replications. Batch averages are not individual-operation latency. CPU frequency and background load are uncontrolled.
+
+- bitmap/eq_lowcard/scan_no_index: some samples below half the requested duration; iteration cap or workload drift may limit precision
+
+- bitmap/eq_lowcard/bitmap_index: some samples below half the requested duration; iteration cap or workload drift may limit precision
+
+- bitmap/and_two_lowcard/scan_no_index: some samples below half the requested duration; iteration cap or workload drift may limit precision
+
+- bitmap/and_two_lowcard/bitmap_index: some samples below half the requested duration; iteration cap or workload drift may limit precision
+
+- bitmap/in_list_lowcard/scan_no_index: some samples below half the requested duration; iteration cap or workload drift may limit precision
+
+- bitmap/in_list_lowcard/bitmap_index: some samples below half the requested duration; iteration cap or workload drift may limit precision
+
+- bitmap/materialize_lowcard/scan_no_index: some samples below half the requested duration; iteration cap or workload drift may limit precision
+
+- bitmap/materialize_lowcard/bitmap_index: some samples below half the requested duration; iteration cap or workload drift may limit precision
+

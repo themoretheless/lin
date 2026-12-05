@@ -249,7 +249,7 @@
           "aliases": [
             "no-no-codemode"
           ],
-          "description": "Expose all 27 individual Lin MCP tools directly",
+          "description": "Expose all 31 individual Lin MCP tools directly",
           "required": false,
           "arity": {
             "min": 0,
@@ -1574,6 +1574,100 @@
                 "mcpTool": "lin_transaction",
                 "readOnlyHint": false
               }
+            },
+            {
+              "name": "upsert-property-edge",
+              "aliases": [
+                "lin_upsert_property_edge"
+              ],
+              "description": "Insert or update an ACID-durable Property Graph 2.0 edge `(rel, from, to)` carrying a numeric `weight` and structured JSON properties.",
+              "options": [
+                {
+                  "name": "from",
+                  "description": "Source vertex ID.",
+                  "required": true,
+                  "arity": {
+                    "min": 1,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "string"
+                  ],
+                  "metadata": {
+                    "jsonField": "from"
+                  }
+                },
+                {
+                  "name": "props",
+                  "description": "Optional JSON key/value properties attached to the edge.",
+                  "required": false,
+                  "arity": {
+                    "min": 1,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "json"
+                  ],
+                  "metadata": {
+                    "jsonField": "props"
+                  }
+                },
+                {
+                  "name": "rel",
+                  "description": "Edge relation name (e.g. `cites`, `wikilink`, `depends_on`).",
+                  "required": true,
+                  "arity": {
+                    "min": 1,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "string"
+                  ],
+                  "metadata": {
+                    "jsonField": "rel"
+                  }
+                },
+                {
+                  "name": "to",
+                  "description": "Target vertex ID.",
+                  "required": true,
+                  "arity": {
+                    "min": 1,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "string"
+                  ],
+                  "metadata": {
+                    "jsonField": "to"
+                  }
+                },
+                {
+                  "name": "weight",
+                  "description": "Non-negative finite edge weight (`1.0` default).",
+                  "required": false,
+                  "arity": {
+                    "min": 1,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "number"
+                  ],
+                  "metadata": {
+                    "default": 1.0,
+                    "jsonField": "weight"
+                  }
+                }
+              ],
+              "examples": [
+                "lin call lin_upsert_property_edge"
+              ],
+              "metadata": {
+                "domain": "dml",
+                "idempotentHint": true,
+                "mcpTool": "lin_upsert_property_edge",
+                "readOnlyHint": false
+              }
             }
           ]
         },
@@ -2055,6 +2149,111 @@
                 "mcpTool": "lin_import_rows",
                 "readOnlyHint": false
               }
+            },
+            {
+              "name": "pitr-time-travel",
+              "aliases": [
+                "lin_pitr_time_travel"
+              ],
+              "description": "Verify the `LIN\\x07` rolling WAL hash chain (`verify_chain`), query historical state at `target_gen` via Point-in-Time Recovery (`query_at_gen`), or clone a durable database at `target_gen` (`clone_at_gen`).",
+              "options": [
+                {
+                  "name": "action",
+                  "description": "WAL v7 / PITR operation.",
+                  "required": true,
+                  "arity": {
+                    "min": 1,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "string"
+                  ],
+                  "choices": [
+                    {
+                      "value": "verify_chain"
+                    },
+                    {
+                      "value": "query_at_gen"
+                    },
+                    {
+                      "value": "clone_at_gen"
+                    }
+                  ],
+                  "metadata": {
+                    "jsonField": "action"
+                  }
+                },
+                {
+                  "name": "dst-dir",
+                  "description": "Destination directory path for `clone_at_gen`.",
+                  "required": false,
+                  "arity": {
+                    "min": 1,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "string"
+                  ],
+                  "metadata": {
+                    "jsonField": "dst_dir"
+                  }
+                },
+                {
+                  "name": "limit",
+                  "description": "Maximum rows returned for `query_at_gen`.",
+                  "required": false,
+                  "arity": {
+                    "min": 1,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "integer"
+                  ],
+                  "metadata": {
+                    "default": 200,
+                    "jsonField": "limit"
+                  }
+                },
+                {
+                  "name": "query",
+                  "description": "Read-only LinQL query to evaluate at `target_gen` (`query_at_gen`).",
+                  "required": false,
+                  "arity": {
+                    "min": 1,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "string"
+                  ],
+                  "metadata": {
+                    "jsonField": "query"
+                  }
+                },
+                {
+                  "name": "target-gen",
+                  "description": "Historical generation `gen` for `query_at_gen` or `clone_at_gen`.",
+                  "required": false,
+                  "arity": {
+                    "min": 1,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "integer"
+                  ],
+                  "metadata": {
+                    "jsonField": "target_gen"
+                  }
+                }
+              ],
+              "examples": [
+                "lin call lin_pitr_time_travel"
+              ],
+              "metadata": {
+                "domain": "ops",
+                "idempotentHint": false,
+                "mcpTool": "lin_pitr_time_travel",
+                "readOnlyHint": false
+              }
             }
           ]
         },
@@ -2478,6 +2677,149 @@
           "description": "Generated `search` MCP tool wrappers",
           "commands": [
             {
+              "name": "graph-algo",
+              "aliases": [
+                "lin_graph_algo"
+              ],
+              "description": "Execute Graph Engine 2.0 analytics (`pagerank`, `ppr`, `connected_components`, `wcoj_triangles`, `shortest_property_path`) over CSR / Cold `mmap`.",
+              "options": [
+                {
+                  "name": "algorithm",
+                  "description": "Graph algorithm to run.",
+                  "required": true,
+                  "arity": {
+                    "min": 1,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "string"
+                  ],
+                  "choices": [
+                    {
+                      "value": "pagerank"
+                    },
+                    {
+                      "value": "ppr"
+                    },
+                    {
+                      "value": "connected_components"
+                    },
+                    {
+                      "value": "wcoj_triangles"
+                    },
+                    {
+                      "value": "shortest_property_path"
+                    }
+                  ],
+                  "metadata": {
+                    "jsonField": "algorithm"
+                  }
+                },
+                {
+                  "name": "collection",
+                  "description": "Vertex collection for RLS filtering (`docs` default).",
+                  "required": false,
+                  "arity": {
+                    "min": 1,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "string"
+                  ],
+                  "metadata": {
+                    "default": "docs",
+                    "jsonField": "collection"
+                  }
+                },
+                {
+                  "name": "goal",
+                  "description": "Goal vertex ID for `shortest_property_path`.",
+                  "required": false,
+                  "arity": {
+                    "min": 1,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "string"
+                  ],
+                  "metadata": {
+                    "jsonField": "goal"
+                  }
+                },
+                {
+                  "name": "limit",
+                  "description": "Maximum ranked vertices or triangles to return.",
+                  "required": false,
+                  "arity": {
+                    "min": 1,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "integer"
+                  ],
+                  "metadata": {
+                    "default": 25,
+                    "jsonField": "limit"
+                  }
+                },
+                {
+                  "name": "rel",
+                  "description": "Edge relation name (`wikilink` default).",
+                  "required": false,
+                  "arity": {
+                    "min": 1,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "string"
+                  ],
+                  "metadata": {
+                    "default": "wikilink",
+                    "jsonField": "rel"
+                  }
+                },
+                {
+                  "name": "seeds",
+                  "description": "Anchor vertex IDs for `ppr` (Personalized PageRank).",
+                  "required": false,
+                  "arity": {
+                    "min": 1,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "json"
+                  ],
+                  "metadata": {
+                    "jsonField": "seeds"
+                  }
+                },
+                {
+                  "name": "start",
+                  "description": "Start vertex ID for `shortest_property_path`.",
+                  "required": false,
+                  "arity": {
+                    "min": 1,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "string"
+                  ],
+                  "metadata": {
+                    "jsonField": "start"
+                  }
+                }
+              ],
+              "examples": [
+                "lin call lin_graph_algo"
+              ],
+              "metadata": {
+                "domain": "search",
+                "idempotentHint": true,
+                "mcpTool": "lin_graph_algo",
+                "readOnlyHint": true
+              }
+            },
+            {
               "name": "graph-edges",
               "aliases": [
                 "lin_graph_edges"
@@ -2702,11 +3044,92 @@
               }
             },
             {
+              "name": "graph-rag",
+              "aliases": [
+                "lin_graph_rag"
+              ],
+              "description": "Run tri-modal GraphRAG retrieval (`BM25F/WAND` + `HNSW` vector + `Personalized PageRank` graph centrality) with score decomposition and UTF-8 snippet highlighting.",
+              "options": [
+                {
+                  "name": "collection",
+                  "description": "Target document collection (defaults to `docs`).",
+                  "required": false,
+                  "arity": {
+                    "min": 1,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "string"
+                  ],
+                  "metadata": {
+                    "default": "docs",
+                    "jsonField": "collection"
+                  }
+                },
+                {
+                  "name": "limit",
+                  "description": "Maximum ranked GraphRAG hits to return.",
+                  "required": false,
+                  "arity": {
+                    "min": 1,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "integer"
+                  ],
+                  "metadata": {
+                    "default": 10,
+                    "jsonField": "limit"
+                  }
+                },
+                {
+                  "name": "query",
+                  "description": "Retrieval query string.",
+                  "required": true,
+                  "arity": {
+                    "min": 1,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "string"
+                  ],
+                  "metadata": {
+                    "jsonField": "query"
+                  }
+                },
+                {
+                  "name": "rel",
+                  "description": "Edge relation name for Personalized PageRank (defaults to `wikilink`).",
+                  "required": false,
+                  "arity": {
+                    "min": 1,
+                    "max": 1
+                  },
+                  "acceptedTypes": [
+                    "string"
+                  ],
+                  "metadata": {
+                    "default": "wikilink",
+                    "jsonField": "rel"
+                  }
+                }
+              ],
+              "examples": [
+                "lin call lin_graph_rag"
+              ],
+              "metadata": {
+                "domain": "search",
+                "idempotentHint": true,
+                "mcpTool": "lin_graph_rag",
+                "readOnlyHint": true
+              }
+            },
+            {
               "name": "search",
               "aliases": [
                 "lin_search"
               ],
-              "description": "Run full-text BM25 (`lex`), cosine vector/HNSW (`vec`), or Reciprocal Rank Fusion (`hybrid`) search on a collection with optional LinQL filter and field projection.",
+              "description": "Run full-text BM25F/WAND (`bm25`), lexical/DSL (`lex`), cosine vector/HNSW (`vec`), or Reciprocal Rank Fusion (`hybrid`) search on a collection with optional LinQL filter and field projection.",
               "options": [
                 {
                   "name": "collection",
@@ -2789,6 +3212,9 @@
                       "value": "lex"
                     },
                     {
+                      "value": "bm25"
+                    },
+                    {
                       "value": "vec"
                     }
                   ],
@@ -2799,7 +3225,7 @@
                 },
                 {
                   "name": "query",
-                  "description": "Search text query.",
+                  "description": "Search text or FTS v3 DSL (`+must -not \"exact phrase\"~3 title:term`).",
                   "required": true,
                   "arity": {
                     "min": 1,
@@ -2831,6 +3257,6 @@
   "metadata": {
     "codeModeSupported": true,
     "mcpProtocolVersion": "2025-11-25",
-    "totalMcpTools": 27
+    "totalMcpTools": 31
   }
 }

@@ -419,12 +419,14 @@ impl<'a> Transaction<'a> {
 
     /// Execute a source string statement within this transaction.
     pub fn run(&mut self, src: &str) -> Result<Handle, Error> {
-        self.run_src_ext(src, true)
+        let result = self.run_src_ext(src, true);
+        self.db.finish_cold_read(result)
     }
 
     /// Run and return execution summary (`Done`) without materializing output rows.
     pub fn execute(&mut self, src: &str) -> Result<Done, Error> {
-        Ok(self.run_src_ext(src, false)?.done)
+        let result = self.run_src_ext(src, false);
+        Ok(self.db.finish_cold_read(result)?.done)
     }
 
     /// Run and return scalar first cell.
@@ -437,6 +439,7 @@ impl<'a> Transaction<'a> {
     pub fn execute_returning(&mut self, src: &str) -> Result<super::ReturningReceipt, Error> {
         let was_committed = self.committed;
         let res = self.execute_returning_inner(src);
+        let res = self.db.finish_cold_read(res);
         self.track_stmt_result(was_committed, res)
     }
 
@@ -1519,6 +1522,26 @@ impl<'a> Transaction<'a> {
         schema: bool,
         want_rows: bool,
     ) -> Result<Handle, Error> {
+        let result = self.run_stmts_direct_inner(
+            stmts,
+            plan,
+            writes,
+            append_only,
+            schema,
+            want_rows,
+        );
+        self.db.finish_cold_read(result)
+    }
+
+    fn run_stmts_direct_inner(
+        &mut self,
+        stmts: &[Stmt],
+        plan: Arc<Plan>,
+        writes: bool,
+        append_only: bool,
+        schema: bool,
+        want_rows: bool,
+    ) -> Result<Handle, Error> {
         self.db.check_capability_stmts(stmts)?;
         if self.db.read_only && writes {
             return Err(Error::permission_denied(
@@ -1675,6 +1698,15 @@ impl<'a> Transaction<'a> {
         prep: &Prepared,
         want_rows: bool,
     ) -> Result<Handle, Error> {
+        let result = self.run_prepared_ext_inner(prep, want_rows);
+        self.db.finish_cold_read(result)
+    }
+
+    fn run_prepared_ext_inner(
+        &mut self,
+        prep: &Prepared,
+        want_rows: bool,
+    ) -> Result<Handle, Error> {
         let was_committed = self.committed;
         if prep.is_stale_for(self.db) {
             let res = (|| -> Result<Handle, Error> {
@@ -1691,6 +1723,15 @@ impl<'a> Transaction<'a> {
     }
 
     pub(crate) fn run_exec_plan_ext(
+        &mut self,
+        prep: &ExecPlan,
+        want_rows: bool,
+    ) -> Result<Handle, Error> {
+        let result = self.run_exec_plan_ext_inner(prep, want_rows);
+        self.db.finish_cold_read(result)
+    }
+
+    fn run_exec_plan_ext_inner(
         &mut self,
         prep: &ExecPlan,
         want_rows: bool,
@@ -2355,7 +2396,9 @@ impl Db {
                 false,
             ));
         }
-        if let Some(pd) = &prepared.point_delete {
+        if let Some(pd) = &prepared.point_delete
+            && self.catalog.constraints.is_empty()
+        {
             if !pd.append_only && !pd.cas_each && pd.cas.is_none() {
                 return Err(Error::runtime("delete requires cas"));
             }
@@ -2445,7 +2488,9 @@ impl Db {
                 true,
             ));
         }
-        if let Some(pu) = &prepared.point_update {
+        if let Some(pu) = &prepared.point_update
+            && self.catalog.constraints.is_empty()
+        {
             if !pu.cas_each && pu.cas.is_none() {
                 return Err(Error::runtime("update requires cas"));
             }

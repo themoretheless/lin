@@ -188,6 +188,9 @@ impl CacheNode {
     pub fn meet(&self, peer_id: impl Into<String>, peer_addr: impl Into<String>) {
         let peer_id = peer_id.into();
         let peer_addr = peer_addr.into();
+        if self.validate_peer_addr(&peer_addr).is_err() {
+            return;
+        }
         let term = self.raft.lock().map(|r| r.current_term).unwrap_or(1);
         if let Ok(mut cl) = self.cluster.write() {
             cl.ring.add_node(&peer_id, &peer_addr);

@@ -1108,7 +1108,23 @@ impl<'a> Parser<'a> {
                     let (rel, depth) = self.parse_rel_depth()?;
                     return Ok(Step::Graph { rel, depth });
                 }
-                "match" => return self.parse_match_step(),
+                "match" => return self.parse_match_step_kind(MatchKind::Required),
+                "optional" => {
+                    self.expect_kw("match")?;
+                    return self.parse_match_step_kind(MatchKind::Optional);
+                }
+                "not" => {
+                    let save_not = self.pos;
+                    if self.eat_kw("match") {
+                        return self.parse_match_step_kind(MatchKind::Anti);
+                    }
+                    self.pos = save_not;
+                    self.pos = save;
+                    return Ok(Step::Filter(self.parse_pred()?));
+                }
+                "shortest_path" => return self.parse_shortest_path_step(),
+                "graph_algo" => return self.parse_graph_algo_step(),
+                "graph_rag" => return self.parse_graph_rag_step(),
                 "search" => {
                     let mode = if self.eat_kw("lex") {
                         SearchMode::Lex
@@ -1682,8 +1698,8 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// `match` path: `-rel-> b`, `<-rel- b`, `-rel*1..3-> b`, `-[e:rel]-> b`.
-    fn parse_match_step(&mut self) -> Result<Step, Error> {
+    /// `match` path: `-rel-> b`, `<-rel- b`, `-rel*1..10-> b`, `-[e:rel]-> b`, `optional match`, `not match`, `-(r1|r2)->`, `-rel-`, inline `where`.
+    fn parse_match_step_kind(&mut self, kind: MatchKind) -> Result<Step, Error> {
         self.skip();
         let start = match self.peek() {
             Some('-') | Some('<') => None,
@@ -1712,7 +1728,146 @@ impl<'a> Parser<'a> {
         if hops.is_empty() {
             return Err(self.err("match requires at least one hop"));
         }
-        Ok(Step::Match { start, hops })
+        Ok(Step::Match { kind, start, hops })
+    }
+
+    fn parse_shortest_path_step(&mut self) -> Result<Step, Error> {
+        let rel = self.expect_ident()?;
+        self.expect_kw("to")?;
+        let goal = self.parse_value()?;
+        let mut weighted = false;
+        let mut max_depth = None;
+        loop {
+            if self.eat_kw("weighted") {
+                weighted = true;
+            } else if self.eat_kw("weight") {
+                self.expect_char('=')?;
+                let _ = self.expect_ident()?;
+                weighted = true;
+            } else if self.eat_kw("depth") || self.eat_kw("max_depth") {
+                self.expect_char('=')?;
+                let d = self.expect_int()?;
+                if d <= 0 {
+                    return Err(self.err("shortest_path depth must be >= 1"));
+                }
+                max_depth = Some(d as usize);
+            } else {
+                break;
+            }
+        }
+        Ok(Step::ShortestPath {
+            rel,
+            goal,
+            weighted,
+            max_depth,
+        })
+    }
+
+    fn parse_graph_algo_step(&mut self) -> Result<Step, Error> {
+        let algo = self.expect_ident()?;
+        match algo.as_str() {
+            "pagerank" => {
+                let rel = self.expect_ident()?;
+                let mut damping_bits = None;
+                let mut iters = None;
+                loop {
+                    if self.eat_kw("damping") {
+                        self.expect_char('=')?;
+                        let d = self.expect_f64()?;
+                        damping_bits = Some(d.to_bits());
+                    } else if self.eat_kw("iters") || self.eat_kw("max_iters") {
+                        self.expect_char('=')?;
+                        let n = self.expect_int()?;
+                        if n <= 0 {
+                            return Err(self.err("pagerank iters must be >= 1"));
+                        }
+                        iters = Some(n as usize);
+                    } else {
+                        break;
+                    }
+                }
+                Ok(Step::GraphAlgo(GraphAlgoOp::PageRank {
+                    rel,
+                    damping_bits,
+                    iters,
+                }))
+            }
+            "connected_components" | "wcc" => {
+                let rel = if self.eat_kw("rel") {
+                    self.expect_char('=')?;
+                    Some(self.expect_ident()?)
+                } else if self.peek_ident().is_some_and(|id| !matches!(id, "explain" | "union")) {
+                    // Optional bare rel identifier before `|`
+                    let save = self.pos;
+                    if let Some(r) = self.eat_ident_str() {
+                        Some(r.to_owned())
+                    } else {
+                        self.pos = save;
+                        None
+                    }
+                } else {
+                    None
+                };
+                Ok(Step::GraphAlgo(GraphAlgoOp::ConnectedComponents { rel }))
+            }
+            "wcoj_triangles" | "triangles" => {
+                let rel_ab = self.expect_ident()?;
+                let rel_bc = if self.peek_ident().is_some() {
+                    self.expect_ident()?
+                } else {
+                    rel_ab.clone()
+                };
+                let rel_ac = if self.peek_ident().is_some() {
+                    self.expect_ident()?
+                } else {
+                    rel_ab.clone()
+                };
+                Ok(Step::GraphAlgo(GraphAlgoOp::WcojTriangles {
+                    rel_ab,
+                    rel_bc,
+                    rel_ac,
+                }))
+            }
+            other => Err(self.err(format!(
+                "unknown graph_algo `{other}` (expected `pagerank`, `connected_components`, or `wcoj_triangles`)"
+            ))),
+        }
+    }
+
+    fn parse_graph_rag_step(&mut self) -> Result<Step, Error> {
+        let query = self.expect_string()?;
+        let rel = if self.eat_kw("rel") {
+            self.expect_char('=')?;
+            Some(self.expect_ident()?)
+        } else {
+            None
+        };
+        Ok(Step::GraphRag { query, rel })
+    }
+
+    fn parse_match_rel_or_alt(&mut self) -> Result<(String, Vec<String>), Error> {
+        self.skip();
+        if self.eat_char('(') {
+            let mut alts = vec![self.expect_ident()?];
+            while self.eat_char('|') {
+                alts.push(self.expect_ident()?);
+            }
+            self.expect_char(')')?;
+            let first = alts[0].clone();
+            if alts.len() == 1 {
+                Ok((first, Vec::new()))
+            } else {
+                Ok((first, alts))
+            }
+        } else {
+            let rel = self.expect_ident()?;
+            if self.peek_after_skip() == Some('|') {
+                // Only inside `[...]` can bare `|` be parsed safely without colliding with pipe separator!
+                Ok((rel, Vec::new()))
+            } else {
+                Ok((rel, Vec::new()))
+            }
+        }
     }
 
     fn parse_match_hop(&mut self) -> Result<MatchHop, Error> {
@@ -1725,53 +1880,108 @@ impl<'a> Parser<'a> {
             return Err(self.err("expected `-` or `<-` in match hop"));
         };
 
-        let (edge, rel, min_depth, max_depth) = if self.eat_char('[') {
-            let edge = {
-                let id = self.expect_ident()?;
-                self.expect_char(':')?;
-                Some(id)
+        let (edge, rel, alt_rels, min_depth, max_depth, edge_pred) = if self.eat_char('[') {
+            let save_e = self.pos;
+            let edge = if self.peek_after_skip() != Some('(') {
+                if let Some(id) = self.eat_ident_str() {
+                    if self.eat_char(':') {
+                        Some(id.to_owned())
+                    } else {
+                        self.pos = save_e;
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
             };
-            let rel = self.expect_ident()?;
+            let (rel, mut alt_rels) = self.parse_match_rel_or_alt()?;
+            if alt_rels.is_empty() && self.peek_after_skip() == Some('|') {
+                alt_rels.push(rel.clone());
+                while self.eat_char('|') {
+                    alt_rels.push(self.expect_ident()?);
+                }
+            }
             let (min_depth, max_depth) = self.parse_match_star()?;
+            let edge_pred = if self.eat_kw("where") {
+                Some(self.parse_pred()?)
+            } else {
+                None
+            };
             self.expect_char(']')?;
-            (edge, rel, min_depth, max_depth)
+            (edge, rel, alt_rels, min_depth, max_depth, edge_pred)
         } else {
-            let rel = self.expect_ident()?;
+            let (rel, alt_rels) = self.parse_match_rel_or_alt()?;
             let (min_depth, max_depth) = self.parse_match_star()?;
-            (None, rel, min_depth, max_depth)
+            (None, rel, alt_rels, min_depth, max_depth, None)
         };
 
+        let mut undirected = false;
         if reverse {
             // `<-rel-` / `<-[e:rel]-` — trailing `-` (already consumed `[...]` / rel)
             if !self.eat_char('-') {
                 return Err(self.err("expected trailing `-` after reverse match hop"));
             }
-        } else if !self.eat_op("->") {
-            return Err(self.err("expected `->` in match hop"));
+        } else if self.eat_op("->") {
+            // forward
+        } else if self.eat_char('-') {
+            undirected = true;
+        } else {
+            return Err(self.err("expected `->` or `-` in match hop"));
         }
 
-        let bind = self.expect_ident()?;
+        self.skip();
+        let (bind, node_pred) = if self.eat_char('(') {
+            let bind = self.expect_ident()?;
+            let np = if self.eat_kw("where") {
+                Some(self.parse_pred()?)
+            } else {
+                None
+            };
+            self.expect_char(')')?;
+            (bind, np)
+        } else {
+            (self.expect_ident()?, None)
+        };
         Ok(MatchHop {
             rel,
+            alt_rels,
             bind,
             edge,
             reverse,
+            undirected,
             min_depth,
             max_depth,
+            edge_pred,
+            node_pred,
         })
     }
 
-    /// Optional `*N` or `*N..M` after rel.
+    /// Optional `*`, `*N`, `*N..`, or `*N..M` after rel.
     fn parse_match_star(&mut self) -> Result<(i64, i64), Error> {
         self.skip();
         if !self.eat_char('*') {
             return Ok((1, 1));
         }
+        self.skip();
+        // `*` is followed by `->` (or the closing `-` of a reverse hop): only a digit starts
+        // an explicit bound; `-` here is the hop arrow, never a negative depth.
+        let next_b = self.src.as_bytes().get(self.pos).copied();
+        if !next_b.is_some_and(|b| b.is_ascii_digit()) {
+            return Ok((1, i64::MAX));
+        }
         let min = self.expect_int()?;
         self.skip();
         if self.eat_op("..") {
-            let max = self.expect_int()?;
-            Ok((min, max))
+            self.skip();
+            let max_b = self.src.as_bytes().get(self.pos).copied();
+            if max_b.is_some_and(|b| b.is_ascii_digit()) {
+                let max = self.expect_int()?;
+                Ok((min, max))
+            } else {
+                Ok((min, i64::MAX))
+            }
         } else {
             Ok((min, min))
         }
@@ -2341,7 +2551,17 @@ impl<'a> Parser<'a> {
             return Err(self.err("expected `->`"));
         }
         let to = self.parse_value()?;
-        Ok(EdgeLit { rel, from, to })
+        let props = if self.peek_after_skip() == Some('{') {
+            Some(self.parse_record()?)
+        } else {
+            None
+        };
+        Ok(EdgeLit {
+            rel,
+            from,
+            to,
+            props,
+        })
     }
 
     fn parse_edge_list(&mut self) -> Result<Vec<EdgeLit>, Error> {
@@ -2409,10 +2629,30 @@ impl<'a> Parser<'a> {
         } else {
             EdgeTarget::Value(self.parse_value()?)
         };
-        Ok(InsertEdge { rel, target })
+        let props = if self.peek_after_skip() == Some('{') {
+            Some(self.parse_record()?)
+        } else {
+            None
+        };
+        Ok(InsertEdge { rel, target, props })
     }
 
     fn parse_update(&mut self) -> Result<Stmt, Error> {
+        if self.eat_kw("edge") {
+            let rel = self.expect_ident()?;
+            let from = self.parse_value()?;
+            if !self.eat_op("->") {
+                return Err(self.err("expected `->`"));
+            }
+            let to = self.parse_value()?;
+            let props = self.parse_record()?;
+            return Ok(Stmt::UpdateEdge {
+                rel,
+                from,
+                to,
+                props,
+            });
+        }
         let collection = self.expect_ident()?;
         let pred = if self.eat_char('[') {
             let pred = self.parse_pred()?;
@@ -2700,14 +2940,50 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_rel(&mut self) -> Result<Decl, Error> {
+        let mut stub = self.eat_kw("stub");
         let name = self.expect_ident()?;
-        if self.eat_char('=') {
-            self.expect_kw("reverse")?;
+        if self.eat_char('=') || self.eat_kw("reverse") {
+            let _ = self.eat_kw("reverse");
             let of = self.expect_ident()?;
             return Ok(Decl::RelReverse { name, of });
         }
-        let stub = self.eat_kw("stub");
-        Ok(Decl::Rel { name, stub })
+        if self.eat_kw("stub") {
+            stub = true;
+        }
+        let mut from_col = None;
+        let mut to_col = None;
+        if self.eat_char(':') {
+            let fc = self.expect_ident()?;
+            if !self.eat_op("->") {
+                return Err(self.err("expected `->` after source collection in typed `rel`"));
+            }
+            let tc = self.expect_ident()?;
+            from_col = Some(fc);
+            to_col = Some(tc);
+        }
+        let mut fields = Vec::new();
+        if self.peek_after_skip() == Some('{') {
+            self.expect_char('{')?;
+            loop {
+                self.skip();
+                if self.peek() == Some('}') {
+                    break;
+                }
+                let fname = self.expect_ident()?;
+                self.expect_char(':')?;
+                let ty = self.parse_type_expr()?;
+                fields.push((fname, ty));
+                self.eat_char(',');
+            }
+            self.expect_char('}')?;
+        }
+        Ok(Decl::Rel {
+            name,
+            stub,
+            from_col,
+            to_col,
+            fields,
+        })
     }
 
     fn parse_fk(&mut self) -> Result<Decl, Error> {
@@ -2934,6 +3210,10 @@ fn inspect_stmt<'a>(
             for e in edges {
                 inspect_value(&e.from, params);
                 inspect_value(&e.to, params);
+                if let Some(p) = &e.props {
+                    cols.insert(crate::graph_analytics::EDGE_PROPS_COLLECTION);
+                    inspect_record(p, params);
+                }
             }
         }
         Stmt::Insert {
@@ -2949,6 +3229,10 @@ fn inspect_stmt<'a>(
             for e in edges {
                 if let EdgeTarget::Value(v) = &e.target {
                     inspect_value(v, params);
+                }
+                if let Some(p) = &e.props {
+                    cols.insert(crate::graph_analytics::EDGE_PROPS_COLLECTION);
+                    inspect_record(p, params);
                 }
             }
         }
@@ -2980,6 +3264,15 @@ fn inspect_stmt<'a>(
             *is_read_only = false;
             inspect_value(from, params);
             inspect_value(to, params);
+        }
+        Stmt::UpdateEdge {
+            from, to, props, ..
+        } => {
+            *is_read_only = false;
+            cols.insert(crate::graph_analytics::EDGE_PROPS_COLLECTION);
+            inspect_value(from, params);
+            inspect_value(to, params);
+            inspect_record(props, params);
         }
         Stmt::Reembed { collection, .. } => {
             *is_read_only = false;
@@ -3065,6 +3358,17 @@ fn inspect_query<'a>(
             Step::Join { collection, .. } => {
                 cols.insert(collection.as_str());
             }
+            Step::Match { hops, .. } => {
+                for h in hops {
+                    if let Some(ep) = &h.edge_pred {
+                        inspect_pred(ep, params);
+                    }
+                    if let Some(np) = &h.node_pred {
+                        inspect_pred(np, params);
+                    }
+                }
+            }
+            Step::ShortestPath { goal, .. } => inspect_value(goal, params),
             Step::Union(rhs) => inspect_query(rhs, cols, params, let_names),
             _ => {}
         }
@@ -3177,6 +3481,10 @@ fn fmt_stmt_canon(out: &mut String, stmt: &Stmt) {
                             }
                             EdgeTarget::Value(v) => fmt_value_canon(out, v),
                         }
+                        if let Some(p) = &e.props {
+                            out.push(' ');
+                            fmt_record_canon(out, p);
+                        }
                     }
                 }
             } else {
@@ -3224,6 +3532,21 @@ fn fmt_stmt_canon(out: &mut String, stmt: &Stmt) {
             fmt_value_canon(out, from);
             out.push_str(" -> ");
             fmt_value_canon(out, to);
+        }
+        Stmt::UpdateEdge {
+            rel,
+            from,
+            to,
+            props,
+        } => {
+            out.push_str("update edge ");
+            out.push_str(rel);
+            out.push(' ');
+            fmt_value_canon(out, from);
+            out.push_str(" -> ");
+            fmt_value_canon(out, to);
+            out.push(' ');
+            fmt_record_canon(out, props);
         }
         Stmt::Reembed { collection, to } => {
             out.push_str("reembed ");
@@ -3278,6 +3601,10 @@ fn fmt_edge_lit_canon(out: &mut String, e: &EdgeLit) {
     fmt_value_canon(out, &e.from);
     out.push_str(" -> ");
     fmt_value_canon(out, &e.to);
+    if let Some(p) = &e.props {
+        out.push(' ');
+        fmt_record_canon(out, p);
+    }
 }
 
 fn fmt_record_list_canon(out: &mut String, records: &[Record], force_brackets: bool) {
@@ -3336,11 +3663,37 @@ fn fmt_decl_canon(out: &mut String, d: &Decl) {
             }
             out.push_str(" }");
         }
-        Decl::Rel { name, stub } => {
+        Decl::Rel {
+            name,
+            stub,
+            from_col,
+            to_col,
+            fields,
+        } => {
             out.push_str("rel ");
             out.push_str(name);
             if *stub {
                 out.push_str(" stub");
+            }
+            if from_col.is_some() || to_col.is_some() {
+                let _ = write!(
+                    out,
+                    ": {} -> {}",
+                    from_col.as_deref().unwrap_or("any"),
+                    to_col.as_deref().unwrap_or("any")
+                );
+            }
+            if !fields.is_empty() {
+                out.push_str(" { ");
+                for (i, (fname, ty)) in fields.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    out.push_str(fname);
+                    out.push_str(": ");
+                    fmt_type_expr_canon(out, ty);
+                }
+                out.push_str(" }");
             }
         }
         Decl::RelReverse { name, of } => {
@@ -3547,8 +3900,12 @@ fn fmt_step_canon(out: &mut String, step: &Step) {
                 let _ = write!(out, " depth={d}");
             }
         }
-        Step::Match { start, hops } => {
-            out.push_str("match ");
+        Step::Match { kind, start, hops } => {
+            match kind {
+                MatchKind::Required => out.push_str("match "),
+                MatchKind::Optional => out.push_str("optional match "),
+                MatchKind::Anti => out.push_str("not match "),
+            }
             if let Some(s) = start {
                 out.push_str(s);
                 out.push(' ');
@@ -3558,6 +3915,59 @@ fn fmt_step_canon(out: &mut String, step: &Step) {
                     out.push(' ');
                 }
                 let _ = write!(out, "{h}");
+            }
+        }
+        Step::ShortestPath {
+            rel,
+            goal,
+            weighted,
+            max_depth,
+        } => {
+            out.push_str("shortest_path ");
+            out.push_str(rel);
+            out.push_str(" to ");
+            fmt_value_canon(out, goal);
+            if *weighted {
+                out.push_str(" weighted");
+            }
+            if let Some(d) = max_depth {
+                let _ = write!(out, " depth={d}");
+            }
+        }
+        Step::GraphAlgo(op) => match op {
+            GraphAlgoOp::PageRank {
+                rel,
+                damping_bits,
+                iters,
+            } => {
+                let _ = write!(out, "graph_algo pagerank {rel}");
+                if let Some(bits) = damping_bits {
+                    out.push_str(" damping=");
+                    fmt_float_canon(out, f64::from_bits(*bits));
+                }
+                if let Some(it) = iters {
+                    let _ = write!(out, " iters={it}");
+                }
+            }
+            GraphAlgoOp::ConnectedComponents { rel } => {
+                out.push_str("graph_algo connected_components");
+                if let Some(r) = rel {
+                    let _ = write!(out, " rel={r}");
+                }
+            }
+            GraphAlgoOp::WcojTriangles {
+                rel_ab,
+                rel_bc,
+                rel_ac,
+            } => {
+                let _ = write!(out, "graph_algo wcoj_triangles {rel_ab} {rel_bc} {rel_ac}");
+            }
+        },
+        Step::GraphRag { query, rel } => {
+            out.push_str("graph_rag ");
+            fmt_string_canon(out, query);
+            if let Some(r) = rel {
+                let _ = write!(out, " rel={r}");
             }
         }
         Step::Search { mode, query } => {

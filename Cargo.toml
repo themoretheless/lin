@@ -61,8 +61,8 @@ pollster = { version = "0.4", optional = true }
 bytemuck = { version = "1", optional = true }
 
 [dev-dependencies]
-airbug = { git = "https://github.com/themoretheless/airbug", branch = "release", package = "airbug", features = ["macros"] }
-airbug-bench = { git = "https://github.com/themoretheless/airbug", branch = "release", package = "airbug-bench", features = ["macros"] }
+airbug = { git = "https://github.com/themoretheless/airbug", rev = "b761504c998e1c7e4096489425cd9955c656ec03", package = "airbug", features = ["macros"] }
+airbug-bench = { git = "https://github.com/themoretheless/airbug", rev = "b761504c998e1c7e4096489425cd9955c656ec03", package = "airbug-bench", features = ["macros"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 duckdb = { version = "1.10505.0", features = ["bundled"] }
 postgres = "0.19"
@@ -82,6 +82,10 @@ harness = false
 
 [[bench]]
 name = "fts_wal"
+harness = false
+
+[[bench]]
+name = "bitmap"
 harness = false
 
 [profile.release]

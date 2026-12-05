@@ -1870,6 +1870,15 @@ impl DiskEngine {
         }
 
         fs::create_dir_all(dir.join(SEGMENTS_DIR)).map_err(io_err)?;
+        if let Some((expected_len, expected_crc)) = remote_manifest.disk_manifest.tombstones_crc {
+            let actual_len = remote_manifest.tombstones_raw.len() as u64;
+            let actual_crc = crate::crc::hardware_crc32c(&remote_manifest.tombstones_raw);
+            if actual_len != expected_len || actual_crc != expected_crc {
+                return Err(Error::corrupt(format!(
+                    "remote tombstones.bin checksum mismatch: expected ({expected_len}, {expected_crc:#010x}), got ({actual_len}, {actual_crc:#010x})"
+                )));
+            }
+        }
         let tombstones: SegmentTombstones =
             rmp_serde::from_slice(&remote_manifest.tombstones_raw).map_err(io_err)?;
         let write_atomic = |dst: PathBuf, data: &[u8]| -> Result<(), Error> {

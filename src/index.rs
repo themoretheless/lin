@@ -1688,6 +1688,26 @@ impl LiveIndex {
             .sum()
     }
 
+    /// Union cardinality of several uses of **this** index, without materializing positions.
+    ///
+    /// `key_of` derives exactly one key per row, so postings under distinct keys are disjoint and
+    /// the union is the plain sum - the same invariant `seek_count` uses across a key range. Only
+    /// full-key equality qualifies; any use needing a range scan returns `None` so the caller
+    /// keeps the general deduplicating path.
+    pub fn eq_union_count(&self, uses: &[IndexUse], now: i64) -> Option<usize> {
+        let mut keys = Vec::with_capacity(uses.len());
+        for use_ in uses {
+            keys.push(self.exact_eq_key(use_, now)?);
+        }
+        keys.sort_unstable();
+        keys.dedup();
+        Some(
+            keys.iter()
+                .map(|key| self.lookup_exact(key).map_or(0, PostingList::count))
+                .sum(),
+        )
+    }
+
     /// Count with early termination - returns None if exceeds threshold
     pub fn seek_count_with_early_termination(
         &self,

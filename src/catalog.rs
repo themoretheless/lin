@@ -559,6 +559,9 @@ pub struct Rel {
     pub name: String,
     pub stub: bool,
     pub reverse_of: Option<String>,
+    pub from_col: Option<String>,
+    pub to_col: Option<String>,
+    pub fields: BTreeMap<String, FieldInfo>,
 }
 
 #[derive(Debug, Clone)]
@@ -789,9 +792,32 @@ impl Catalog {
                     },
                 );
             }
-            Decl::Rel { name, stub } => {
+            Decl::Rel {
+                name,
+                stub,
+                from_col,
+                to_col,
+                fields,
+            } => {
                 if self.rels.contains_key(name) {
                     return Err(Error::new(format!("rel exists: {name}")));
+                }
+                if let Some(fc) = from_col
+                    && fc != "any"
+                    && !self.collections.contains_key(fc)
+                {
+                    return Err(Error::new(format!("unknown collection: {fc}")));
+                }
+                if let Some(tc) = to_col
+                    && tc != "any"
+                    && !self.collections.contains_key(tc)
+                {
+                    return Err(Error::new(format!("unknown collection: {tc}")));
+                }
+                let mut rfields = BTreeMap::new();
+                for (fname, ty) in fields {
+                    let info = field_info_from_type_expr(fname, ty)?;
+                    rfields.insert(fname.clone(), info);
                 }
                 self.rels.insert(
                     name.clone(),
@@ -799,6 +825,9 @@ impl Catalog {
                         name: name.clone(),
                         stub: *stub,
                         reverse_of: None,
+                        from_col: from_col.clone(),
+                        to_col: to_col.clone(),
+                        fields: rfields,
                     },
                 );
             }
@@ -806,15 +835,18 @@ impl Catalog {
                 if self.rels.contains_key(name) {
                     return Err(Error::new(format!("rel exists: {name}")));
                 }
-                if self.rel(of).is_none() {
+                let Some(base) = self.rel(of).cloned() else {
                     return Err(Error::new(format!("unknown rel: {of}")));
-                }
+                };
                 self.rels.insert(
                     name.clone(),
                     Rel {
                         name: name.clone(),
                         stub: false,
                         reverse_of: Some(of.clone()),
+                        from_col: base.to_col,
+                        to_col: base.from_col,
+                        fields: base.fields,
                     },
                 );
             }
@@ -1053,6 +1085,9 @@ fn build_fixture() -> Catalog {
             name: "wikilink".into(),
             stub: true,
             reverse_of: None,
+            from_col: None,
+            to_col: None,
+            fields: BTreeMap::new(),
         },
     );
     rels.insert(
@@ -1061,6 +1096,9 @@ fn build_fixture() -> Catalog {
             name: "tagged".into(),
             stub: false,
             reverse_of: None,
+            from_col: None,
+            to_col: None,
+            fields: BTreeMap::new(),
         },
     );
     rels.insert(
@@ -1069,6 +1107,9 @@ fn build_fixture() -> Catalog {
             name: "tunnel".into(),
             stub: false,
             reverse_of: None,
+            from_col: None,
+            to_col: None,
+            fields: BTreeMap::new(),
         },
     );
     rels.insert(
@@ -1077,6 +1118,9 @@ fn build_fixture() -> Catalog {
             name: "backlink".into(),
             stub: false,
             reverse_of: Some("wikilink".into()),
+            from_col: None,
+            to_col: None,
+            fields: BTreeMap::new(),
         },
     );
 
@@ -1225,6 +1269,17 @@ fn compute_catalog_hash_u64(cat: &Catalog) -> u64 {
         if let Some(of) = &r.reverse_of {
             h.write_byte(b'=');
             h.write_bytes(of.as_bytes());
+        } else if r.from_col.is_some() || r.to_col.is_some() || !r.fields.is_empty() {
+            let _ = write!(
+                &mut h,
+                "({}->{}){{",
+                r.from_col.as_deref().unwrap_or("any"),
+                r.to_col.as_deref().unwrap_or("any")
+            );
+            for (fk, fi) in &r.fields {
+                let _ = write!(&mut h, "{fk}:{},", fi.type_display());
+            }
+            h.write_byte(b'}');
         }
         h.write_byte(b';');
     }
@@ -1389,6 +1444,9 @@ mod tests {
         b.apply_decl(&Decl::Rel {
             name: "custom_rel".into(),
             stub: false,
+            from_col: None,
+            to_col: None,
+            fields: Vec::new(),
         })
         .unwrap();
         assert!(a.rel("custom_rel").is_none());

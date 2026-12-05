@@ -337,6 +337,131 @@ fn r04_capability_policy_enforced_on_typed_add_drop_constraint() {
 }
 
 #[test]
+fn r01_cold_lazy_scan_error_poisons_query_results() {
+    fn corrupt_value_segments(dir: &std::path::Path) -> usize {
+        let mut damaged = 0;
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if entry.file_type().unwrap().is_dir() {
+                damaged += corrupt_value_segments(&path);
+            } else if path.extension().is_some_and(|ext| ext == "bdat") {
+                let bytes = fs::read(&path).unwrap();
+                fs::write(&path, vec![0xFF; bytes.len()]).unwrap();
+                damaged += 1;
+            }
+        }
+        damaged
+    }
+
+    let dir = temp_dir("r01-cold-lazy-error");
+    let _guard = TempCleanup(dir.clone());
+    let opts = || OpenOpts {
+        sync: SyncMode::Normal,
+        cold: true,
+    };
+    {
+        let mut db = Db::open_with(&dir, opts()).unwrap();
+        db.run("col ev { id: text, note: text }").unwrap();
+        let rows = (0..3000)
+            .map(|i| {
+                format!(
+                    r#"{{ id: "e{i}", note: "row {i} text that is long enough for compressed blocks" }}"#
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        db.run(&format!("insert ev [{rows}]")).unwrap();
+        db.checkpoint().unwrap();
+        db.close().unwrap();
+    }
+
+    let mut db = Db::open_with(&dir, opts()).unwrap();
+    assert!(db.store.is_disk_backed("ev"));
+    assert!(corrupt_value_segments(&dir.join("segments")) > 0);
+
+    // Force the legacy lazy-row access after the on-disk bytes changed. The central
+    // query entry point must not subsequently report a successful (possibly empty)
+    // result after that scan failed.
+    let _ = db.store.collection("ev");
+    let err = db
+        .run("ev | count")
+        .expect_err("a failed cold lazy scan must poison later query results");
+    assert!(!err.message.is_empty());
+    assert!(db.store.try_collection("ev").is_err());
+    assert!(db.store.try_capture_snapshot("test").is_err());
+    assert!(db.store.try_mem_backup_pin().is_err());
+    assert!(db.run_batch("ev | count").is_err());
+    let reader = db.reader();
+    assert!(reader.run("ev | count").is_err());
+    assert!(reader.run_batch("ev | count").is_err());
+}
+
+#[test]
+fn r03_cluster_vector_rerank_uses_shard_embedder() {
+    struct Dim4Embedder;
+    impl Embedder for Dim4Embedder {
+        fn id(&self) -> &str {
+            "cluster-test"
+        }
+
+        fn dim(&self) -> usize {
+            4
+        }
+
+        fn embed(&self, text: &str) -> Arc<[f32]> {
+            if text.contains("alpha") {
+                Arc::from([1.0, 0.0, 0.0, 0.0])
+            } else {
+                Arc::from([0.0, 1.0, 0.0, 0.0])
+            }
+        }
+    }
+
+    let id_for_shard = |wanted: usize| {
+        (0..1000)
+            .map(|i| format!("doc-{i}"))
+            .find(|id| {
+                let key = Cell::Text(Arc::from(id.as_str()));
+                lin::cluster::jump_consistent_hash(lin::cluster::shard_hash_cell(&key), 2) == wanted
+            })
+            .unwrap()
+    };
+    let beta_id = id_for_shard(0);
+    let alpha_id = id_for_shard(1);
+    let cluster = ShardedCluster::start_in_memory_with_embedder(
+        2,
+        BTreeMap::from([("notes".to_string(), "id".to_string())]),
+        ShardStrategy::JumpConsistentHash,
+        Arc::new(Dim4Embedder),
+    )
+    .unwrap();
+    cluster
+        .router()
+        .execute("col notes { id: text, body: text, embedding: vec[4]@cluster-test }")
+        .unwrap();
+    cluster
+        .router()
+        .execute(&format!(r#"insert notes {{ id: "{beta_id}", body: "beta" }}"#))
+        .unwrap();
+    cluster
+        .router()
+        .execute(&format!(r#"insert notes {{ id: "{alpha_id}", body: "alpha" }}"#))
+        .unwrap();
+
+    let rows = cluster
+        .router()
+        .query(r#"notes | search vec "alpha" | take all"#)
+        .unwrap()
+        .into_rows();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].get("id").and_then(Cell::text),
+        Some(alpha_id.as_str())
+    );
+}
+
+#[test]
 fn a05_cache_node_frame_dos_ssrf_nested_exec_and_linquery_ast() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();

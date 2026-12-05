@@ -96,7 +96,7 @@ fn mcp_router_protocol_pagination_resources_prompts_and_all_backend_domains_work
     let init = init_router(&router);
     assert_eq!(init["result"]["serverInfo"]["name"], "lin");
 
-    // Paginate through all 27 tools (page_size = 10 -> 10 + 10 + 7).
+    // Paginate through all 31 tools (page_size = 10 -> 10 + 10 + 10 + 1).
     let mut collected_tools = Vec::new();
     let mut cursor: Option<String> = None;
     loop {
@@ -123,7 +123,7 @@ fn mcp_router_protocol_pagination_resources_prompts_and_all_backend_domains_work
             break;
         }
     }
-    assert_eq!(collected_tools.len(), 27);
+    assert_eq!(collected_tools.len(), 31);
 
     // Schema & DDL + DML + Transaction + Query + Search + Graph + Batch + Ops.
     let ddl = call_tool_ok(
@@ -468,7 +468,7 @@ fn codemode_progressive_search_linql_pipeline_typescript_stash_and_budgets_work(
             "include_linql_guide": true
         }),
     );
-    assert_eq!(search_out["total_tools"], 27);
+    assert_eq!(search_out["total_tools"], 31);
     assert!(
         search_out["typescript"]
             .as_str()
@@ -768,7 +768,7 @@ fn stdio_streams_and_loopback_streamable_http_transports_work_end_to_end() {
 fn opencli_spec_manifest_drift_check_and_cli_subcommands_work() {
     let doc = build_lin_opencli_document();
     assert_eq!(doc.opencli_version, OPENCLI_SPEC_VERSION);
-    assert_eq!(doc.metadata.get("totalMcpTools"), Some(&json!(27)));
+    assert_eq!(doc.metadata.get("totalMcpTools"), Some(&json!(31)));
 
     // Verify committed `integrations/opencli/opencli.json` has zero drift.
     let repo_spec = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
