@@ -1206,6 +1206,39 @@ fn executor_sum_matches_cpu_groups_batches_and_snapshots() {
 
 #[test]
 #[ignore = "requires a hardware GPU"]
+fn typed_match_preserves_cpu_targets_and_default_edge_weight() {
+    use lin::Db;
+    use std::sync::Arc;
+
+    let gpu = Arc::new(lin::gpu::GpuCompute::new().unwrap());
+    let mut cpu = Db::empty();
+    cpu.run("col authors { id: text, name: text }\nrel authored_by: docs -> authors\nrel authored_rev = reverse authored_by").unwrap();
+    cpu.run(r#"insert docs [
+        { id: "p1", uri: "raw://p1", title: "Paper", layer: "raw" },
+        { id: "au1", uri: "raw://au1", title: "Not an author", layer: "raw" }
+    ]"#).unwrap();
+    cpu.run(r#"insert authors { id: "au1", name: "Ada" }"#).unwrap();
+    cpu.run(r#"append edge authored_by "p1" -> "au1""#).unwrap();
+    let mut db = Db::empty().with_gpu(gpu.clone());
+    db.catalog = cpu.catalog.clone();
+    db.store = cpu.store.clone_mem();
+    for query in [
+        r#"docs | id == "p1" | match -[e:authored_by]-> b | { b.id, b.name, e.weight } | take all"#,
+        r#"authors | id == "au1" | match -[e:authored_rev]-> b | { b.id, b.title, e.weight } | take all"#,
+    ] {
+        let expected = cpu.run(query).unwrap().into_rows();
+        assert_eq!(expected.len(), 1, "{query}");
+        assert_eq!(expected[0]["e.weight"], lin::Cell::Float(1.0));
+        let before = gpu.graph_dispatches();
+        assert_eq!(db.run(query).unwrap().rows, expected, "{query}");
+        assert!(gpu.graph_dispatches() > before, "{query}");
+        assert_eq!(db.run_batch(query).unwrap().to_rows(), expected, "{query}");
+        assert_eq!(db.reader().run(query).unwrap().rows, expected, "{query}");
+    }
+}
+
+#[test]
+#[ignore = "requires a hardware GPU"]
 fn graph_hop_and_match_preserve_cpu_order_cycles_reverse_and_limits() {
     use lin::Db;
     use std::sync::Arc;
@@ -1267,7 +1300,7 @@ fn graph_hop_and_match_preserve_cpu_order_cycles_reverse_and_limits() {
         "match -wikilink*1..3-> b | { b.title } | take all",
         "match <-wikilink- b | { b.title } | take all",
         "match -backlink-> b | { b.title } | take all",
-        "match -[e:wikilink]-> b | { e.rel, e.from, e.to, b.title } | take all",
+        "match -[e:wikilink]-> b | { e.rel, e.from, e.to, e.weight, b.title } | take all",
     ] {
         let q = format!("docs | uri == \"gpu://g0\" | {suffix}");
         let expected = cpu.run(&q).unwrap().into_rows();

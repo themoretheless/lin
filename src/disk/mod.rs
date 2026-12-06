@@ -135,6 +135,8 @@ pub struct DiskManifest {
     pub constraints: BTreeMap<String, crate::constraints::NamedConstraint>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub catalog_collections: BTreeMap<String, crate::persist::ColSnap>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub catalog_rels: BTreeMap<String, crate::persist::RelSnap>,
 }
 
 /// Durable WAL entry for uncommitted/unflushed MemTable mutations.
@@ -1779,6 +1781,7 @@ impl DiskEngine {
                 tombstones_crc: None,
                 constraints: BTreeMap::new(),
                 catalog_collections: BTreeMap::new(),
+                catalog_rels: BTreeMap::new(),
             };
             let bytes = serde_json::to_vec_pretty(&m).map_err(io_err)?;
             let tmp_manifest = dir.join(format!("{MANIFEST_FILE}.init.{}.tmp", std::process::id()));
@@ -2262,6 +2265,7 @@ impl DiskEngine {
     }
 
     fn apply_op_in_memory(&mut self, op: DiskWalOp) {
+        self.overlay_epoch = self.overlay_epoch.wrapping_add(1);
         match op {
             DiskWalOp::EnsureTable { schema } => {
                 self.snapshot_tables_for_savepoint();
@@ -2506,7 +2510,7 @@ impl DiskEngine {
 
     /// Generation key for cached query results: durable generation mixed with the overlay epoch.
     #[inline]
-    fn query_cache_gen(&self) -> u64 {
+    pub(crate) fn query_cache_gen(&self) -> u64 {
         self.manifest
             .generation
             .wrapping_add(self.overlay_epoch.wrapping_mul(0x9E37_79B9_7F4A_7C15))
@@ -4763,7 +4767,9 @@ impl DiskEngine {
             }
         }
 
-        if let Some(buf) = collected {
+        if self.active_savepoint.is_none()
+            && let Some(buf) = collected
+        {
             self.hot_cache
                 .put_sec_query(self.query_cache_gen(), qhash, Arc::from(buf));
         }
@@ -4917,7 +4923,9 @@ impl DiskEngine {
                 }
             }
         }
-        if let Some(buf) = collected {
+        if self.active_savepoint.is_none()
+            && let Some(buf) = collected
+        {
             self.hot_cache
                 .put_sec_query(self.query_cache_gen(), qhash, Arc::from(buf));
         }
@@ -4979,7 +4987,9 @@ impl DiskEngine {
             return None;
         }
         let arc = Arc::new(map);
-        if let Ok(mut guard) = self.join_dim_cache.lock() {
+        if self.active_savepoint.is_none()
+            && let Ok(mut guard) = self.join_dim_cache.lock()
+        {
             *guard = Some(CachedJoinDim {
                 gen_key: gk,
                 table: right_col.to_string(),
@@ -5107,6 +5117,24 @@ impl DiskEngine {
         }
 
         let mut batch = crate::batch::RecordBatch { names, cols };
+        let idx_pushdown: Option<(String, Vec<Vec<u8>>)> = filter.and_then(|p| {
+            let (idx_field, keys) = self.extract_index_pushdown(left_name, p, now_ms)?;
+            // Numeric equality spans distinct integer and float index encodings.
+            if idx_field == "id" || keys.is_empty() || keys.len() > 64
+                || keys.iter().any(|key| key.text().is_none())
+            {
+                return None;
+            }
+            let mut encoded = Vec::with_capacity(keys.len());
+            for k in &keys {
+                let mut kbuf = Vec::with_capacity(64);
+                if !encode_index_cell_key(k, &mut kbuf) {
+                    return None;
+                }
+                encoded.push(kbuf);
+            }
+            Some((idx_field, encoded))
+        });
         let terms = match filter {
             Some(p) => zone_prunable_terms(p, now_ms),
             None => PredTerms {
@@ -5242,6 +5270,219 @@ impl DiskEngine {
                         columns::FixedZoneMap::None => false,
                     }
                 };
+
+            // OPT-03 (`Amendment 11`): When a secondary index `.ht` covers an equality/`in` filter
+            // on `seg` and `!has_slow`, gather candidate `rid`s directly from `sec_idx` instead of
+            // scanning every non-pruned zone block!
+            if !has_slow
+                && let Some((ref idx_f, ref enc_keys)) = idx_pushdown
+                && let Some(sec_idx) = seg.sec_indexes.get(idx_f.as_str())
+            {
+                let mut cand_rids: Vec<u32> = Vec::new();
+                for kbuf in enc_keys {
+                    sec_idx.for_each_key(kbuf, |rid| {
+                        if !has_dead || !self.tombstones.is_dead(sid, rid) {
+                            cand_rids.push(rid);
+                        }
+                        true
+                    });
+                }
+                if cand_rids.is_empty() {
+                    continue 'segments;
+                }
+                if cand_rids.len() > 1 {
+                    cand_rids.sort_unstable();
+                    cand_rids.dedup();
+                }
+
+                // Group sorted `cand_rids` by `ZONE_BLOCK_ROWS` block `bi` so `fc_block_no_nulls`
+                // and block caches retain exact block locality:
+                let mut cpos = 0usize;
+                while cpos < cand_rids.len() {
+                    let bi = (cand_rids[cpos] as usize) / columns::ZONE_BLOCK_ROWS;
+                    let start = bi * columns::ZONE_BLOCK_ROWS;
+                    let end = (start + columns::ZONE_BLOCK_ROWS).min(n);
+                    let blk_len = end - start;
+                    let mut cend = cpos + 1;
+                    while cend < cand_rids.len()
+                        && (cand_rids[cend] as usize) < end
+                    {
+                        cend += 1;
+                    }
+                    if !zone_prune.skips(bi) {
+                        let all_pred_match =
+                            matches!(compiled, SegPred::Const(true)) || zone_prune.all(bi);
+                        sel_rids.clear();
+                        sel_right.clear();
+                        if let (Some(dc), Some(table)) = (on_dict, code_to_right.as_deref()) {
+                            for &rid in &cand_rids[cpos..cend] {
+                                if !all_pred_match && !compiled.eval(rid, &mut slow) {
+                                    if let Some(e) = slow.err.take() {
+                                        return Err(e);
+                                    }
+                                    continue;
+                                }
+                                if let Some(e) = slow.err.take() {
+                                    return Err(e);
+                                }
+                                let code = dc.code_at(rid);
+                                let right_cells = if code == DICT_NULL_CODE {
+                                    None
+                                } else {
+                                    table.get(code as usize).copied().flatten()
+                                };
+                                if right_cells.is_some() || left_join {
+                                    sel_rids.push(rid);
+                                    sel_right.push(right_cells);
+                                }
+                            }
+                        } else {
+                            for &rid in &cand_rids[cpos..cend] {
+                                if !all_pred_match && !compiled.eval(rid, &mut slow) {
+                                    if let Some(e) = slow.err.take() {
+                                        return Err(e);
+                                    }
+                                    continue;
+                                }
+                                if let Some(e) = slow.err.take() {
+                                    return Err(e);
+                                }
+                                let right_cells = seg
+                                    .borrow_col_str_cached(on_pos, rid, &mut on_block)?
+                                    .and_then(|k| preloaded.get(k).map(SmallVec::as_slice));
+                                if right_cells.is_some() || left_join {
+                                    sel_rids.push(rid);
+                                    sel_right.push(right_cells);
+                                }
+                            }
+                        }
+
+                        if !sel_rids.is_empty() {
+                            let hit_cnt = sel_rids.len();
+                            for (col_i, src) in col_sources.iter().enumerate() {
+                                match *src {
+                                    Ok(_) => match seg_lefts[col_i].as_mut().unwrap() {
+                                        SegLeftSrc::FixedF64(fc) => {
+                                            let no_nulls = fc_block_no_nulls(fc, bi, blk_len);
+                                            if no_nulls
+                                                && let crate::batch::Column::Float { vals, valid } =
+                                                    &mut batch.cols[col_i]
+                                                && valid.null_count() == 0
+                                            {
+                                                let (_, prev_len, _) = valid.raw_parts();
+                                                vals.extend(
+                                                    sel_rids.iter().map(|&rid| fc.read_f64(rid)),
+                                                );
+                                                *valid = crate::batch::Validity::from_raw_parts(
+                                                    Vec::new(),
+                                                    prev_len + hit_cnt,
+                                                    0,
+                                                )?;
+                                            } else {
+                                                for &rid in &sel_rids {
+                                                    let v = (!fc.is_null(rid))
+                                                        .then(|| fc.read_f64(rid));
+                                                    batch.cols[col_i].push_float_opt(v);
+                                                }
+                                            }
+                                        }
+                                        SegLeftSrc::FixedI64(fc) => {
+                                            let no_nulls = fc_block_no_nulls(fc, bi, blk_len);
+                                            if no_nulls
+                                                && let crate::batch::Column::Int { vals, valid } =
+                                                    &mut batch.cols[col_i]
+                                                && valid.null_count() == 0
+                                            {
+                                                let (_, prev_len, _) = valid.raw_parts();
+                                                vals.extend(
+                                                    sel_rids.iter().map(|&rid| fc.read_i64(rid)),
+                                                );
+                                                *valid = crate::batch::Validity::from_raw_parts(
+                                                    Vec::new(),
+                                                    prev_len + hit_cnt,
+                                                    0,
+                                                )?;
+                                            } else {
+                                                for &rid in &sel_rids {
+                                                    let v = (!fc.is_null(rid))
+                                                        .then(|| fc.read_i64(rid));
+                                                    batch.cols[col_i].push_int_opt(v);
+                                                }
+                                            }
+                                        }
+                                        SegLeftSrc::Cell { pos, block, .. } => match *pos {
+                                            Some(p) => match &seg.cols[p].1 {
+                                                MmapCol::Dict(dc) => {
+                                                    if let crate::batch::Column::Cells(cvec) =
+                                                        &mut batch.cols[col_i]
+                                                    {
+                                                        cvec.extend(
+                                                            sel_rids
+                                                                .iter()
+                                                                .map(|&rid| dc.get_cell(rid)),
+                                                        );
+                                                    } else {
+                                                        for &rid in &sel_rids {
+                                                            batch.cols[col_i]
+                                                                .push(dc.get_cell(rid));
+                                                        }
+                                                    }
+                                                }
+                                                _ => {
+                                                    if let crate::batch::Column::Cells(cvec) =
+                                                        &mut batch.cols[col_i]
+                                                    {
+                                                        cvec.reserve(hit_cnt);
+                                                        for &rid in &sel_rids {
+                                                            cvec.push(read_seg_cell(
+                                                                seg, p, rid, block,
+                                                            )?);
+                                                        }
+                                                    } else {
+                                                        for &rid in &sel_rids {
+                                                            batch.cols[col_i].push(read_seg_cell(
+                                                                seg, p, rid, block,
+                                                            )?);
+                                                        }
+                                                    }
+                                                }
+                                            },
+                                            None => {
+                                                for _ in 0..hit_cnt {
+                                                    batch.cols[col_i].push(Cell::Null);
+                                                }
+                                            }
+                                        },
+                                    },
+                                    Err(r_idx) => {
+                                        if let crate::batch::Column::Cells(cvec) =
+                                            &mut batch.cols[col_i]
+                                        {
+                                            cvec.extend(sel_right.iter().map(|rc| {
+                                                rc.and_then(|r| {
+                                                    r.get(r_idx).map(Cell::clone_for_borrow)
+                                                })
+                                                .unwrap_or(Cell::Null)
+                                            }));
+                                        } else {
+                                            for &rc in &sel_right {
+                                                let cell = rc
+                                                    .and_then(|r| {
+                                                        r.get(r_idx).map(Cell::clone_for_borrow)
+                                                    })
+                                                    .unwrap_or(Cell::Null);
+                                                batch.cols[col_i].push(cell);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    cpos = cend;
+                }
+                continue 'segments;
+            }
 
             let mut start = 0usize;
             while start < n {
@@ -8131,7 +8372,7 @@ impl DiskEngine {
                 log_offset: 0,
                 edges: &[],
                 extra_collections: &extra_collections,
-                extra_rels: BTreeMap::new(),
+                extra_rels: self.manifest.catalog_rels.clone(),
                 extra_indexes: &extra_indexes,
                 extra_filters: BTreeMap::new(),
                 extra_owned: BTreeMap::new(),

@@ -103,6 +103,7 @@ const SUPPORTED_WAL_CODECS: &[u8] = &[1, 2, 3, 4, 5];
 const SUPPORTED_WAL_CODECS: &[u8] = &[1, 2, 3, 5];
 
 const SNAP_MAGIC_CHUNKED_V3: &[u8] = b"\x03LIN\x04";
+const SNAP_MAGIC_ENCRYPTED_V5: &[u8] = b"\x05LENC";
 const SNAP_MAGIC_RAW_MSGPACK: &[u8] = b"LIN\x04";
 #[cfg(feature = "compress-flate")]
 const SNAP_MAGIC_GZIP: &[u8] = b"\x01LIN\x04";
@@ -113,6 +114,7 @@ const SNAP_MAGIC_ZSTD: &[u8] = b"\x04LIN\x04";
 
 const SUPPORTED_SNAPSHOT_MAGICS: &[&[u8]] = &[
     SNAP_MAGIC_CHUNKED_V3,
+    SNAP_MAGIC_ENCRYPTED_V5,
     SNAP_MAGIC_RAW_MSGPACK,
     #[cfg(feature = "compress-flate")]
     SNAP_MAGIC_GZIP,
@@ -646,8 +648,12 @@ pub fn inspect_wal_bytes(bytes: &[u8]) -> WalInspectionReport {
 
 /// Inspect a WAL file on disk without mutating or locking it (`LIN-0068`, `LIN-1575`, `LIN-1718`).
 pub fn inspect_wal_file(path: &Path) -> Result<WalInspectionReport, Error> {
+    let dir_enc = super::wal_crypto::lookup_dir_wal_encryption(path);
     let bytes = fs::read(path).map_err(io_err)?;
-    Ok(inspect_wal_bytes(&bytes))
+    Ok(super::wal_crypto::with_wal_encryption_scope(
+        dir_enc.as_ref(),
+        || inspect_wal_bytes(&bytes),
+    ))
 }
 
 /// Inspect raw snapshot bytes without mutating state (`LIN-0068`).
@@ -660,6 +666,43 @@ pub fn inspect_snapshot_bytes(bytes: &[u8]) -> SnapshotInspectionReport {
             format_version: None,
             crc_trailer_present: false,
             crc_valid: false,
+            r#gen: None,
+            collection_count: 0,
+            cold_collections: Vec::new(),
+        };
+    }
+
+    if super::wal_crypto::is_encrypted_snapshot_bytes(bytes) {
+        let crc_trailer_present = bytes.len() >= 39;
+        let crc_valid = if crc_trailer_present {
+            let crc_off = bytes.len() - 4;
+            let stored = u32::from_le_bytes(bytes[crc_off..].try_into().unwrap());
+            crate::crc::hardware_crc32c(&bytes[..crc_off]) == stored
+        } else {
+            false
+        };
+        if crc_valid
+            && let Ok(mut plain) = super::wal_crypto::open_encrypted_snapshot_bytes(bytes, None)
+        {
+            let inner = inspect_snapshot_bytes(&plain);
+            super::wal_crypto::zeroize_bytes(&mut plain);
+            return SnapshotInspectionReport {
+                exists: true,
+                byte_len,
+                format_version: Some(super::wal_crypto::SNAPSHOT_ENCRYPTED_VERSION),
+                crc_trailer_present: true,
+                crc_valid: inner.crc_valid,
+                r#gen: inner.r#gen,
+                collection_count: inner.collection_count,
+                cold_collections: inner.cold_collections,
+            };
+        }
+        return SnapshotInspectionReport {
+            exists: true,
+            byte_len,
+            format_version: Some(super::wal_crypto::SNAPSHOT_ENCRYPTED_VERSION),
+            crc_trailer_present,
+            crc_valid,
             r#gen: None,
             collection_count: 0,
             cold_collections: Vec::new(),
@@ -829,8 +872,12 @@ pub fn inspect_snapshot_bytes(bytes: &[u8]) -> SnapshotInspectionReport {
 
 /// Inspect a snapshot file on disk without mutating it (`LIN-0068`).
 pub fn inspect_snapshot_file(path: &Path) -> Result<SnapshotInspectionReport, Error> {
+    let dir_enc = super::wal_crypto::lookup_dir_wal_encryption(path);
     match fs::read(path) {
-        Ok(bytes) => Ok(inspect_snapshot_bytes(&bytes)),
+        Ok(bytes) => Ok(super::wal_crypto::with_wal_encryption_scope(
+            dir_enc.as_ref(),
+            || inspect_snapshot_bytes(&bytes),
+        )),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(SnapshotInspectionReport {
             exists: false,
             byte_len: 0,
@@ -846,9 +893,23 @@ pub fn inspect_snapshot_file(path: &Path) -> Result<SnapshotInspectionReport, Er
 }
 
 /// Perform a completely non-mutating crash-recovery simulation over `head`, `snapshot`, and `log`
+/// in `dir` with an explicit optional `WalEncryptionConfig`.
+pub fn dry_run_recovery_with_encryption(
+    dir: &Path,
+    encryption: Option<&super::wal_crypto::WalEncryptionConfig>,
+) -> Result<RecoveryDryRunReport, Error> {
+    super::wal_crypto::with_wal_encryption_scope(encryption, || dry_run_recovery(dir))
+}
+
+/// Perform a completely non-mutating crash-recovery simulation over `head`, `snapshot`, and `log`
 /// in `dir`, recording every recovery decision and any failing byte offset / frame hexdump
 /// (`LIN-0151`, `LIN-0152`, `LIN-1718`, `LIN-1719`).
 pub fn dry_run_recovery(dir: &Path) -> Result<RecoveryDryRunReport, Error> {
+    let dir_enc = super::wal_crypto::lookup_dir_wal_encryption(dir);
+    super::wal_crypto::with_wal_encryption_scope(dir_enc.as_ref(), || dry_run_recovery_inner(dir))
+}
+
+fn dry_run_recovery_inner(dir: &Path) -> Result<RecoveryDryRunReport, Error> {
     validate_data_dir(dir)?;
     let mut decision_log = Vec::new();
 

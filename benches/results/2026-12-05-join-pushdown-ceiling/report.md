@@ -389,6 +389,13 @@ for the record:
 (`:7626`, or `:7697` in the general key loop) → per-segment posting list `sec_idx.for_each_key`
 (`:4543-4780`).
 
+Coverage added the same day: `tests/cold_join.rs::cold_index_seek_and_join_match_unindexed_cold_tier`
+compares an indexed cold database with an unindexed one on `invoices`/`cust_id` — a name the cold
+checkpoint does not index on its own — over equality, an empty key, inner and left join and a
+non-indexed filter, in both the segments-only and with-overlay phases. Non-vacuity is asserted, not
+assumed: `sec_cust_id.ht` must be present in the indexed segments and absent in the plain ones. The
+test passes; it covers the route's correctness, not its cost.
+
 ### What actually caps the win
 
 The round-3 guard skipped `join_lookup_preloaded_batch` and fell through to
@@ -449,3 +456,91 @@ repeated on that binary, at load 160 instead of 76 — absolute figures inflate 
 
 Seek stays flat (40k/10k = 1.09 on the spread pair) and the spread/clustered join ratio stays at 5.9.
 Both headline claims therefore hold on the tree the gate verified.
+
+### Re-verification against the new HEAD (2026-12-06, 05:2x)
+
+Another session committed `eac0062e1` ("Complete Graph 2.0, FTS/WAL 2.0 …, and bitmap/join
+benchmarks", 191 files, +24 610/−663), absorbing most of this work. Only the two additive files of
+the coverage round remain uncommitted: `tests/cold_join.rs` (+127) and this report (+7).
+
+The measured code paths survived the commit unchanged: `src/exec/join.rs` has no diff at all
+between `937adb93b` and `eac0062e1`, and the `src/disk/mod.rs` diff (+9/−2) is confined to
+portable-snapshot/backup code (`extra_collections`, `extra_constraints`,
+`capture_snapshot_at` → `try_capture_snapshot_at`) — none of it in `join_lookup_preloaded_batch`,
+`zone_prunable_terms` or `extract_index_pushdown`. The figures above therefore still describe the
+committed code. `tests/index_differential.rs` gained `join_index_sources_match_scan_fallback`
+(+83), which is an in-memory join/index differential; it does not touch the cold tier, so the
+coverage added this round is still the only cold seek test.
+
+Findings re-checked against the committed code rather than carried over:
+
+- `bitmap_card_field` is **not** dead code, but it is unreachable from the query language: every
+  production construction sets `None` (`src/catalog.rs:926`, `src/exec/dml.rs:1233`,
+  `src/store/mod.rs:5062`, `:5153`) and only unit tests set `Some` (`src/index.rs:2868`, `:2889`,
+  `:2911`). No parser or DSL path assigns it. The bitmap *posting lists* measured by
+  `benches/bitmap.rs` are a different mechanism — automatic `PostingList::promote_to_bitmap`
+  (`src/index.rs:273`) — and that one is reachable through `index tasks [region]`, which is what
+  the bench declares and asserts. The accepted ×147,94 does not depend on the unreachable knob.
+- `LiveIndex::eq_union_count` (`src/index.rs:1697`, added by the commit) is wired at
+  `src/store/mod.rs:4996`; it is not an unwired addition.
+- `PostingList::and_assign`/`or_assign` (`src/index.rs:465`, `:515`) still have no caller outside
+  their own definitions, and `Store::index_seek_count_with_threshold` (`src/store/mod.rs:5006`)
+  has none in `src/`. Both are `pub`, so removing them is a public-contract decision, not hygiene.
+- The GPU dispatch restriction is now **committed**, not an in-flight edit:
+  `src/exec/graph_ops.rs:1145` sets `can_use_gpu = !has_extended && !already_bound &&
+  hop.edge.is_none()`, so `match -[e:wikilink]-> b` takes the CPU path and
+  `tests/gpu.rs:1276` (`GPU traversal must dispatch`) fails at HEAD. The row-equality assertion
+  immediately above it passes: the answer is correct, only the dispatch coverage is lost.
+
+### Final gate on the committed revision (2026-12-06, 05:25–08:02 local)
+
+The live working tree does not compile: another session's in-flight edits renamed
+`V7FrameEnvelope.payload` to `inner_payload` in `src/persist/types.rs` while
+`src/persist/wal_crypto.rs:736` and `:998` still read `payload`, and made `CrcWriter` used with
+`dyn std::io::Write` in `src/store/checkpoint.rs:2391` — 13 errors, none in a file of this round.
+Those files were not touched. The gate ran instead in a detached worktree at `eac0062e1` plus the
+two additive files of this round, with `CARGO_TARGET_DIR` pointed at the main build directory so
+registry dependencies stayed cached. Fidelity was proved by sha256 of both files live-vs-copy
+before the run and by `git status --porcelain` after it (still exactly those two files).
+
+| CI command | exit | result |
+|---|---|---|
+| `grep -rn '^#!\[feature(' src/ lin-derive/src/ tools/peer-worker/src/` | — | 0 matches |
+| `RUSTFLAGS="-D warnings" cargo check --locked --all-targets` | 0 | clean |
+| `cargo test --locked --lib --bins --tests --no-fail-fast` | 101 | 939 passed / 4 failed / 3 ignored, 136 result lines |
+| `cargo test --locked --features gpu --test shaders` | 0 | 1 passed |
+| `cargo test --locked --release --features gpu --test gpu --test gpu_parity_qualification -- --ignored` | 101 | gpu: 25 passed / 1 failed; parity not reached |
+| `cargo test --locked --release --features gpu --test gpu_parity_qualification -- --ignored` | 0 | 1 passed |
+| `cargo doc --no-deps --all-features --locked` | 0 | clean |
+| `cargo package -p lin-derive --list --locked --allow-dirty` | 0 | clean |
+| `cargo package -p lin --list --no-verify --locked --allow-dirty` | 0 | clean |
+
+Two harness defects of this gate were found and corrected, and are not project failures:
+
+- The first `check` invocation passed `RUSTFLAGS` unquoted, so `env` read `-D` and `warnings` as
+  separate words and exited 127. Re-run with `env "RUSTFLAGS=-D warnings"`: exit 0.
+- `bindings_packaging_qualification` spawns its own `cargo build` for `bindings/lin-ffi` and
+  `bindings/lin-wasm` and then asserts the artifact is under
+  `<repo_root>/bindings/<crate>/target/release` (`tests/bindings_packaging_qualification.rs:85`,
+  `:560`). The exported `CARGO_TARGET_DIR` redirected those sub-builds, so all three tests failed
+  with "expected cdylib artifact" / "read compiled lin_wasm.wasm: NotFound". Re-running the prebuilt
+  test binary with `env -u CARGO_TARGET_DIR` gives **3 passed / 0 failed in 582 s**.
+
+What remains red at the committed revision, neither item caused by this round:
+
+- `parser_qualification::hostile_nesting_and_size_fail_cleanly` — `took 61.975783583s` against a
+  60 s wall-clock budget (`tests/parser_qualification.rs:65`), at load 250–290. The same test
+  passed in the earlier full run at load ~106, and its isolated re-runs gave 86.2 s at load 238,
+  70.6 s at load 238 and 49.7 s on a quieter host. It is a wall-clock assertion on a saturated
+  machine, not a parser regression. The budget was not relaxed.
+- `gpu::graph_hop_and_match_preserve_cpu_order_cycles_reverse_and_limits` — the committed
+  `hop.edge.is_none()` gate described above. One test, one query, dispatch coverage only.
+
+The three failures of the earlier live-tree full run that were attributed to contention
+(`qual_lin_1710_group_commit_sync_failure`, `test_hnsw_build_latency_lin_1043`,
+`async_db_qualification::stream_timed_out_under_backpressure_reports_the_deadline`) all pass at
+this revision. `tests/cold_join.rs` reports `2 passed` including the test added this round.
+
+Not run locally: the check-matrix toolchain variants (MSRV 1.88 no-default, stable 1.96,
+async-only, derive-only, gpu-compile, compression-matrix, parallel, embed-ollama) and the
+Linux-only `scripts/build-linux-release.sh`. Nothing was committed or pushed by this round.

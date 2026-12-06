@@ -346,7 +346,7 @@ impl FtsInner {
 impl FtsIndex {
     #[inline]
     pub(crate) fn invalidate_v3(&mut self) {
-        if self.v3_cache.get().is_some() {
+        if self.v3_cache.get().is_some() || Arc::strong_count(&self.v3_cache) > 1 {
             self.v3_cache = Arc::new(std::sync::OnceLock::new());
         }
     }
@@ -501,6 +501,10 @@ impl FtsIndex {
     /// Callers must invoke it while `row` still sits at `row_idx`.
     pub fn remove_row(&mut self, row_idx: usize, row: &Row) {
         self.invalidate_v3();
+        self.remove_row_postings_only(row_idx, row);
+    }
+
+    pub(crate) fn remove_row_postings_only(&mut self, row_idx: usize, row: &Row) {
         collect_row_tokens(row, &mut self.slots);
         let inner = Arc::make_mut(&mut self.inner);
         with_collected_tokens(|tok| {
@@ -721,6 +725,19 @@ impl FtsIndex {
     /// slot `p` without any edit.
     pub fn swap_remove_row(&mut self, p: usize, doomed: &Row, last: usize, tail: &Row) {
         self.invalidate_v3();
+        self.swap_remove_row_postings_only(p, doomed, last, tail);
+    }
+
+    /// Re-point postings for a deferred `docs` swap-remove whose `collections["docs"]` vector
+    /// was ALREADY swapped and whose `v3_cache` was ALREADY invalidated at delete time: avoids
+    /// wiping any `FtsEngineV3` built over post-delete `rows` in the interim!
+    pub(crate) fn swap_remove_row_postings_only(
+        &mut self,
+        p: usize,
+        doomed: &Row,
+        last: usize,
+        tail: &Row,
+    ) {
         let inner = Arc::make_mut(&mut self.inner);
         let slots = &mut self.slots;
         FTS_SCRATCH.with(|pair_cell| {

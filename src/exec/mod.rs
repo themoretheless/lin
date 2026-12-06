@@ -260,16 +260,15 @@ pub struct Db {
     pub(crate) vec_matrices: Arc<
         std::sync::RwLock<FxHashMap<String, (usize, u64, u64, Arc<crate::embed::FlatVecMatrix>)>>,
     >,
-    /// Cold `search bm25` cache: `collection -> (gen, engine, doc-id order)`. A cold BM25 query
-    /// needs a full scan to build BM25F statistics; reuse the built engine while the store
-    /// generation is unchanged instead of rebuilding it on every request.
+    /// Cold `search bm25` cache: `collection -> ((store_gen, disk_query_cache_gen), engine, doc-id order)`.
+    /// Keyed on both `store.gen` and `DiskEngine::query_cache_gen()` so savepoints and rollbacks never serve stale results.
     #[allow(clippy::type_complexity)]
     pub(crate) cold_bm25_cache: Arc<
         std::sync::RwLock<
             FxHashMap<
                 String,
                 (
-                    u64,
+                    (u64, u64),
                     Arc<crate::fts_engine::FtsEngineV3>,
                     Arc<[Arc<str>]>,
                 ),
@@ -1097,22 +1096,66 @@ impl Db {
         Ok(db)
     }
 
+    /// Reconstruct an encrypted **Point-in-Time Recovery (Time-Travel)** database image
+    /// at historical generation `target_gen` using an explicit [`crate::persist::WalEncryptionConfig`].
+    pub fn open_at_gen_encrypted(
+        path: impl AsRef<Path>,
+        target_gen: u64,
+        encryption: crate::persist::WalEncryptionConfig,
+    ) -> Result<Self, Error> {
+        crate::persist::with_wal_encryption_scope(Some(&encryption), || {
+            Self::open_at_gen(path, target_gen)
+        })
+    }
+
     /// Branch/restore a writable durable database into `dst_dir` from `src_dir` at historical `target_gen`.
     pub fn clone_at_gen(
         src_dir: impl AsRef<Path>,
         dst_dir: impl AsRef<Path>,
         target_gen: u64,
     ) -> Result<Self, Error> {
+        let src_enc = crate::persist::lookup_dir_wal_encryption(src_dir.as_ref());
+        Self::clone_at_gen_with_encryption(src_dir, dst_dir, target_gen, src_enc)
+    }
+
+    /// Branch/restore an encrypted writable durable database into `dst_dir` from `src_dir` at `target_gen`.
+    pub fn clone_at_gen_encrypted(
+        src_dir: impl AsRef<Path>,
+        dst_dir: impl AsRef<Path>,
+        target_gen: u64,
+        encryption: crate::persist::WalEncryptionConfig,
+    ) -> Result<Self, Error> {
+        Self::clone_at_gen_with_encryption(src_dir, dst_dir, target_gen, Some(encryption))
+    }
+
+    fn clone_at_gen_with_encryption(
+        src_dir: impl AsRef<Path>,
+        dst_dir: impl AsRef<Path>,
+        target_gen: u64,
+        encryption: Option<crate::persist::WalEncryptionConfig>,
+    ) -> Result<Self, Error> {
         let src = src_dir.as_ref();
         let dst = dst_dir.as_ref();
         crate::persist::validate_data_dir(src)?;
         crate::persist::validate_data_dir(dst)?;
-        if src == dst {
+        let src_norm = std::fs::canonicalize(src).unwrap_or_else(|_| src.to_path_buf());
+        let dst_norm = std::fs::canonicalize(dst).unwrap_or_else(|_| dst.to_path_buf());
+        if src == dst || src_norm == dst_norm {
             return Err(Error::runtime(
                 "clone_at_gen: destination directory must differ from source directory",
             ));
         }
-        for marker in ["head", "snapshot", "log", "LOCK", "cold", "wal_archive"] {
+        for marker in [
+            "head",
+            "snapshot",
+            "log",
+            "LOCK",
+            "cold",
+            "wal_archive",
+            "manifest.json",
+            "DISK_LOCK",
+            "segments",
+        ] {
             if dst.join(marker).exists() {
                 return Err(Error::runtime(format!(
                     "clone_at_gen: destination '{}' already contains database artifact '{marker}'",
@@ -1121,13 +1164,17 @@ impl Db {
             }
         }
         let base_cat = crate::catalog::fixture();
-        let mut store = crate::persist::recover_store_at_gen(src, &base_cat, target_gen)?;
+        let mut store = crate::persist::with_wal_encryption_scope(encryption.as_ref(), || {
+            crate::persist::recover_store_at_gen(src, &base_cat, target_gen)
+        })?;
         let mut catalog = base_cat;
         store.merge_extras_into(&mut catalog);
         let hash = catalog.hash_str().to_string();
         let snap = store.try_capture_snapshot(&hash)?;
         crate::persist::ensure_dir(dst)?;
-        crate::persist::write_snapshot(dst, &snap)?;
+        crate::persist::with_wal_encryption_scope(encryption.as_ref(), || {
+            crate::persist::write_snapshot(dst, &snap)
+        })?;
         crate::persist::write_head(
             dst,
             &crate::persist::Head {
@@ -1136,7 +1183,15 @@ impl Db {
                 embed_id: snap.embed_id.clone(),
             },
         )?;
-        Self::open_with_pitr(dst)
+        let mut open_cfg = if crate::persist::archive_dir(src).exists() {
+            OpenOpts::default().with_pitr()
+        } else {
+            OpenConfig::from(OpenOpts::default())
+        };
+        if let Some(enc) = encryption {
+            open_cfg = open_cfg.with_wal_encryption(enc);
+        }
+        Self::open_with(dst, open_cfg)
     }
 
     /// Open a durable database with at-rest ChaCha20-Poly1305 AEAD WAL & snapshot encryption.
@@ -1149,34 +1204,54 @@ impl Db {
 
     /// Rotate the active ChaCha20-Poly1305 WAL & snapshot AEAD key to `(new_key_id, new_key)`.
     ///
-    /// Retains all historical decryption keys in the keyring (so pre-rotation PITR archives or
-    /// uncompacted frames remain readable), re-keys any active WAL frames under `new_key_id`,
-    /// and writes a fresh encrypted checkpoint/snapshot sealed under `new_key_id`.
+    /// Checkpoints any uncompacted WAL frames cleanly first, switches the active encryption key,
+    /// writes a fresh encrypted snapshot under `new_key_id`, and re-keys `wal_archive` + `mirror_dir`
+    /// if configured so retiring an old compromised key never breaks PITR or leaves stale ciphertext.
     pub fn rotate_wal_key(&mut self, new_key_id: u16, new_key: [u8; 32]) -> Result<(), Error> {
         self.require_ddl_col(None)?;
-        let Some(ref mut persist) = self.persist else {
+        if self.persist.is_none() {
             return Err(Error::runtime(
                 "rotate_wal_key requires an open durable database with WalEncryptionConfig",
             ));
-        };
-        let mut cfg = persist
-            .encryption
-            .clone()
-            .unwrap_or_else(|| crate::persist::WalEncryptionConfig::new(new_key_id, new_key));
-        cfg.rotate_key(new_key_id, new_key);
-        crate::persist::register_dir_wal_encryption(&persist.dir, Some(cfg.clone()));
-        persist.encryption = Some(cfg.clone());
-        if persist.log_bytes > 0 {
-            crate::persist::rekey_wal_file_if_present(&persist.dir, &cfg, persist.sync)?;
-            // Rekeying changes ENCRYPTED frame lengths, so every cached offset is stale.
-            // Refresh the length and drop the index: export falls back to bootstrap until
-            // the checkpoint below rebuilds both.
-            persist.log_bytes = std::fs::metadata(persist.dir.join(crate::persist::LOG_NAME))
-                .map(|m| m.len())
-                .unwrap_or(0);
-            persist.wal_index.clear();
         }
-        self.checkpoint()
+        // 1. Flush any uncompacted active `log` cleanly under the existing keyring first so FD
+        //    offsets, `wal_index`, `log.fec`, and `wal_archive` stay 100% consistent if I/O fails.
+        if self.persist.as_ref().is_some_and(|p| p.log_bytes > 0) {
+            self.checkpoint()?;
+        }
+        let (dir, sync, has_archive, mirror_dir_opt, cfg) = {
+            let persist = self.persist.as_mut().unwrap();
+            let mut cfg = persist
+                .encryption
+                .clone()
+                .unwrap_or_else(|| crate::persist::WalEncryptionConfig::new(new_key_id, new_key));
+            cfg.rotate_key(new_key_id, new_key);
+            crate::persist::register_dir_wal_encryption(&persist.dir, Some(cfg.clone()));
+            persist.encryption = Some(cfg.clone());
+            let mirror = persist
+                .redundancy
+                .as_ref()
+                .and_then(|r| r.cfg.mirror_dir.clone());
+            (
+                persist.dir.clone(),
+                persist.sync,
+                persist.wal_archive.is_some(),
+                mirror,
+                cfg,
+            )
+        };
+        // 2. Write a fresh snapshot sealed under `new_key_id`.
+        self.checkpoint()?;
+        // 3. Re-key `wal_archive` (`base.snap` + `seg-*.wal` + `seg.idx`) if present so historical
+        //    PITR generations can be opened even after retiring the old key!
+        if has_archive || crate::persist::archive_dir(&dir).exists() {
+            crate::persist::rekey_wal_archive_if_present(&dir, &cfg, sync)?;
+        }
+        // 4. Sync updated snapshot/archive to Dual-WAL mirror if configured.
+        if let Some(ref mirror_dir) = mirror_dir_opt {
+            let _ = crate::persist::sync_directory_to_mirror(&dir, mirror_dir, sync);
+        }
+        Ok(())
     }
 
     /// Open a durable database with redundant self-healing WAL (`LIN\x07` hash chain,
@@ -1213,6 +1288,72 @@ impl Db {
         crate::persist::verify_wal_chain(dir)
     }
 
+    pub(crate) fn cold_bm25_engine_and_ids(
+        &self,
+        collection: &str,
+    ) -> Result<Option<(Arc<crate::fts_engine::FtsEngineV3>, Arc<[Arc<str>]>)>, Error> {
+        if !self.store.is_disk_backed(collection) {
+            return Ok(None);
+        }
+        let Some(eng) = self.store.disk_engine_read() else {
+            return Ok(None);
+        };
+        let Some(fields) = self.store.fts_fields(collection) else {
+            return Ok(None);
+        };
+        let cache_key = (self.store.r#gen, eng.query_cache_gen());
+        let in_savepoint = eng.has_active_savepoint();
+        if !in_savepoint
+            && let Some(hit) = self.cold_bm25_cache.read().ok().and_then(|m| {
+                m.get(collection)
+                    .filter(|(k, _, _)| *k == cache_key)
+                    .map(|(_, engine, ids)| (Arc::clone(engine), Arc::clone(ids)))
+            })
+        {
+            return Ok(Some(hit));
+        }
+        let est = eng.count_table(collection);
+        let mut rows_proj = Vec::with_capacity(est);
+        let mut ids = Vec::with_capacity(est);
+        let mut fcols: Vec<&str> = Vec::with_capacity(fields.len() + 2);
+        fcols.push("id");
+        for f in &fields {
+            if f != "id" && !fcols.contains(&f.as_str()) {
+                fcols.push(f.as_str());
+            }
+        }
+        if self
+            .catalog
+            .collection(collection)
+            .is_some_and(|c| c.fields.contains_key("snippet"))
+            && !fcols.contains(&"snippet")
+        {
+            fcols.push("snippet");
+        }
+        let mut id_slot = crate::store::row::FieldSlot::new("id");
+        eng.scan_projected(collection, Some(&fcols), |row| {
+            ids.push(
+                id_slot
+                    .get(row)
+                    .and_then(Cell::text_shared)
+                    .unwrap_or_default(),
+            );
+            rows_proj.push(row.clone());
+            Ok(true)
+        })?;
+        let built = Arc::new(crate::fts_engine::FtsEngineV3::build(&rows_proj, &fields));
+        let ids_arc: Arc<[Arc<str>]> = ids.into();
+        if !in_savepoint
+            && let Ok(mut cache) = self.cold_bm25_cache.write()
+        {
+            cache.insert(
+                collection.to_string(),
+                (cache_key, Arc::clone(&built), Arc::clone(&ids_arc)),
+            );
+        }
+        Ok(Some((built, ids_arc)))
+    }
+
     /// Ranked multi-field `BM25F` search via **Block-Max WAND** (`FtsEngineV3`) without row re-scanning.
     pub fn search_bm25f(
         &self,
@@ -1230,6 +1371,32 @@ impl Db {
             .collection(collection)
             .and_then(|c| c.filter.as_ref())
             .is_some();
+        let now = if has_rls { now_ms() } else { 0 };
+        if self.store.is_disk_backed(collection) {
+            let Some((v3, ids)) = self.cold_bm25_engine_and_ids(collection)? else {
+                return Err(Error::runtime(format!(
+                    "collection '{collection}' does not have an FTS index"
+                )));
+            };
+            let fetch_k = if has_rls { ids.len().max(k) } else { k };
+            let hits = v3.search_bm25f_wand(query, cfg, fetch_k);
+            let mut out = Vec::with_capacity(k.min(hits.len()));
+            for h in hits {
+                let Some(id) = ids.get(h.doc_id as usize) else {
+                    continue;
+                };
+                if let Some(r) = self.store.disk_point_row(collection, "id", id.as_ref()) {
+                    if has_rls && !self.row_passes_col_filter(collection, &r, now) {
+                        continue;
+                    }
+                    out.push((h.score, r));
+                    if out.len() >= k {
+                        break;
+                    }
+                }
+            }
+            return Ok(out);
+        }
         let fetch_k = if has_rls {
             k.saturating_mul(8).max(128)
         } else {
@@ -1237,7 +1404,6 @@ impl Db {
         };
         let hits = self.search_bm25f_hits(collection, query, cfg, fetch_k)?;
         let rows = self.store.collection(collection);
-        let now = if has_rls { now_ms() } else { 0 };
         Ok(hits
             .into_iter()
             .filter_map(|h| {
@@ -1260,20 +1426,39 @@ impl Db {
         k: usize,
     ) -> Result<Vec<crate::fts_engine::FtsScoredHit>, Error> {
         self.require_read_col(collection)?;
+        if self.store.is_disk_backed(collection) {
+            let Some((v3, ids)) = self.cold_bm25_engine_and_ids(collection)? else {
+                return Err(Error::runtime(format!(
+                    "collection '{collection}' does not have an FTS index"
+                )));
+            };
+            let has_rls = self
+                .catalog
+                .collection(collection)
+                .and_then(|c| c.filter.as_ref())
+                .is_some();
+            if !has_rls {
+                return Ok(v3.search_bm25f_wand(query, cfg, k));
+            }
+            let now = now_ms();
+            let raw = v3.search_bm25f_wand(query, cfg, ids.len().max(k));
+            return Ok(raw
+                .into_iter()
+                .filter(|h| {
+                    ids.get(h.doc_id as usize)
+                        .and_then(|id| self.store.disk_point_row(collection, "id", id.as_ref()))
+                        .is_some_and(|r| self.row_passes_col_filter(collection, &r, now))
+                })
+                .take(k)
+                .collect());
+        }
         let Some(fts) = self.store.fts_get(collection) else {
             return Err(Error::runtime(format!(
                 "collection '{collection}' does not have an FTS index"
             )));
         };
         let rows = self.store.collection(collection);
-        let built_v3;
-        let eng: &crate::fts_engine::FtsEngineV3 =
-            if collection == "docs" && !self.store.fts_deferred_doc_swaps.is_empty() {
-                built_v3 = crate::fts_engine::FtsEngineV3::build(rows, &fts.fields);
-                &built_v3
-            } else {
-                fts.engine_v3(rows)
-            };
+        let eng = fts.engine_v3(rows);
         let has_rls = self
             .catalog
             .collection(collection)
@@ -1304,28 +1489,49 @@ impl Db {
         k: usize,
     ) -> Result<Vec<(f32, Row)>, Error> {
         self.require_read_col(collection)?;
+        if k == 0 {
+            return Ok(Vec::new());
+        }
+        let has_rls = self
+            .catalog
+            .collection(collection)
+            .and_then(|c| c.filter.as_ref())
+            .is_some();
+        let now = if has_rls { now_ms() } else { 0 };
+        if self.store.is_disk_backed(collection) {
+            let Some((v3, ids)) = self.cold_bm25_engine_and_ids(collection)? else {
+                return Err(Error::runtime(format!(
+                    "collection '{collection}' does not have an FTS index"
+                )));
+            };
+            let fetch_k = if has_rls { ids.len().max(k) } else { k };
+            let hits = v3.search_phrase(phrase, field_filter, cfg, fetch_k);
+            let mut out = Vec::with_capacity(k.min(hits.len()));
+            for h in hits {
+                let Some(id) = ids.get(h.doc_id as usize) else {
+                    continue;
+                };
+                if let Some(r) = self.store.disk_point_row(collection, "id", id.as_ref()) {
+                    if has_rls && !self.row_passes_col_filter(collection, &r, now) {
+                        continue;
+                    }
+                    out.push((h.score, r));
+                    if out.len() >= k {
+                        break;
+                    }
+                }
+            }
+            return Ok(out);
+        }
         let Some(fts) = self.store.fts_get(collection) else {
             return Err(Error::runtime(format!(
                 "collection '{collection}' does not have an FTS index"
             )));
         };
         let rows = self.store.collection(collection);
-        let built_v3;
-        let eng: &crate::fts_engine::FtsEngineV3 =
-            if collection == "docs" && !self.store.fts_deferred_doc_swaps.is_empty() {
-                built_v3 = crate::fts_engine::FtsEngineV3::build(rows, &fts.fields);
-                &built_v3
-            } else {
-                fts.engine_v3(rows)
-            };
-        let has_rls = self
-            .catalog
-            .collection(collection)
-            .and_then(|c| c.filter.as_ref())
-            .is_some();
+        let eng = fts.engine_v3(rows);
         let fetch_k = if has_rls { rows.len().max(k) } else { k };
         let hits = eng.search_phrase(phrase, field_filter, cfg, fetch_k);
-        let now = if has_rls { now_ms() } else { 0 };
         Ok(hits
             .into_iter()
             .filter_map(|h| {
@@ -1351,28 +1557,49 @@ impl Db {
         k: usize,
     ) -> Result<Vec<(f32, Row)>, Error> {
         self.require_read_col(collection)?;
+        if k == 0 {
+            return Ok(Vec::new());
+        }
+        let has_rls = self
+            .catalog
+            .collection(collection)
+            .and_then(|c| c.filter.as_ref())
+            .is_some();
+        let now = if has_rls { now_ms() } else { 0 };
+        if self.store.is_disk_backed(collection) {
+            let Some((v3, ids)) = self.cold_bm25_engine_and_ids(collection)? else {
+                return Err(Error::runtime(format!(
+                    "collection '{collection}' does not have an FTS index"
+                )));
+            };
+            let fetch_k = if has_rls { ids.len().max(k) } else { k };
+            let hits = v3.search_proximity(query, max_slop, ordered, field_filter, cfg, fetch_k);
+            let mut out = Vec::with_capacity(k.min(hits.len()));
+            for h in hits {
+                let Some(id) = ids.get(h.doc_id as usize) else {
+                    continue;
+                };
+                if let Some(r) = self.store.disk_point_row(collection, "id", id.as_ref()) {
+                    if has_rls && !self.row_passes_col_filter(collection, &r, now) {
+                        continue;
+                    }
+                    out.push((h.score, r));
+                    if out.len() >= k {
+                        break;
+                    }
+                }
+            }
+            return Ok(out);
+        }
         let Some(fts) = self.store.fts_get(collection) else {
             return Err(Error::runtime(format!(
                 "collection '{collection}' does not have an FTS index"
             )));
         };
         let rows = self.store.collection(collection);
-        let built_v3;
-        let eng: &crate::fts_engine::FtsEngineV3 =
-            if collection == "docs" && !self.store.fts_deferred_doc_swaps.is_empty() {
-                built_v3 = crate::fts_engine::FtsEngineV3::build(rows, &fts.fields);
-                &built_v3
-            } else {
-                fts.engine_v3(rows)
-            };
-        let has_rls = self
-            .catalog
-            .collection(collection)
-            .and_then(|c| c.filter.as_ref())
-            .is_some();
+        let eng = fts.engine_v3(rows);
         let fetch_k = if has_rls { rows.len().max(k) } else { k };
         let hits = eng.search_proximity(query, max_slop, ordered, field_filter, cfg, fetch_k);
-        let now = if has_rls { now_ms() } else { 0 };
         Ok(hits
             .into_iter()
             .filter_map(|h| {
@@ -1402,20 +1629,26 @@ impl Db {
                 "spill_fts_to_cold_mmap requires a durable data directory",
             ));
         };
+        if self.store.is_disk_backed(collection) {
+            let Some((v3, _)) = self.cold_bm25_engine_and_ids(collection)? else {
+                return Err(Error::runtime(format!(
+                    "collection '{collection}' does not have an FTS index"
+                )));
+            };
+            return crate::fts_engine::write_fts_v3_redundant(
+                &dir,
+                collection,
+                self.store.r#gen,
+                &v3,
+            );
+        }
         let Some(fts) = self.store.fts_get(collection) else {
             return Err(Error::runtime(format!(
                 "collection '{collection}' does not have an FTS index"
             )));
         };
         let rows = self.store.collection(collection);
-        let built_v3;
-        let eng: &crate::fts_engine::FtsEngineV3 =
-            if collection == "docs" && !self.store.fts_deferred_doc_swaps.is_empty() {
-                built_v3 = crate::fts_engine::FtsEngineV3::build(rows, &fts.fields);
-                &built_v3
-            } else {
-                fts.engine_v3(rows)
-            };
+        let eng = fts.engine_v3(rows);
         crate::fts_engine::write_fts_v3_redundant(&dir, collection, self.store.r#gen, eng)
     }
 
@@ -1624,6 +1857,10 @@ impl Db {
             vmat.clear();
             vmat.shrink_to_fit();
         }
+        if let Ok(mut cbm) = self.cold_bm25_cache.write() {
+            cbm.clear();
+            cbm.shrink_to_fit();
+        }
         if let Some(p) = self.persist.as_mut() {
             let eb_ex = p.encode_buf.capacity().saturating_sub(p.encode_buf.len());
             freed = freed.saturating_add(eb_ex);
@@ -1654,6 +1891,14 @@ impl Db {
         let receipt = tx.execute_returning(src)?;
         tx.commit()?;
         Ok(receipt)
+    }
+
+    /// Open an encrypted durable data dir as a read-only snapshot using `encryption`.
+    pub fn open_read_encrypted(
+        path: impl AsRef<Path>,
+        encryption: crate::persist::WalEncryptionConfig,
+    ) -> Result<ReadDb, Error> {
+        crate::persist::with_wal_encryption_scope(Some(&encryption), || Self::open_read(path))
     }
 
     /// Open a durable data dir as a read-only snapshot (no log truncate / no head write).
@@ -1803,7 +2048,7 @@ impl Db {
     #[inline]
     pub(crate) fn check_capability_stmts(&self, stmts: &[Stmt]) -> Result<(), Error> {
         if let Some(policy) = &self.capability_policy {
-            policy.check_stmts_allowed(stmts)?;
+            policy.check_stmts_allowed_with_catalog(stmts, &self.catalog)?;
         }
         Ok(())
     }
@@ -2022,21 +2267,24 @@ impl Db {
             policy.check_stmt_allowed("import", None)?;
         }
 
+        let follower_enc = self.persist.as_ref().and_then(|p| p.encryption.clone());
         let mut to_apply: Vec<(&[u8], crate::persist::LogRecord)> = Vec::new();
         let mut next_needed = self.store.r#gen + 1;
-        crate::persist::for_each_wal_frame_raw(frames, |raw, rec| {
-            if rec.r#gen < next_needed {
-                return Ok(());
-            }
-            if rec.r#gen != next_needed {
-                return Err(Error::runtime(format!(
-                    "apply_wal: gap — need gen {}, got {} (follower at {})",
-                    next_needed, rec.r#gen, self.store.r#gen
-                )));
-            }
-            next_needed += 1;
-            to_apply.push((raw, rec));
-            Ok(())
+        crate::persist::with_wal_encryption_scope(follower_enc.as_ref(), || {
+            crate::persist::for_each_wal_frame_raw(frames, |raw, rec| {
+                if rec.r#gen < next_needed {
+                    return Ok(());
+                }
+                if rec.r#gen != next_needed {
+                    return Err(Error::runtime(format!(
+                        "apply_wal: gap — need gen {}, got {} (follower at {})",
+                        next_needed, rec.r#gen, self.store.r#gen
+                    )));
+                }
+                next_needed += 1;
+                to_apply.push((raw, rec));
+                Ok(())
+            })
         })?;
 
         if to_apply.is_empty() {
@@ -2044,7 +2292,20 @@ impl Db {
         }
 
         if self.persist.is_some() {
-            let raw_len: usize = to_apply.iter().map(|(r, _)| r.len()).sum();
+            let mut sealed_owned: Vec<Vec<u8>> = Vec::new();
+            let effective_slices: Vec<&[u8]> = if let Some(ref enc_cfg) = follower_enc {
+                sealed_owned.reserve(to_apply.len());
+                for &(raw, _) in &to_apply {
+                    match crate::persist::seal_wal_frame_slice_if_needed(enc_cfg, raw)? {
+                        Some(s) => sealed_owned.push(s),
+                        None => sealed_owned.push(raw.to_vec()),
+                    }
+                }
+                sealed_owned.iter().map(Vec::as_slice).collect()
+            } else {
+                to_apply.iter().map(|&(raw, _)| raw).collect()
+            };
+            let raw_len: usize = effective_slices.iter().map(|r| r.len()).sum();
             if let Some(p) = self.persist.as_mut()
                 && p.log_bytes + (raw_len as u64) > self.quotas.max_log_bytes
             {
@@ -2053,17 +2314,17 @@ impl Db {
             if let Some(p) = self.persist.as_mut() {
                 let prev_offset = p.log_bytes;
                 let append_sync = p.append_sync();
-                if to_apply.len() == 1 {
+                if effective_slices.len() == 1 {
                     crate::persist::append_validated_frames(
                         &mut p.log,
-                        to_apply[0].0,
+                        effective_slices[0],
                         append_sync,
                         &mut p.log_bytes,
                     )?;
                 } else {
-                    let slices: Vec<std::io::IoSlice<'_>> = to_apply
+                    let slices: Vec<std::io::IoSlice<'_>> = effective_slices
                         .iter()
-                        .map(|(raw, _)| std::io::IoSlice::new(raw))
+                        .map(|raw| std::io::IoSlice::new(raw))
                         .collect();
                     crate::persist::append_validated_frame_slices(
                         &mut p.log,
@@ -2074,9 +2335,9 @@ impl Db {
                     )?;
                 }
                 let mut cur_offset = prev_offset;
-                for &(raw, ref rec) in &to_apply {
+                for (raw_slice, &(_, ref rec)) in effective_slices.iter().zip(to_apply.iter()) {
                     p.wal_index.push((rec.r#gen, cur_offset));
-                    cur_offset += raw.len() as u64;
+                    cur_offset += raw_slice.len() as u64;
                 }
                 p.note_frames_appended(prev_offset)?;
                 p.writes_since_snapshot += to_apply.len() as u32;
@@ -5555,7 +5816,7 @@ impl Db {
         let Some(rid) = gv.lookup_rel(edge_rel) else {
             let names: Vec<String> = match proj_fields {
                 Some(fs) => fs.iter().map(Field::as_str).collect(),
-                None => Vec::new(),
+                None => vec!["from".into(), "rel".into(), "to".into()],
             };
             return Some(RecordBatch::with_capacity(Arc::from(names), 0));
         };
@@ -5634,21 +5895,48 @@ impl Db {
         }
 
         let n = from_codes.len();
-        if n == 0 && proj_fields.is_none() {
-            return Some(RecordBatch::with_capacity(Arc::from(Vec::<String>::new()), 0));
+        let out_names: Vec<String> = match proj_fields {
+            Some(fs) => fs.iter().map(Field::as_str).collect(),
+            None => vec!["from".into(), "rel".into(), "to".into()],
+        };
+        if n == 0 {
+            return Some(RecordBatch::with_capacity(Arc::from(out_names), 0));
         }
-        let dict_vals: Vec<Arc<str>> = csr.vertex_keys().to_vec();
+        let vkeys = csr.vertex_keys();
+        let (dict_vals, eff_from_codes, eff_to_codes): (Vec<Arc<str>>, Vec<u32>, Vec<u32>) =
+            if n.saturating_mul(4) < vkeys.len() {
+                let mut uniq_vids: Vec<u32> = Vec::with_capacity(n * 2);
+                uniq_vids.extend_from_slice(&from_codes);
+                uniq_vids.extend_from_slice(&to_codes);
+                uniq_vids.sort_unstable();
+                uniq_vids.dedup();
+                let vals: Vec<Arc<str>> = uniq_vids
+                    .iter()
+                    .map(|&v| Arc::clone(&vkeys[v as usize]))
+                    .collect();
+                let fc: Vec<u32> = from_codes
+                    .iter()
+                    .map(|v| uniq_vids.binary_search(v).unwrap() as u32)
+                    .collect();
+                let tc: Vec<u32> = to_codes
+                    .iter()
+                    .map(|v| uniq_vids.binary_search(v).unwrap() as u32)
+                    .collect();
+                (vals, fc, tc)
+            } else {
+                (vkeys.to_vec(), from_codes, to_codes)
+            };
         let rel_arc: Arc<str> = Arc::from(edge_rel);
         let col_for = |fname: &str| -> crate::batch::Column {
             match fname {
                 "from" => crate::batch::Column::Dict {
                     values: dict_vals.clone(),
-                    codes: from_codes.clone(),
+                    codes: eff_from_codes.clone(),
                     valid: crate::batch::Validity::all_valid(n),
                 },
                 "to" => crate::batch::Column::Dict {
                     values: dict_vals.clone(),
-                    codes: to_codes.clone(),
+                    codes: eff_to_codes.clone(),
                     valid: crate::batch::Validity::all_valid(n),
                 },
                 "rel" => crate::batch::Column::Dict {
@@ -5658,10 +5946,6 @@ impl Db {
                 },
                 _ => crate::batch::Column::Nulls { n, cap: n },
             }
-        };
-        let out_names: Vec<String> = match proj_fields {
-            Some(fs) => fs.iter().map(Field::as_str).collect(),
-            None => vec!["from".into(), "rel".into(), "to".into()],
         };
         let cols: Vec<crate::batch::Column> = out_names.iter().map(|nm| col_for(nm)).collect();
         Some(RecordBatch {
@@ -8594,7 +8878,11 @@ impl Db {
                             start_s,
                             &goal_s,
                             budget,
-                            &|_| true,
+                            &|k| {
+                                q.ignore_filter
+                                    || !self.has_active_graph_rls(col_for_sp)
+                                    || self.vertex_passes_rls(col_for_sp, k, now)
+                            },
                             &|_, _| true,
                         )? {
                             let nodes: Vec<&str> =

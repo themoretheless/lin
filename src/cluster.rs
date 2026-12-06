@@ -2751,9 +2751,67 @@ impl ShardRouter {
         let all_shards: Vec<usize> = (0..self.shards.len()).collect();
         let mut max_gen = 0u64;
 
+        const FRONTIER_CHUNK: usize = 256;
+        let resolve_cluster_rel = |rel_name: &str| -> (String, bool, Option<String>, Option<String>) {
+            if let Ok(db) = self.coord_db.lock() {
+                let (er, rev) = match db.catalog.rel(rel_name).and_then(|r| r.reverse_of.clone()) {
+                    Some(of) => (of, true),
+                    None => (rel_name.to_string(), false),
+                };
+                let (fc, tc) = db
+                    .catalog
+                    .rel(&er)
+                    .map(|r| {
+                        let fc = r.from_col.clone().filter(|c| c != "any");
+                        let tc = r.to_col.clone().filter(|c| c != "any");
+                        if rev { (tc, fc) } else { (fc, tc) }
+                    })
+                    .unwrap_or((None, None));
+                (er, rev, fc, tc)
+            } else {
+                (rel_name.to_string(), false, None, None)
+            }
+        };
+
+        let query_shard_edges_chunked = |s_idx: usize,
+                                         src_col: &str,
+                                         keys: &[String],
+                                         edge_rel: &str,
+                                         is_rev: bool|
+         -> Result<(u64, Vec<Row>), Error> {
+            let mut mgen = 0u64;
+            let mut rows = Vec::new();
+            let has_uri = src_col == "docs";
+            for chunk in keys.chunks(FRONTIER_CHUNK) {
+                let list_str = chunk
+                    .iter()
+                    .map(|k| format!("{k:?}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let edge_dsl = if is_rev {
+                    format!(
+                        "{src_col} | graph {edge_rel} | to in [{list_str}] | take all"
+                    )
+                } else {
+                    let filter_expr = if has_uri {
+                        format!("id in [{list_str}] or uri in [{list_str}]")
+                    } else {
+                        format!("id in [{list_str}]")
+                    };
+                    format!("{src_col} | {filter_expr} | graph {edge_rel} | take all")
+                };
+                let (batch, rec) = self.shards[s_idx]
+                    .query_with_consistency(&edge_dsl, self.config.client.consistency)?;
+                mgen = mgen.max(rec.r#gen);
+                rows.extend(batch.into_rows());
+            }
+            Ok((mgen, rows))
+        };
+
         match &q.steps[g_idx] {
             Step::Hop { rel, depth } => {
                 let d = depth.unwrap_or(1).max(1) as usize;
+                let (edge_rel, is_rev, rel_from_col, rel_to_col) = resolve_cluster_rel(rel);
                 let seed_q = Query {
                     source: q.source.clone(),
                     steps: {
@@ -2781,40 +2839,71 @@ impl ShardRouter {
                     }
                 }
                 let mut reached_ids: Vec<String> = Vec::new();
+                let mut cur_col = rel_from_col.unwrap_or_else(|| col_name.clone());
+                let edge_owner_col = rel_to_col.clone().unwrap_or_else(|| col_name.clone());
+                let max_expand = self.quotas.max_graph_expansion;
                 for _ in 0..d {
                     if frontier.is_empty() {
                         break;
                     }
-                    let mut by_shard: Vec<Vec<String>> =
-                        (0..self.shards.len()).map(|_| Vec::new()).collect();
-                    for f_id in &frontier {
-                        let h = hash_bytes_tagged(5, f_id.as_bytes());
-                        let s = pick_shard(h, self.shards.len(), self.config.strategy);
-                        by_shard[s].push(f_id.clone());
-                    }
+                    let shard_key_is_id =
+                        self.config.shard_key_for(&cur_col).unwrap_or("id") == "id";
+                    let must_broadcast =
+                        is_rev || !shard_key_is_id || cur_col == "docs" || self.shards.len() <= 1;
                     let mut next_frontier = Vec::new();
-                    for (s_idx, keys) in by_shard.into_iter().enumerate() {
-                        if keys.is_empty() {
-                            continue;
-                        }
-                        let list_str = keys
-                            .iter()
-                            .map(|k| format!("{k:?}"))
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        let edge_dsl =
-                            format!("{col_name} | id in [{list_str}] | graph {rel} | take all");
-                        let (batch, rec) = self.shards[s_idx]
-                            .query_with_consistency(&edge_dsl, self.config.client.consistency)?;
-                        max_gen = max_gen.max(rec.r#gen);
-                        for erow in batch.into_rows() {
-                            if let Some(to_s) = erow.get("to").and_then(Cell::text)
+                    let mut process_edge_rows = |erows: Vec<Row>| -> Result<(), Error> {
+                        for erow in erows {
+                            let step_dst = if is_rev {
+                                erow.get("from").and_then(Cell::text)
+                            } else {
+                                erow.get("to").and_then(Cell::text)
+                            };
+                            if let Some(to_s) = step_dst
                                 && seen.insert(to_s.to_string())
                             {
+                                if seen.len() > max_expand {
+                                    return Err(Error::runtime(format!(
+                                        "graph expansion count {} exceeds max_graph_expansion quota {}",
+                                        seen.len(),
+                                        max_expand
+                                    )));
+                                }
                                 next_frontier.push(to_s.to_string());
                                 reached_ids.push(to_s.to_string());
                             }
                         }
+                        Ok(())
+                    };
+                    let scan_col = if is_rev { &edge_owner_col } else { &cur_col };
+                    if must_broadcast {
+                        for &s_idx in &all_shards {
+                            let (mg, erows) = query_shard_edges_chunked(
+                                s_idx, scan_col, &frontier, &edge_rel, is_rev,
+                            )?;
+                            max_gen = max_gen.max(mg);
+                            process_edge_rows(erows)?;
+                        }
+                    } else {
+                        let mut by_shard: Vec<Vec<String>> =
+                            (0..self.shards.len()).map(|_| Vec::new()).collect();
+                        for f_id in &frontier {
+                            let h = hash_bytes_tagged(5, f_id.as_bytes());
+                            let s = pick_shard(h, self.shards.len(), self.config.strategy);
+                            by_shard[s].push(f_id.clone());
+                        }
+                        for (s_idx, keys) in by_shard.into_iter().enumerate() {
+                            if keys.is_empty() {
+                                continue;
+                            }
+                            let (mg, erows) = query_shard_edges_chunked(
+                                s_idx, scan_col, &keys, &edge_rel, is_rev,
+                            )?;
+                            max_gen = max_gen.max(mg);
+                            process_edge_rows(erows)?;
+                        }
+                    }
+                    if let Some(ref tc) = rel_to_col {
+                        cur_col = tc.clone();
                     }
                     frontier = next_frontier;
                 }
@@ -2822,25 +2911,30 @@ impl ShardRouter {
                     Vec::new()
                 } else {
                     reached_ids.sort();
-                    let list_str = reached_ids
-                        .iter()
-                        .map(|k| format!("{k:?}"))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    let target_col = self
-                        .coord_db
-                        .lock()
-                        .ok()
-                        .and_then(|db| {
-                            db.catalog
-                                .rel(rel)
-                                .and_then(|r| r.to_col.clone())
-                                .filter(|c| c != "any")
-                        })
-                        .unwrap_or_else(|| col_name.clone());
-                    let fetch_dsl = format!("{target_col} | id in [{list_str}] | take all");
-                    let (gf, mut fetched) = self.fanout_query_rows(&all_shards, &fetch_dsl)?;
-                    max_gen = max_gen.max(gf);
+                    let target_col = rel_to_col.unwrap_or_else(|| col_name.clone());
+                    let mut fetched = Vec::new();
+                    let mut seen_out_ids = BTreeSet::new();
+                    for chunk in reached_ids.chunks(FRONTIER_CHUNK) {
+                        let list_str = chunk
+                            .iter()
+                            .map(|k| format!("{k:?}"))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let fetch_filter = if target_col == "docs" {
+                            format!("id in [{list_str}] or uri in [{list_str}]")
+                        } else {
+                            format!("id in [{list_str}]")
+                        };
+                        let fetch_dsl = format!("{target_col} | {fetch_filter} | take all");
+                        let (gf, chunk_rows) = self.fanout_query_rows(&all_shards, &fetch_dsl)?;
+                        max_gen = max_gen.max(gf);
+                        for r in chunk_rows {
+                            let rid = r.get("id").and_then(Cell::text).unwrap_or("").to_string();
+                            if rid.is_empty() || seen_out_ids.insert(rid) {
+                                fetched.push(r);
+                            }
+                        }
+                    }
                     fetched.sort_by(|a, b| {
                         let ia = a.get("id").and_then(Cell::text).unwrap_or("");
                         let ib = b.get("id").and_then(Cell::text).unwrap_or("");
@@ -2876,6 +2970,7 @@ impl ShardRouter {
                         "weighted shortest_path is not supported on a sharded cluster; run it on one shard or use unweighted shortest_path",
                     ));
                 }
+                let (edge_rel, is_rev, rel_from_col, rel_to_col) = resolve_cluster_rel(rel);
                 let goal_s = match goal {
                     Value::String(s) => s.to_string(),
                     Value::Name(s) => s.clone(),
@@ -2895,11 +2990,14 @@ impl ShardRouter {
                 let (g0, seed_rows) = self.fanout_query_rows(&all_shards, &fmt_query(&seed_q))?;
                 max_gen = max_gen.max(g0);
                 let mut out_rows = Vec::new();
+                let max_expand = self.quotas.max_graph_expansion;
                 for srow in &seed_rows {
-                    let Some(start_s) = srow.get("id").and_then(Cell::text) else {
+                    let start_id = srow.get("id").and_then(Cell::text);
+                    let start_uri = srow.get("uri").and_then(Cell::text);
+                    let Some(start_s) = start_id.or(start_uri) else {
                         continue;
                     };
-                    if start_s == goal_s {
+                    if start_s == goal_s || start_uri == Some(goal_s.as_str()) {
                         let mut mr = Row::new();
                         mr.insert("from", Cell::from_text(start_s));
                         mr.insert("to", Cell::from_text(&goal_s));
@@ -2912,49 +3010,98 @@ impl ShardRouter {
                     let mut parent: BTreeMap<String, String> = BTreeMap::new();
                     let mut visited: BTreeSet<String> = BTreeSet::from([start_s.to_string()]);
                     let mut frontier = vec![start_s.to_string()];
+                    if let Some(u) = start_uri
+                        && u != start_s
+                        && visited.insert(u.to_string())
+                    {
+                        parent.insert(u.to_string(), start_s.to_string());
+                        frontier.push(u.to_string());
+                    }
                     let mut found = false;
+                    let mut cur_col = rel_from_col.clone().unwrap_or_else(|| col_name.clone());
+                    let edge_owner_col = rel_to_col.clone().unwrap_or_else(|| col_name.clone());
                     for _ in 0..max_d {
                         if frontier.is_empty() || found {
                             break;
                         }
-                        let mut by_shard: Vec<Vec<String>> =
-                            (0..self.shards.len()).map(|_| Vec::new()).collect();
-                        for f_id in &frontier {
-                            let h = hash_bytes_tagged(5, f_id.as_bytes());
-                            let s = pick_shard(h, self.shards.len(), self.config.strategy);
-                            by_shard[s].push(f_id.clone());
-                        }
+                        let shard_key_is_id =
+                            self.config.shard_key_for(&cur_col).unwrap_or("id") == "id";
+                        let must_broadcast = is_rev
+                            || !shard_key_is_id
+                            || cur_col == "docs"
+                            || self.shards.len() <= 1;
                         let mut next_frontier = Vec::new();
-                        for (s_idx, keys) in by_shard.into_iter().enumerate() {
-                            if keys.is_empty() {
-                                continue;
-                            }
-                            let list_str = keys
-                                .iter()
-                                .map(|k| format!("{k:?}"))
-                                .collect::<Vec<_>>()
-                                .join(", ");
-                            let edge_dsl =
-                                format!("{col_name} | id in [{list_str}] | graph {rel} | take all");
-                            let (batch, rec) = self.shards[s_idx].query_with_consistency(
-                                &edge_dsl,
-                                self.config.client.consistency,
-                            )?;
-                            max_gen = max_gen.max(rec.r#gen);
-                            for erow in batch.into_rows() {
-                                if let (Some(fs), Some(ts)) = (
-                                    erow.get("from").and_then(Cell::text),
-                                    erow.get("to").and_then(Cell::text),
-                                ) && visited.insert(ts.to_string())
+                        let mut process_sp_rows = |erows: Vec<Row>| -> Result<bool, Error> {
+                            let mut hit_goal = false;
+                            for erow in erows {
+                                let (src_opt, dst_opt) = if is_rev {
+                                    (
+                                        erow.get("to").and_then(Cell::text),
+                                        erow.get("from").and_then(Cell::text),
+                                    )
+                                } else {
+                                    (
+                                        erow.get("from").and_then(Cell::text),
+                                        erow.get("to").and_then(Cell::text),
+                                    )
+                                };
+                                if let (Some(fs), Some(ts)) = (src_opt, dst_opt)
+                                    && visited.contains(fs)
+                                    && visited.insert(ts.to_string())
                                 {
+                                    if visited.len() > max_expand {
+                                        return Err(Error::runtime(format!(
+                                            "graph expansion count {} exceeds max_graph_expansion quota {}",
+                                            visited.len(),
+                                            max_expand
+                                        )));
+                                    }
                                     parent.insert(ts.to_string(), fs.to_string());
                                     if ts == goal_s {
-                                        found = true;
+                                        hit_goal = true;
                                         break;
                                     }
                                     next_frontier.push(ts.to_string());
                                 }
                             }
+                            Ok(hit_goal)
+                        };
+                        let scan_col = if is_rev { &edge_owner_col } else { &cur_col };
+                        if must_broadcast {
+                            for &s_idx in &all_shards {
+                                let (mg, erows) = query_shard_edges_chunked(
+                                    s_idx, scan_col, &frontier, &edge_rel, is_rev,
+                                )?;
+                                max_gen = max_gen.max(mg);
+                                if process_sp_rows(erows)? {
+                                    found = true;
+                                    break;
+                                }
+                            }
+                        } else {
+                            let mut by_shard: Vec<Vec<String>> =
+                                (0..self.shards.len()).map(|_| Vec::new()).collect();
+                            for f_id in &frontier {
+                                let h = hash_bytes_tagged(5, f_id.as_bytes());
+                                let s = pick_shard(h, self.shards.len(), self.config.strategy);
+                                by_shard[s].push(f_id.clone());
+                            }
+                            for (s_idx, keys) in by_shard.into_iter().enumerate() {
+                                if keys.is_empty() {
+                                    continue;
+                                }
+                                let (mg, erows) = query_shard_edges_chunked(
+                                    s_idx, scan_col, &keys, &edge_rel, is_rev,
+                                )?;
+                                max_gen = max_gen.max(mg);
+                                if process_sp_rows(erows)? {
+                                    found = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(ref tc) = rel_to_col {
+                            cur_col = tc.clone();
                         }
                         frontier = next_frontier;
                     }
@@ -2965,6 +3112,13 @@ impl ShardRouter {
                             let Some(p) = parent.get(cur) else {
                                 break;
                             };
+                            if p == start_s && start_uri.is_some_and(|u| u == cur) {
+                                // Collapse zero-cost `start_id -> start_uri` alias step so path starts at `start_s`.
+                                if let Some(last) = rev_path.last_mut() {
+                                    *last = start_s.to_string();
+                                }
+                                break;
+                            }
                             rev_path.push(p.clone());
                             cur = p.as_str();
                         }

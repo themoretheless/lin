@@ -202,6 +202,10 @@ pub struct FollowerSyncOpts {
     pub primary_addr: String,
     pub client: ClientOpts,
     pub poll_interval: Duration,
+    /// Optional explicit stable replica identifier; when `None`, `LinServer` generates a
+    /// unique per-instance CSPRNG UUIDv4 (`follower-<addr>-<uuid>`) so followers bound to
+    /// identical `0.0.0.0:port` container addresses never collide on quorum tracking.
+    pub replica_id: Option<String>,
 }
 
 impl FollowerSyncOpts {
@@ -210,7 +214,13 @@ impl FollowerSyncOpts {
             primary_addr: primary_addr.into(),
             client,
             poll_interval: Duration::from_millis(15),
+            replica_id: None,
         }
+    }
+
+    pub fn with_replica_id(mut self, replica_id: impl Into<String>) -> Self {
+        self.replica_id = Some(replica_id.into());
+        self
     }
 }
 
@@ -681,7 +691,7 @@ struct ServerState {
     gen_state: Mutex<u64>,
     gen_cv: Condvar,
     shutdown: AtomicBool,
-    listen_addr: String,
+    instance_follower_id: String,
     active_conns: AtomicUsize,
     replicas: Mutex<BTreeMap<String, (u64, Instant)>>,
     replica_ack_cv: Condvar,
@@ -721,7 +731,8 @@ impl ServerState {
         if quorum.min_acks == 0 || target_gen == 0 {
             return Ok(());
         }
-        let deadline = Instant::now() + quorum.timeout;
+        let started = Instant::now();
+        let deadline = started.checked_add(quorum.timeout);
         loop {
             let mut acked_ids = rustc_hash::FxHashSet::default();
             if let Ok(guard) = self.replicas.lock() {
@@ -733,7 +744,7 @@ impl ServerState {
             }
             if let Some(ref hub) = self.config.ship_hub {
                 for st in hub.replica_statuses() {
-                    if st.since_gen >= target_gen {
+                    if st.acked_gen >= target_gen {
                         acked_ids.insert(st.follower_id);
                     }
                 }
@@ -745,7 +756,7 @@ impl ServerState {
                 return Err((ERR_RUNTIME, "server shutting down during quorum wait".to_string()));
             }
             let now = Instant::now();
-            if now >= deadline {
+            if deadline.is_some_and(|dl| now >= dl) {
                 return Err((
                     ERR_QUORUM_UNCONFIRMED,
                     format!(
@@ -756,8 +767,14 @@ impl ServerState {
                     ),
                 ));
             }
-            let slice = (deadline - now).min(Duration::from_millis(15));
-            if let Ok(guard) = self.replicas.lock() {
+            let slice = deadline
+                .map(|dl| (dl - now).min(Duration::from_millis(5)))
+                .unwrap_or(Duration::from_millis(5));
+            if let Some(ref hub) = self.config.ship_hub
+                && self.replicas.lock().map_or(true, |g| g.is_empty())
+            {
+                hub.wait_for_ack_signal(slice);
+            } else if let Ok(guard) = self.replicas.lock() {
                 let _ = self.replica_ack_cv.wait_timeout(guard, slice);
             } else {
                 thread::sleep(slice);
@@ -934,6 +951,9 @@ impl LinServer {
         };
 
         let initial_gen = db.r#gen();
+        if let Some(ref hub) = config.ship_hub {
+            hub.notify_commit(initial_gen);
+        }
         let cold_unhydrated = db.has_unhydrated_cold_tables();
         let initial_reader = Arc::new(db.reader());
 
@@ -944,6 +964,16 @@ impl LinServer {
             (None, None)
         };
 
+        let instance_follower_id = config
+            .follower
+            .as_ref()
+            .and_then(|f| f.replica_id.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                let nonce = crate::scalars::UuidVal::new_v4();
+                format!("follower-{addr}-{nonce}")
+            });
+
         let state = Arc::new(ServerState {
             db: Mutex::new(Some(db)),
             cached_reader: RwLock::new(Some(initial_reader)),
@@ -952,7 +982,7 @@ impl LinServer {
             gen_state: Mutex::new(initial_gen),
             gen_cv: Condvar::new(),
             shutdown: AtomicBool::new(false),
-            listen_addr: addr.to_string(),
+            instance_follower_id,
             active_conns: AtomicUsize::new(0),
             replicas: Mutex::new(BTreeMap::new()),
             replica_ack_cv: Condvar::new(),
@@ -1064,8 +1094,13 @@ impl ServerHandle {
             .as_ref()
             .ok_or_else(|| Error::runtime("sync_once requires FollowerSyncOpts"))?;
         let client = ServerClient::connect(&opts.primary_addr, opts.client.clone())?;
-        let follower_id = format!("follower-{}", self.state.listen_addr);
-        pull_and_apply_wait(&self.state, &client, 0, Some(&follower_id)).map(|(g, _)| g)
+        pull_and_apply_wait(
+            &self.state,
+            &client,
+            0,
+            Some(&self.state.instance_follower_id),
+        )
+        .map(|(g, _)| g)
     }
 
     /// Configure the maximum WAL generation lag permitted before forcing a full snapshot +
@@ -1359,7 +1394,7 @@ fn run_follower_sync_loop(state: Arc<ServerState>, opts: FollowerSyncOpts) {
     } else {
         0
     };
-    let follower_id = format!("follower-{}", state.listen_addr);
+    let follower_id = state.instance_follower_id.clone();
     while !state.shutdown.load(Ordering::Acquire) {
         if cached_client.is_none()
             && let Ok(c) = ServerClient::connect(&opts.primary_addr, opts.client.clone())
@@ -1815,7 +1850,7 @@ fn handle_execute(
         // policy through the cache (`A-04`).
         session
             .policy
-            .check_stmts_allowed(&prep.stmts)
+            .check_stmts_allowed_with_catalog(&prep.stmts, &reader.as_db().catalog)
             .map_err(|e| (ERR_UNAUTHORIZED, e.to_string()))?;
         let gen_before = reader.r#gen();
         state.ensure_consistency(consistency, t0 + wait_budget)?;
@@ -1836,10 +1871,6 @@ fn handle_execute(
 
     let stmts = crate::parse::parse_program_with_limits(linql, MAX_FRAME_BYTES, 128)
         .map_err(|e| (ERR_RUNTIME, e.to_string()))?;
-    session
-        .policy
-        .check_stmts_allowed(&stmts)
-        .map_err(|e| (ERR_UNAUTHORIZED, e.to_string()))?;
     let is_read_only = !stmts.is_empty() && stmts.iter().all(|s| matches!(s, Stmt::Query(_)));
     if !is_read_only && matches!(session.role, ServerRole::ReadOnly | ServerRole::Replica) {
         return Err((
@@ -1854,6 +1885,10 @@ fn handle_execute(
         let reader = state
             .get_reader_for_stmts(&stmts)
             .map_err(|e| (ERR_RUNTIME, e.to_string()))?;
+        session
+            .policy
+            .check_stmts_allowed_with_catalog(&stmts, &reader.as_db().catalog)
+            .map_err(|e| (ERR_UNAUTHORIZED, e.to_string()))?;
         let read_gen = reader.r#gen();
         let batch = reader
             .run_batch_lossless_with_stmts(linql, stmts)
@@ -1865,6 +1900,19 @@ fn handle_execute(
                 ERR_READ_ONLY_FOLLOWER,
                 "follower is read-only; writes must target primary".to_string(),
             ));
+        }
+        {
+            let db_guard = state
+                .db
+                .lock()
+                .map_err(|_| (ERR_RUNTIME, "db lock poisoned".to_string()))?;
+            let db = db_guard
+                .as_ref()
+                .ok_or_else(|| (ERR_RUNTIME, "server database closed".to_string()))?;
+            session
+                .policy
+                .check_stmts_allowed_with_catalog(&stmts, &db.catalog)
+                .map_err(|e| (ERR_UNAUTHORIZED, e.to_string()))?;
         }
         let approx_bytes = linql.len().max(1);
         let ack = send_write_and_wait(
@@ -1990,7 +2038,7 @@ fn handle_partial_summarize(
             .map_err(|e| (ERR_RUNTIME, e.to_string()))?;
         session
             .policy
-            .check_stmts_allowed(&prep.stmts)
+            .check_stmts_allowed_with_catalog(&prep.stmts, &reader.as_db().catalog)
             .map_err(|e| (ERR_UNAUTHORIZED, e.to_string()))?;
         let [Stmt::Query(q)] = &prep.stmts[..] else {
             return Err((
@@ -2003,10 +2051,6 @@ fn handle_partial_summarize(
         (reader.r#gen(), bytes)
     } else {
         let stmt = crate::parse::parse(linql).map_err(|e| (ERR_RUNTIME, e.to_string()))?;
-        session
-            .policy
-            .check_stmts_allowed(std::slice::from_ref(&stmt))
-            .map_err(|e| (ERR_UNAUTHORIZED, e.to_string()))?;
         if !matches!(stmt, Stmt::Query(_)) {
             return Err((
                 ERR_RUNTIME,
@@ -2016,6 +2060,10 @@ fn handle_partial_summarize(
         let reader = state
             .get_reader_for_stmts(std::slice::from_ref(&stmt))
             .map_err(|e| (ERR_RUNTIME, e.to_string()))?;
+        session
+            .policy
+            .check_stmts_allowed_with_catalog(std::slice::from_ref(&stmt), &reader.as_db().catalog)
+            .map_err(|e| (ERR_UNAUTHORIZED, e.to_string()))?;
         let Stmt::Query(q) = stmt else { unreachable!() };
         let bytes = eval_partial_summarize_query_on_reader(&reader, &q)
             .map_err(|e| (ERR_RUNTIME, e.to_string()))?;
@@ -2040,18 +2088,34 @@ fn handle_partial_summarize(
 }
 
 fn record_replica_progress(state: &ServerState, follower_id: Option<&str>, reported_gen: u64) {
-    let Some(id) = follower_id.filter(|s| !s.is_empty() && s.len() <= 256) else {
+    let Some(id) = follower_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 256)
+    else {
         return;
     };
-    // A follower restored from a newer backup can report a generation above ours. Accepting
-    // it verbatim would satisfy every future quorum target without any replication.
-    let reported_gen = reported_gen.min(state.current_gen());
+    let cur_primary_gen = state.current_gen();
+    // Reject clone-ahead / spoofed generations strictly above the primary's published generation
+    // instead of clamping them to `cur_primary_gen`, so an unapplied `u64::MAX` poll can never
+    // satisfy synchronous write quorum!
+    if reported_gen > cur_primary_gen {
+        return;
+    }
+    let now = Instant::now();
     if let Ok(mut guard) = state.replicas.lock() {
         if let Some(entry) = guard.get_mut(id) {
             entry.0 = entry.0.max(reported_gen);
-            entry.1 = Instant::now();
-        } else if guard.len() < 256 {
-            guard.insert(id.to_string(), (reported_gen, Instant::now()));
+            entry.1 = now;
+        } else {
+            if guard.len() >= 256
+                && let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, (_, seen))| *seen)
+                    .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            }
+            guard.insert(id.to_string(), (reported_gen, now));
         }
         state.replica_ack_cv.notify_all();
     }
@@ -2084,12 +2148,15 @@ fn read_wal_window_lockfree(
     f.read_exact(&mut wal_bytes).ok()?;
     let mut first_gen = None;
     let mut last_gen = None;
-    let scan_ok = crate::persist::for_each_wal_frame_raw(&wal_bytes, |_, rec| {
-        if first_gen.is_none() {
-            first_gen = Some(rec.r#gen);
-        }
-        last_gen = Some(rec.r#gen);
-        Ok(())
+    let dir_enc = crate::persist::lookup_dir_wal_encryption(dir);
+    let scan_ok = crate::persist::with_wal_encryption_scope(dir_enc.as_ref(), || {
+        crate::persist::for_each_wal_frame_raw(&wal_bytes, |_, rec| {
+            if first_gen.is_none() {
+                first_gen = Some(rec.r#gen);
+            }
+            last_gen = Some(rec.r#gen);
+            Ok(())
+        })
     })
     .is_ok();
     if scan_ok
@@ -2217,12 +2284,15 @@ fn handle_pull_sync(
         if !wal_bytes.is_empty() {
             let mut first_gen = None;
             let mut last_gen = None;
-            let scan_ok = crate::persist::for_each_wal_frame_raw(&wal_bytes, |_, rec| {
-                if first_gen.is_none() {
-                    first_gen = Some(rec.r#gen);
-                }
-                last_gen = Some(rec.r#gen);
-                Ok(())
+            let enc_cfg = db.persist.as_ref().and_then(|p| p.encryption.clone());
+            let scan_ok = crate::persist::with_wal_encryption_scope(enc_cfg.as_ref(), || {
+                crate::persist::for_each_wal_frame_raw(&wal_bytes, |_, rec| {
+                    if first_gen.is_none() {
+                        first_gen = Some(rec.r#gen);
+                    }
+                    last_gen = Some(rec.r#gen);
+                    Ok(())
+                })
             })
             .is_ok();
             if scan_ok

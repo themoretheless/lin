@@ -80,10 +80,12 @@ const INNER_SETUP_JS = `
 (function(hostSend, initJson) {
   'use strict';
   const init = JSON.parse(initJson);
+  const runId = String(init.runId || '');
   let nextId = 1;
   const pending = new Map();
 
   function sendFrame(obj) {
+    obj.runId = runId;
     hostSend(JSON.stringify(obj));
   }
 
@@ -156,9 +158,11 @@ const INNER_SETUP_JS = `
   globalThis.lin = linApi;
   globalThis.input = deepFreeze(init.input ?? {});
   globalThis.console = safeConsole;
+  try { delete globalThis.SharedArrayBuffer; } catch {}
 
   return function handleReplyJson(rawLine) {
     const msg = JSON.parse(rawLine);
+    if (String(msg.runId || '') !== runId) return;
     const waiter = pending.get(msg.id);
     if (!waiter) return;
     pending.delete(msg.id);
@@ -174,31 +178,44 @@ async function runSandbox(init) {
     codeGeneration: { strings: false, wasm: false },
   });
 
+  const runId = String(init.runId || '');
+  let closed = false;
   const hostSend = (frameStr) => {
+    if (closed) return;
     writeRawLine(String(frameStr));
   };
   Object.setPrototypeOf(hostSend, null);
   Object.freeze(hostSend);
 
-  const setupFn = new vm.Script(INNER_SETUP_JS, { filename: 'codemode_setup.js' }).runInContext(ctx);
-  onReplyJson = setupFn(hostSend, _JSON_stringify({
-    input: init.input ?? {},
-    toolNames: Array.isArray(init.toolNames) ? init.toolNames : [],
-  }));
+  try {
+    const setupFn = new vm.Script(INNER_SETUP_JS, { filename: 'codemode_setup.js' }).runInContext(ctx);
+    onReplyJson = setupFn(hostSend, _JSON_stringify({
+      runId,
+      input: init.input ?? {},
+      toolNames: Array.isArray(init.toolNames) ? init.toolNames : [],
+    }));
 
-  const syncTimeoutMs = Math.max(50, Math.min(60000, Number(init.timeoutMs) || 15000));
-  const rawBody = _stripTs
-    ? _stripTs(`async function __lin_body__() {\n${init.code}\n}`, { mode: 'strip' })
-    : `async function __lin_body__() {\n${init.code}\n}`;
+    const syncTimeoutMs = Math.max(50, Math.min(60000, Number(init.timeoutMs) || 15000));
+    const rawBody = _stripTs
+      ? _stripTs(`async function __lin_body__() {\n${init.code}\n}`, { mode: 'strip' })
+      : `async function __lin_body__() {\n${init.code}\n}`;
 
-  // The wrapper only gives the body an async return context; it is not a security boundary
-  // (user code still runs in `ctx`), so syntactic tricks around it grant nothing.
-  const guarded = `${rawBody};\n__lin_body__()`;
+    // The wrapper only gives the body an async return context; it is not a security boundary
+    // (user code still runs in `ctx`), so syntactic tricks around it grant nothing.
+    const guarded = `${rawBody};\n__lin_body__()`;
 
-  const script = new vm.Script(guarded, { filename: 'codemode_user_script.ts' });
-  const rawResult = await script.runInContext(ctx, { timeout: syncTimeoutMs });
-  const normalized = rawResult === undefined ? null : _JSON_parse(_JSON_stringify(rawResult));
-  writeFrame({ kind: 'done', ok: true, result: normalized });
+    const script = new vm.Script(guarded, { filename: 'codemode_user_script.ts' });
+    const rawResult = await script.runInContext(ctx, { timeout: syncTimeoutMs });
+    const normalized = rawResult === undefined ? null : _JSON_parse(_JSON_stringify(rawResult));
+    closed = true;
+    onReplyJson = null;
+    writeFrame({ kind: 'done', runId, ok: true, result: normalized });
+  } catch (err) {
+    closed = true;
+    onReplyJson = null;
+    const text = err && err.stack ? String(err.stack) : String(err);
+    writeFrame({ kind: 'done', runId, ok: false, error: text });
+  }
 }
 
 rl.on('line', (line) => {
@@ -207,10 +224,7 @@ rl.on('line', (line) => {
   try { msg = _JSON_parse(line); } catch { return; }
   if (!activeRun && msg.kind === 'init') {
     activeRun = true;
-    runSandbox(msg).catch((err) => {
-      const text = err && err.stack ? String(err.stack) : String(err);
-      writeFrame({ kind: 'done', ok: false, error: text });
-    }).finally(() => {
+    runSandbox(msg).finally(() => {
       onReplyJson = null;
       activeRun = false;
       if (msg.keepAlive === false) {
@@ -242,15 +256,21 @@ impl Drop for ChildGuard {
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum SandboxFrame {
     Log {
+        #[serde(default, rename = "runId")]
+        run_id: String,
         text: String,
     },
     Rpc {
+        #[serde(default, rename = "runId")]
+        run_id: String,
         id: u64,
         op: String,
         #[serde(default)]
         payload: Value,
     },
     Done {
+        #[serde(default, rename = "runId")]
+        run_id: String,
         ok: bool,
         #[serde(default)]
         result: Value,
@@ -260,8 +280,10 @@ enum SandboxFrame {
 }
 
 #[derive(Debug, Serialize)]
-struct ReplyFrame {
+struct ReplyFrame<'a> {
     kind: &'static str,
+    #[serde(rename = "runId")]
+    run_id: &'a str,
     id: u64,
     ok: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -344,11 +366,13 @@ pub(crate) fn execute_js_script<H: McpHandler>(
     let tool_names: Vec<String> = handler.list_tools().into_iter().map(|t| t.name).collect();
     let mut tracker = ExecTracker::new(handler, stash, ctx.clone(), opts);
     tracker.check_alive()?;
+    let run_id = crate::scalars::UuidVal::new_v4().to_string();
     let mut worker = acquire_worker()?;
     if let Err(send_err) = send_json_line(
         &mut worker.stdin,
         &json!({
             "kind": "init",
+            "runId": run_id,
             "code": opts.code,
             "input": opts.input,
             "toolNames": tool_names,
@@ -362,6 +386,7 @@ pub(crate) fn execute_js_script<H: McpHandler>(
             &mut worker.stdin,
             &json!({
                 "kind": "init",
+                "runId": run_id,
                 "code": opts.code,
                 "input": opts.input,
                 "toolNames": tool_names,
@@ -372,7 +397,13 @@ pub(crate) fn execute_js_script<H: McpHandler>(
         .map_err(|_| send_err)?;
     }
 
-    match drive_rpc_loop(&mut tracker, &mut worker.stdin, &worker.rx, &worker.stderr_buf) {
+    match drive_rpc_loop(
+        &mut tracker,
+        &run_id,
+        &mut worker.stdin,
+        &worker.rx,
+        &worker.stderr_buf,
+    ) {
         Ok(result_val) => {
             release_worker(worker);
             tracker.finish("typescript", result_val)
@@ -519,6 +550,7 @@ fn read_bounded_sandbox_line<R: BufRead>(
 
 fn drive_rpc_loop<H: McpHandler>(
     tracker: &mut ExecTracker<H>,
+    expected_run_id: &str,
     stdin: &mut ChildStdin,
     rx: &mpsc::Receiver<Result<String, String>>,
     stderr_buf: &Arc<Mutex<String>>,
@@ -553,12 +585,26 @@ fn drive_rpc_loop<H: McpHandler>(
         let frame: SandboxFrame = serde_json::from_str(&raw_line)
             .map_err(|e| format!("malformed sandbox protocol frame: {e}"))?;
         match frame {
-            SandboxFrame::Log { text } => tracker.push_log(&text),
-            SandboxFrame::Rpc { id, op, payload } => {
+            SandboxFrame::Log { run_id, text } => {
+                if run_id != expected_run_id {
+                    return Err("sandbox runId mismatch on log frame".to_owned());
+                }
+                tracker.push_log(&text);
+            }
+            SandboxFrame::Rpc {
+                run_id,
+                id,
+                op,
+                payload,
+            } => {
+                if run_id != expected_run_id {
+                    return Err("sandbox runId mismatch on rpc frame".to_owned());
+                }
                 let outcome = handle_sandbox_rpc(tracker, &op, payload);
                 let reply = match outcome {
                     Ok(val) => ReplyFrame {
                         kind: "reply",
+                        run_id: expected_run_id,
                         id,
                         ok: true,
                         value: Some(val),
@@ -566,6 +612,7 @@ fn drive_rpc_loop<H: McpHandler>(
                     },
                     Err(err) => ReplyFrame {
                         kind: "reply",
+                        run_id: expected_run_id,
                         id,
                         ok: false,
                         value: None,
@@ -574,7 +621,15 @@ fn drive_rpc_loop<H: McpHandler>(
                 };
                 send_json_line(stdin, &reply)?;
             }
-            SandboxFrame::Done { ok, result, error } => {
+            SandboxFrame::Done {
+                run_id,
+                ok,
+                result,
+                error,
+            } => {
+                if run_id != expected_run_id {
+                    return Err("sandbox runId mismatch on done frame".to_owned());
+                }
                 return if ok {
                     Ok(result)
                 } else {

@@ -485,6 +485,7 @@ fn replica_pool_session_ryow_and_cold_bootstrap_replication() {
                 primary_addr: p_addr.clone(),
                 client: ClientOpts::default(),
                 poll_interval: Duration::from_millis(15),
+                replica_id: None,
             }),
             ..Default::default()
         },
@@ -518,6 +519,7 @@ fn replica_pool_session_ryow_and_cold_bootstrap_replication() {
                 primary_addr: p_addr.clone(),
                 client: ClientOpts::default(),
                 poll_interval: Duration::from_secs(300),
+                replica_id: None,
             }),
             consistency_wait_timeout: Duration::from_millis(40),
             ..Default::default()
@@ -1398,6 +1400,7 @@ fn replica_push_wakeup_status_and_lag_cutoff_bootstrap() {
                 primary_addr: p_addr.clone(),
                 client: ClientOpts::default(),
                 poll_interval: Duration::from_millis(200),
+                replica_id: None,
             }),
             ..Default::default()
         },

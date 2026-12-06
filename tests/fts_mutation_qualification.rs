@@ -41,6 +41,34 @@ fn check(db: &mut Db, docs: &BTreeMap<String, String>, step: &str) {
 }
 
 #[test]
+fn lazy_bm25_cache_is_isolated_from_reader_snapshots() {
+    for reader_first in [true, false] {
+        let mut db = Db::empty();
+        db.run(r#"insert docs [
+            { id: "a", uri: "raw://a", title: "amber", layer: "raw" },
+            { id: "b", uri: "raw://b", title: "basil", layer: "raw" }
+        ]"#).unwrap();
+        let before = db.reader();
+        db.run(r#"delete docs[id == "a"] cas each"#).unwrap();
+        let query = r#"docs | search bm25 "basil" | { id } | take all"#;
+        let (old_rows, current_rows) = if reader_first {
+            let old = before.run(query).unwrap().into_rows();
+            (old, db.run(query).unwrap().into_rows())
+        } else {
+            let current = db.run(query).unwrap().into_rows();
+            (before.run(query).unwrap().into_rows(), current)
+        };
+        for rows in [old_rows, current_rows] {
+            assert_eq!(rows.len(), 1, "reader_first={reader_first}");
+            assert_eq!(rows[0]["id"].text(), Some("b"));
+        }
+        let deleted = r#"docs | search bm25 "amber" | { id } | take all"#;
+        assert_eq!(before.run(deleted).unwrap().rows.len(), 1);
+        assert!(db.run(deleted).unwrap().rows.is_empty());
+    }
+}
+
+#[test]
 fn search_follows_every_mutation_and_replay() {
     let dir = tmp();
     let mut db = Db::open(&dir).unwrap();

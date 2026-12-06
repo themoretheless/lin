@@ -2042,7 +2042,7 @@ fn sort_rows_deterministically(rows: &mut [Row]) {
 fn validate_export_query(db: &Db, query: &str) -> Result<Query, Error> {
     let stmt = crate::parse(query)?;
     if let Some(policy) = db.capability_policy() {
-        policy.check_stmts_allowed(std::slice::from_ref(&stmt))?;
+        policy.check_stmts_allowed_with_catalog(std::slice::from_ref(&stmt), &db.catalog)?;
     }
     let Stmt::Query(q) = stmt else {
         return Err(Error::check("export only supports read queries"));

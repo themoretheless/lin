@@ -867,9 +867,9 @@ impl Db {
                 [node_ids[src], node_ids[dst], 0, 0]
             })
             .collect();
-        let resolved: Vec<Option<&Row>> = keys
+        let resolved: Vec<_> = keys
             .iter()
-            .map(|&key| self.resolve_node_ref(primary, key))
+            .map(|&key| self.resolve_node_for_rel(primary, relation, reverse, key))
             .collect();
         let eligible: Vec<u32> = resolved.iter().map(|r| u32::from(r.is_some())).collect();
         let edge_bind_keys = hop.edge.as_ref().map(|bind| {
@@ -877,6 +877,7 @@ impl Db {
                 format!("{bind}.rel"),
                 format!("{bind}.from"),
                 format!("{bind}.to"),
+                format!("{bind}.weight"),
             )
         });
         let mut field_key = String::with_capacity(hop.bind.len() + 16);
@@ -890,7 +891,7 @@ impl Db {
                 300usize.saturating_sub(out.len()),
             )?;
             for (node_id, edge_id) in hits {
-                let node = resolved[node_id].expect("eligible node");
+                let node = resolved[node_id].as_deref().expect("eligible node");
                 let mut merged = row.clone();
                 for (k, v) in node {
                     field_key.clear();
@@ -899,11 +900,12 @@ impl Db {
                     field_key.push_str(k);
                     merged.insert(&field_key, v.clone());
                 }
-                if let Some((rel_k, from_k, to_k)) = &edge_bind_keys {
+                if let Some((rel_k, from_k, to_k, weight_k)) = &edge_bind_keys {
                     let (from_s, to_s) = edges[edge_id];
                     merged.insert(rel_k.as_str(), Cell::text_arc(relation));
                     merged.insert(from_k.as_str(), Cell::text_arc(from_s));
                     merged.insert(to_k.as_str(), Cell::text_arc(to_s));
+                    merged.insert(weight_k.as_str(), Cell::Float(1.0));
                 }
                 out.push(merged);
             }

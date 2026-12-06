@@ -148,6 +148,12 @@ pub(crate) fn populate_store_from_native_engine(
             .entry(name.clone())
             .or_insert_with(|| c.clone());
     }
+    for (name, r) in &eng.manifest.catalog_rels {
+        store
+            .extra_rels
+            .entry(name.clone())
+            .or_insert_with(|| r.clone());
+    }
     store.extra_constraints = eng.manifest.constraints.clone();
 
     store.next_id = max_numeric_id
@@ -1001,12 +1007,15 @@ impl Store {
         let mut log = persist::open_log_read(dir)?;
         let min_gen = store.r#gen;
         if let Some(log) = log.as_mut() {
+            let dir_enc = persist::lookup_dir_wal_encryption(dir);
             let mut order = ReplayOrder::new(min_gen);
-            let _ = persist::replay_log(log, min_gen, start, |rec| {
-                if order.admit(rec.r#gen)? {
-                    store.try_apply_record(&rec)?;
-                }
-                Ok(())
+            let _ = persist::with_wal_encryption_scope(dir_enc.as_ref(), || {
+                persist::replay_log(log, min_gen, start, |rec| {
+                    if order.admit(rec.r#gen)? {
+                        store.try_apply_record(&rec)?;
+                    }
+                    Ok(())
+                })
             })?;
         }
         phases.wal_ms = phase.elapsed().as_secs_f64() * 1000.0;
@@ -1291,27 +1300,29 @@ impl Store {
                 fields,
             });
         }
-        for r in self.extra_rels.values() {
-            let decl = if let Some(of) = &r.reverse_of {
-                Decl::RelReverse {
+        // Apply base relations before `RelReverse` backlinks so lexicographically earlier
+        // reverse aliases (`cited_by < cites`) never fail `apply_decl` during catalog replay.
+        for r in self.extra_rels.values().filter(|r| r.reverse_of.is_none()) {
+            let fields = r
+                .fields
+                .iter()
+                .map(|(fk, fty)| (fk.clone(), TypeExpr::from_schema_snap_str(fty)))
+                .collect();
+            let _ = cat.apply_decl(&Decl::Rel {
+                name: r.name.clone(),
+                stub: r.stub,
+                from_col: r.from_col.clone(),
+                to_col: r.to_col.clone(),
+                fields,
+            });
+        }
+        for r in self.extra_rels.values().filter(|r| r.reverse_of.is_some()) {
+            if let Some(of) = &r.reverse_of {
+                let _ = cat.apply_decl(&Decl::RelReverse {
                     name: r.name.clone(),
                     of: of.clone(),
-                }
-            } else {
-                let fields = r
-                    .fields
-                    .iter()
-                    .map(|(fk, fty)| (fk.clone(), TypeExpr::from_schema_snap_str(fty)))
-                    .collect();
-                Decl::Rel {
-                    name: r.name.clone(),
-                    stub: r.stub,
-                    from_col: r.from_col.clone(),
-                    to_col: r.to_col.clone(),
-                    fields,
-                }
-            };
-            let _ = cat.apply_decl(&decl);
+                });
+            }
         }
         for idx in self.extra_indexes.values() {
             let pred = idx
@@ -1354,7 +1365,8 @@ impl Store {
         let rec_gen = self.r#gen.saturating_add(1);
         let prev_log_bytes = persist.log_bytes;
         let append_sync = persist.append_sync();
-        {
+        let enc_cfg = persist.encryption.clone();
+        persist::with_wal_encryption_scope(enc_cfg.as_ref(), || -> Result<(), Error> {
             let Persist {
                 log,
                 encode_buf,
@@ -1370,8 +1382,8 @@ impl Store {
                 encode_buf,
                 append_sync,
                 log_bytes,
-            )?;
-        }
+            )
+        })?;
         if persist.encode_buf.capacity() > 1024 * 1024 {
             persist.encode_buf.clear();
             persist.encode_buf.shrink_to(256 * 1024);
@@ -1396,7 +1408,8 @@ impl Store {
         let prev_log_bytes = persist.log_bytes;
         let rec_gen = self.r#gen.saturating_add(1);
         let append_sync = persist.append_sync();
-        {
+        let enc_cfg = persist.encryption.clone();
+        persist::with_wal_encryption_scope(enc_cfg.as_ref(), || -> Result<(), Error> {
             let Persist {
                 log,
                 encode_buf,
@@ -1411,8 +1424,8 @@ impl Store {
                 encode_buf,
                 append_sync,
                 log_bytes,
-            )?;
-        }
+            )
+        })?;
         if persist.encode_buf.capacity() > 1024 * 1024 {
             persist.encode_buf.clear();
             persist.encode_buf.shrink_to(256 * 1024);
@@ -1440,51 +1453,54 @@ impl Store {
         let wal_dict = persist.wal_dictionary;
         let prev_log_bytes = persist.log_bytes;
         let rec_gen = rec.r#gen;
-        persist::with_dictionary_writer_opt(wal_dict, || -> Result<(), Error> {
-            let Persist {
-                log,
-                encode_buf,
-                log_bytes,
-                ..
-            } = persist;
-            match prepared {
-                Some(persist::PreparedEncoding::Direct {
-                    generation,
-                    next_id,
-                    collection,
-                    fields,
-                    rows,
-                    magic,
-                    checksum,
-                }) => {
-                    let valid = rec.r#gen == generation
-                        && rec.next_id == next_id
-                        && matches!(&rec.pack, Pack::InsertCols { collection: c, fields: f, n, edges, .. }
-                            if c == &collection && f == &fields && *n == rows && edges.is_empty());
-                    if valid {
-                        if let Some(csum) = checksum {
-                            persist::write_frame_precomputed(
-                                log, &magic, encode_buf, csum, sync, log_bytes,
-                            )?;
+        let enc_cfg = persist.encryption.clone();
+        persist::with_wal_encryption_scope(enc_cfg.as_ref(), || {
+            persist::with_dictionary_writer_opt(wal_dict, || -> Result<(), Error> {
+                let Persist {
+                    log,
+                    encode_buf,
+                    log_bytes,
+                    ..
+                } = persist;
+                match prepared {
+                    Some(persist::PreparedEncoding::Direct {
+                        generation,
+                        next_id,
+                        collection,
+                        fields,
+                        rows,
+                        magic,
+                        checksum,
+                    }) => {
+                        let valid = rec.r#gen == generation
+                            && rec.next_id == next_id
+                            && matches!(&rec.pack, Pack::InsertCols { collection: c, fields: f, n, edges, .. }
+                                if c == &collection && f == &fields && *n == rows && edges.is_empty());
+                        if valid {
+                            if let Some(csum) = checksum {
+                                persist::write_frame_precomputed(
+                                    log, &magic, encode_buf, csum, sync, log_bytes,
+                                )?;
+                            } else {
+                                persist::write_frame(log, &magic, encode_buf, sync, log_bytes)?;
+                            }
                         } else {
-                            persist::write_frame(log, &magic, encode_buf, sync, log_bytes)?;
+                            persist::append_record(log, &rec, encode_buf, sync, log_bytes)?;
                         }
-                    } else {
-                        persist::append_record(log, &rec, encode_buf, sync, log_bytes)?;
                     }
+                    Some(persist::PreparedEncoding::Ready(encoded)) => {
+                        persist::append_prepared_record(
+                            log, &rec, encoded, encode_buf, sync, log_bytes,
+                        )?;
+                    }
+                    Some(persist::PreparedEncoding::Failed(error)) => return Err(error),
+                    Some(persist::PreparedEncoding::Panicked(payload)) => {
+                        std::panic::resume_unwind(payload)
+                    }
+                    None => persist::append_record(log, &rec, encode_buf, sync, log_bytes)?,
                 }
-                Some(persist::PreparedEncoding::Ready(encoded)) => {
-                    persist::append_prepared_record(
-                        log, &rec, encoded, encode_buf, sync, log_bytes,
-                    )?;
-                }
-                Some(persist::PreparedEncoding::Failed(error)) => return Err(error),
-                Some(persist::PreparedEncoding::Panicked(payload)) => {
-                    std::panic::resume_unwind(payload)
-                }
-                None => persist::append_record(log, &rec, encode_buf, sync, log_bytes)?,
-            }
-            Ok(())
+                Ok(())
+            })
         })?;
         if persist.encode_buf.capacity() > 1024 * 1024 {
             persist.encode_buf.clear();
@@ -1633,7 +1649,8 @@ impl Store {
 
         let mut cold_names = Vec::new();
         let mut defer_cleanup_disk = false;
-        if !persist.cold {
+        let allow_cold_spill = persist.cold && persist.encryption.is_none();
+        if !allow_cold_spill {
             let disk_names: Vec<String> = self
                 .disk
                 .as_ref()
@@ -1916,14 +1933,23 @@ impl Store {
         }
 
         // Write FTS files after all promoted/dirty tables have rebuilt indexes and accurate counts.
-        self.write_fts_files(&persist.dir)
-            .map_err(stage_err("fts_write"))?;
+        // Skip plaintext `fts/*.bin` acceleration files when at-rest encryption is active so zero
+        // plaintext tokens ever touch disk.
+        if persist.encryption.is_none() {
+            self.write_fts_files(&persist.dir)
+                .map_err(stage_err("fts_write"))?;
+        } else {
+            let _ = std::fs::remove_dir_all(persist.dir.join(crate::fts::FTS_DIR));
+        }
 
         // Materialize complete edge slice across hot + cold_graph so the `LIN\x04` snapshot is
-        // always 100% self-contained, and persist `cold/graph.seg` whenever `cold_graph` is active.
+        // always 100% self-contained, and persist `cold/graph.seg` whenever `cold_graph` is active
+        // (unless at-rest encryption is enabled, which keeps all graph state inside `0x05 LENC`).
         let all_edges = self.all_edges_cow();
         let cold_graph_path = persist.dir.join("cold").join("graph.seg");
-        if self.cold_graph.is_some() || (persist.cold && !all_edges.is_empty()) {
+        if persist.encryption.is_none()
+            && (self.cold_graph.is_some() || (persist.cold && !all_edges.is_empty()))
+        {
             if all_edges.is_empty() {
                 let _ = std::fs::remove_file(&cold_graph_path);
             } else {
@@ -1961,8 +1987,10 @@ impl Store {
                 cold_collections: &cold_names,
                 extra_constraints: &self.extra_constraints,
             };
-            persist::write_snapshot_ref_to_file_ext(&snap_path, &snap_ref, false)
-                .map_err(stage_err("snapshot_write"))?;
+            persist::with_wal_encryption_scope(persist.encryption.as_ref(), || {
+                persist::write_snapshot_ref_to_file_ext(&snap_path, &snap_ref, false)
+            })
+            .map_err(stage_err("snapshot_write"))?;
         } else {
             write_snapshot_stubbing_cold(
                 &snap_path,
@@ -1981,8 +2009,10 @@ impl Store {
         }
         // Seal active WAL frames into `wal_archive/seg-NNNNNN.wal` + `seg.idx` before truncating `log`:
         if let Some(ref archive_cfg) = persist.wal_archive {
-            persist::archive_active_log_before_compact(&persist.dir, archive_cfg, persist.sync)
-                .map_err(stage_err("wal_archive"))?;
+            persist::with_wal_encryption_scope(persist.encryption.as_ref(), || {
+                persist::archive_active_log_before_compact(&persist.dir, archive_cfg, persist.sync)
+            })
+            .map_err(stage_err("wal_archive"))?;
         }
         persist::compact_log(&mut persist.log).map_err(stage_err("log_compact"))?;
         persist.writes_since_snapshot = 0;
@@ -2018,7 +2048,8 @@ impl Store {
         let mut ops = Vec::new();
         pack_to_disk_wal_ops(pack, &mut ops);
         let touches_edges = pack_mutates_edges(pack);
-        if ops.is_empty() && !touches_edges {
+        let touches_schema = pack_changes_schema(pack);
+        if ops.is_empty() && !touches_edges && !touches_schema {
             return Ok(());
         }
         let is_valid_native = self
@@ -2062,6 +2093,14 @@ impl Store {
                 }
                 self.col_counts.insert(tname, nrows);
             }
+        }
+        if touches_schema && let Some(d) = self.disk.as_mut() {
+            let eng = d.engine_mut();
+            eng.manifest.catalog_collections = self.extra_collections.clone();
+            eng.manifest.catalog_rels = self.extra_rels.clone();
+            eng.manifest.constraints = self.extra_constraints.clone();
+            eng.manifest.generation = self.r#gen.saturating_add(1);
+            eng.save_tombstones_and_manifest()?;
         }
         if touches_edges && let Some(ref dir) = self.data_dir {
             let edges_path = dir.join("edges.seg");
@@ -2306,6 +2345,7 @@ impl Store {
             updated_counts.push((cname, nrows));
         }
         eng.manifest.catalog_collections = self.extra_collections.clone();
+        eng.manifest.catalog_rels = self.extra_rels.clone();
         eng.manifest.constraints = cat.constraints.clone();
         eng.manifest.generation = self.r#gen;
         eng.save_tombstones_and_manifest()?;
@@ -2365,11 +2405,11 @@ fn write_snapshot_stubbing_cold(
         m.is_empty()
     }
 
-    struct CrcWriter<'a, W: std::io::Write> {
+    struct CrcWriter<'a, W: std::io::Write + ?Sized> {
         inner: &'a mut W,
         crc: crate::crc::Hasher,
     }
-    impl<W: std::io::Write> std::io::Write for CrcWriter<'_, W> {
+    impl<W: std::io::Write + ?Sized> std::io::Write for CrcWriter<'_, W> {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
             let n = self.inner.write(buf)?;
             self.crc.update(&buf[..n]);
@@ -2387,7 +2427,7 @@ fn write_snapshot_stubbing_cold(
             .map_err(persist::io_err_from_os)?;
         persist::fault_fs::check_path_op(persist::FaultOp::Write, &tmp, 64)
             .map_err(persist::io_err_from_os)?;
-        let file = std::fs::OpenOptions::new()
+        let mut file = std::fs::OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(true)
@@ -2398,10 +2438,20 @@ fn write_snapshot_stubbing_cold(
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
         }
-        let mut writer = std::io::BufWriter::with_capacity(128 * 1024, file);
+        let mut plain_buf: Option<Vec<u8>> = encryption.map(|_| Vec::with_capacity(128 * 1024));
+        let mut buf_writer: Option<std::io::BufWriter<std::fs::File>> = if encryption.is_none() {
+            Some(std::io::BufWriter::with_capacity(128 * 1024, file.try_clone().map_err(persist::io_err)?))
+        } else {
+            None
+        };
         {
+            let sink: &mut dyn std::io::Write = match (&mut plain_buf, &mut buf_writer) {
+                (Some(v), _) => v,
+                (_, Some(w)) => w,
+                _ => unreachable!(),
+            };
             let mut hashing = CrcWriter {
-                inner: &mut writer,
+                inner: sink,
                 crc: crate::crc::Hasher::new(),
             };
             hashing.write_all(&[0x03]).map_err(persist::io_err)?;
@@ -2514,26 +2564,22 @@ fn write_snapshot_stubbing_cold(
             }
             hashing.write_all(b"LCRC").map_err(persist::io_err)?;
             let crc = hashing.crc.finalize();
-            writer
+            hashing
+                .inner
                 .write_all(&crc.to_le_bytes())
                 .map_err(persist::io_err)?;
         }
-        writer.flush().map_err(persist::io_err)?;
-        let file = writer.into_inner().map_err(persist::io_err)?;
-        persist::sync_file_durable(&file).map_err(persist::io_err_from_os)?;
-        drop(file);
-        // The cold snapshot is written through a streaming path, so seal the staged plaintext
-        // before publishing it. Without this, `cold: true` silently defeated WAL/snapshot AEAD.
-        if let Some(cfg) = encryption {
-            let plain = std::fs::read(&tmp).map_err(persist::io_err)?;
+        if let (Some(cfg), Some(plain)) = (encryption, plain_buf) {
             let sealed = persist::seal_snapshot_bytes(cfg, plain)?;
-            let mut f = std::fs::OpenOptions::new()
-                .write(true)
-                .truncate(true)
-                .open(&tmp)
-                .map_err(persist::io_err)?;
-            f.write_all(&sealed).map_err(persist::io_err)?;
-            persist::sync_file_durable(&f).map_err(persist::io_err_from_os)?;
+            file.write_all(&sealed).map_err(persist::io_err)?;
+            persist::sync_file_durable(&file).map_err(persist::io_err_from_os)?;
+            drop(file);
+        } else if let Some(mut writer) = buf_writer {
+            writer.flush().map_err(persist::io_err)?;
+            let inner = writer.into_inner().map_err(persist::io_err)?;
+            persist::sync_file_durable(&inner).map_err(persist::io_err_from_os)?;
+            drop(inner);
+            drop(file);
         }
         persist::fault_fs::maybe_crash_point("pre_snapshot_rename");
         persist::fault_fs::check_path_op(persist::FaultOp::Rename, path, 0)

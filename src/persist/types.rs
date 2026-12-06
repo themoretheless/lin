@@ -623,12 +623,9 @@ pub struct Persist {
 }
 
 impl Persist {
-    /// Sync mode used by the raw frame-append helpers. With AEAD enabled the plaintext frame
-    /// is only staged in the page cache and `note_frames_appended` fsyncs the sealed `LIN\x08`
-    /// frame, so a crash can never make a plaintext commit durable.
     #[inline]
     pub(crate) fn append_sync(&self) -> SyncMode {
-        if self.encryption.is_some() {
+        if self.redundancy.as_ref().is_some_and(|r| r.cfg.chained_v7) {
             SyncMode::Normal
         } else {
             self.sync
@@ -640,15 +637,6 @@ impl Persist {
         &mut self,
         prev_log_bytes: u64,
     ) -> Result<(), crate::error::Error> {
-        if let Some(ref enc_cfg) = self.encryption {
-            super::wal_crypto::seal_appended_wal_frames_in_place(
-                enc_cfg,
-                &mut self.log,
-                prev_log_bytes,
-                &mut self.log_bytes,
-                &mut self.wal_index,
-            )?;
-        }
         if let Some(mut red) = self.redundancy.take() {
             let res = red.on_frames_appended(
                 &self.dir,
@@ -660,12 +648,6 @@ impl Persist {
             );
             self.redundancy = Some(red);
             res?;
-        }
-        // An already-encrypted frame (e.g. shipped from an encrypted primary) is not rewritten
-        // by the seal step, so the post-seal fsync must be explicit for `SyncMode::Full`.
-        if self.encryption.is_some() && self.sync == SyncMode::Full {
-            super::wal::durable_sync(&mut self.log)
-                .map_err(super::wal::io_err_from_os)?;
         }
         Ok(())
     }

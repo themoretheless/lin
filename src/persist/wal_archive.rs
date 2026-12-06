@@ -258,6 +258,18 @@ pub fn archive_active_log_before_compact(
     cfg: &WalArchiveConfig,
     sync: SyncMode,
 ) -> Result<Option<u32>, Error> {
+    let dir_enc = super::wal_crypto::lookup_dir_wal_encryption(data_dir);
+    super::wal_crypto::with_wal_encryption_scope(dir_enc.as_ref(), || {
+        archive_active_log_before_compact_inner(data_dir, cfg, sync, dir_enc.as_ref())
+    })
+}
+
+fn archive_active_log_before_compact_inner(
+    data_dir: &Path,
+    cfg: &WalArchiveConfig,
+    sync: SyncMode,
+    dir_enc: Option<&super::wal_crypto::WalEncryptionConfig>,
+) -> Result<Option<u32>, Error> {
     let lp = log_path(data_dir);
     let raw = match fs::read(&lp) {
         Ok(b) => b,
@@ -315,21 +327,53 @@ pub fn archive_active_log_before_compact(
                     next_id: rec.next_id,
                     pack: expanded_pack,
                 };
-                let start = seg_bytes.len();
-                seg_bytes.extend_from_slice(&[0u8; 9]);
-                rmp_serde::encode::write_named(&mut seg_bytes, &expanded_rec).map_err(io_err)?;
-                let payload_len = seg_bytes.len() - start - 9;
-                let exp_len = payload_len
-                    .checked_add(5)
-                    .and_then(|n| u32::try_from(n).ok())
-                    .filter(|&n| n <= MAX_RECORD)
-                    .ok_or_else(|| io_err("archived segment record exceeds 16MiB"))?;
-                seg_bytes[start..start + 4].copy_from_slice(&LOG_MAGIC_CHECKSUM);
-                seg_bytes[start + 4..start + 8].copy_from_slice(&exp_len.to_le_bytes());
-                seg_bytes[start + 8] = LOG_MAGIC_V1[3];
-                let crc = crate::crc::hardware_crc32c(&seg_bytes[start + 8..]).to_le_bytes();
-                seg_bytes.extend_from_slice(&crc);
-                let total_frame_len = (seg_bytes.len() - start) as u32;
+                if let Some(enc) = dir_enc {
+                    let mut inner = Vec::with_capacity(4096);
+                    rmp_serde::encode::write_named(&mut inner, &expanded_rec).map_err(io_err)?;
+                    let sealed = super::wal_crypto::encode_encrypted_wal_frame(
+                        enc,
+                        LOG_MAGIC_V1[3],
+                        &inner,
+                    )?;
+                    super::wal_crypto::zeroize_bytes(&mut inner);
+                    let total_frame_len = sealed.len() as u32;
+                    seg_bytes.extend_from_slice(&sealed);
+                    new_entries.push(ArchivedFrameEntry {
+                        r#gen: rec.r#gen,
+                        segment_id: seg_id,
+                        byte_offset: seg_off,
+                        byte_len: total_frame_len,
+                    });
+                } else {
+                    let start = seg_bytes.len();
+                    seg_bytes.extend_from_slice(&[0u8; 9]);
+                    rmp_serde::encode::write_named(&mut seg_bytes, &expanded_rec)
+                        .map_err(io_err)?;
+                    let payload_len = seg_bytes.len() - start - 9;
+                    let exp_len = payload_len
+                        .checked_add(5)
+                        .and_then(|n| u32::try_from(n).ok())
+                        .filter(|&n| n <= MAX_RECORD)
+                        .ok_or_else(|| io_err("archived segment record exceeds 16MiB"))?;
+                    seg_bytes[start..start + 4].copy_from_slice(&LOG_MAGIC_CHECKSUM);
+                    seg_bytes[start + 4..start + 8].copy_from_slice(&exp_len.to_le_bytes());
+                    seg_bytes[start + 8] = LOG_MAGIC_V1[3];
+                    let crc = crate::crc::hardware_crc32c(&seg_bytes[start + 8..]).to_le_bytes();
+                    seg_bytes.extend_from_slice(&crc);
+                    let total_frame_len = (seg_bytes.len() - start) as u32;
+                    new_entries.push(ArchivedFrameEntry {
+                        r#gen: rec.r#gen,
+                        segment_id: seg_id,
+                        byte_offset: seg_off,
+                        byte_len: total_frame_len,
+                    });
+                }
+            } else if let Some(enc) = dir_enc
+                && let Some(sealed) =
+                    super::wal_crypto::seal_wal_frame_slice_if_needed(enc, frame)?
+            {
+                let total_frame_len = sealed.len() as u32;
+                seg_bytes.extend_from_slice(&sealed);
                 new_entries.push(ArchivedFrameEntry {
                     r#gen: rec.r#gen,
                     segment_id: seg_id,
@@ -419,6 +463,50 @@ pub fn export_archived_wal_since(data_dir: &Path, since_gen: u64) -> Result<Vec<
 /// Reconstruct an exact [`Store`] as of `target_gen` (`Point-in-Time Recovery / Time-Travel`)
 /// using `wal_archive/base.snap` + archived segments + live `<data>/log`!
 pub fn recover_store_at_gen(
+    data_dir: &Path,
+    cat: &Catalog,
+    target_gen: u64,
+) -> Result<Store, Error> {
+    let dir_enc = super::wal_crypto::lookup_dir_wal_encryption(data_dir);
+    super::wal_crypto::with_wal_encryption_scope(dir_enc.as_ref(), || {
+        recover_store_at_gen_inner(data_dir, cat, target_gen)
+    })
+}
+
+/// Re-key `wal_archive/base.snap` and all `wal_archive/seg-*.wal` segments (plus `seg.idx`
+/// offsets/lengths) under `cfg.active_key_id` during `Db::rotate_wal_key`.
+pub fn rekey_wal_archive_if_present(
+    data_dir: &Path,
+    cfg: &super::wal_crypto::WalEncryptionConfig,
+    sync: SyncMode,
+) -> Result<(), Error> {
+    let base_p = base_snap_path(data_dir);
+    let _ = super::wal_crypto::rekey_snapshot_file_if_present(&base_p, cfg, sync)?;
+    let Some(mut idx) = read_archive_index(data_dir)? else {
+        return Ok(());
+    };
+    let mut seg_ids: Vec<u32> = idx.entries.iter().map(|e| e.segment_id).collect();
+    seg_ids.sort_unstable();
+    seg_ids.dedup();
+    for sid in seg_ids {
+        let seg_p = segment_path(data_dir, sid);
+        let (_, spans) = super::wal_crypto::rekey_wal_path_with_offsets(&seg_p, cfg, sync)?;
+        let mut span_iter = spans.into_iter();
+        for entry in idx.entries.iter_mut().filter(|e| e.segment_id == sid) {
+            if let Some((off, len)) = span_iter.next() {
+                entry.byte_offset = off;
+                entry.byte_len = len;
+            }
+        }
+    }
+    write_archive_index(data_dir, &idx)?;
+    if sync == SyncMode::Full && archive_dir(data_dir).exists() {
+        sync_dir_checked(&archive_dir(data_dir))?;
+    }
+    Ok(())
+}
+
+fn recover_store_at_gen_inner(
     data_dir: &Path,
     cat: &Catalog,
     target_gen: u64,

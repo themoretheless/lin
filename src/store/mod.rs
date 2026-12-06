@@ -2269,7 +2269,19 @@ impl Store {
 
     /// Whether `collection` has a live (or lazily attached cold) full-text index.
     pub fn fts_indexed(&self, collection: &str) -> bool {
-        self.fts.contains_key(collection) || self.cold_fts_disk.contains_key(collection)
+        self.fts.contains_key(collection)
+            || self.cold_fts_disk.contains_key(collection)
+            || self.dirty_fts_disk.contains_key(collection)
+    }
+
+    pub(crate) fn fts_fields(&self, collection: &str) -> Option<Vec<String>> {
+        if let Some(idx) = self.fts.get(collection) {
+            return Some(idx.fields.clone());
+        }
+        if let Some(cold) = self.cold_fts_disk.get(collection) {
+            return Some(cold.fields.clone());
+        }
+        self.dirty_fts_disk.get(collection).cloned()
     }
 
     pub(crate) fn fts_get(&self, collection: &str) -> Option<FtsRef<'_>> {
@@ -2954,7 +2966,7 @@ impl Store {
                         && let Some(docs) = self.collections.get("docs")
                         && let Some(tail) = docs.get(p)
                     {
-                        fts.swap_remove_row(p, doomed, last, tail);
+                        fts.swap_remove_row_postings_only(p, doomed, last, tail);
                     }
                     if !self.docs_by_uri.is_empty() {
                         if let Some(dead_uri) = row_text(doomed, "uri") {
@@ -2976,7 +2988,7 @@ impl Store {
                 } else {
                     self.index_remove_row("docs", p, doomed);
                     if let Some(fts) = self.fts.get_mut("docs") {
-                        fts.remove_row(p, doomed);
+                        fts.remove_row_postings_only(p, doomed);
                     }
                     if !self.docs_by_uri.is_empty()
                         && let Some(dead_uri) = row_text(doomed, "uri")

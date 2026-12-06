@@ -139,3 +139,191 @@ fn cold_join_on_integer_and_large_text_key_sets_matches_in_memory() {
     }
     assert!(cold.store.is_disk_backed("parents"), "join promoted parents");
 }
+
+const INVOICES: usize = 12_000;
+const CUSTOMERS: usize = 1_000;
+
+/// `invoices`/`cust_id` avoids the `docs`/`orders` names whose cold checkpoint adds index fields
+/// on its own, so the secondary index here comes only from the declaration.
+fn seed_invoices(db: &mut Db, indexed: bool) {
+    db.run(
+        "col customers { id: text, email: text }\n\
+         col invoices { id: text, cust_id: text, total: i64 }",
+    )
+    .unwrap();
+    if indexed {
+        db.run("index invoices [cust_id]").unwrap();
+    }
+    insert_all(db, "customers", CUSTOMERS, |i| {
+        format!(r#"{{ id: "c-{i}", email: "c{i}@b.dev" }}"#)
+    });
+    insert_all(db, "invoices", INVOICES, |i| {
+        format!(
+            r#"{{ id: "i-{i}", cust_id: "c-{}", total: {} }}"#,
+            i % CUSTOMERS,
+            (i % 200) + 1
+        )
+    });
+    // Declared after the load, and again after reopen: `fk` is session-only.
+    db.run("fk invoices.cust_id -> customers.id").unwrap();
+}
+
+fn has_segment_index(dir: &std::path::Path, field: &str) -> bool {
+    let want = format!("sec_{field}.ht");
+    let Ok(segs) = fs::read_dir(dir.join("segments")) else {
+        return false;
+    };
+    for seg in segs.flatten() {
+        let Ok(files) = fs::read_dir(seg.path()) else {
+            continue;
+        };
+        if files
+            .flatten()
+            .any(|f| f.file_name().to_string_lossy() == want)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// The cold equality seek reads the segment's secondary index, so an indexed cold database must
+/// answer identically to an unindexed one on the same data, both with segments only and with an
+/// overlay on top, where the join dimension cache is keyed by the overlay epoch.
+#[test]
+fn cold_index_seek_and_join_match_unindexed_cold_tier() {
+    let indexed_dir = tmp();
+    let plain_dir = tmp();
+    let opts = || lin::OpenOpts {
+        sync: lin::SyncMode::Normal,
+        cold: true,
+    };
+    for (dir, indexed) in [(&indexed_dir, true), (&plain_dir, false)] {
+        let mut db = Db::open_with(dir, opts()).unwrap();
+        seed_invoices(&mut db, indexed);
+        db.checkpoint().unwrap();
+        db.close().unwrap();
+    }
+    let mut indexed = Db::open_with(&indexed_dir, opts()).unwrap();
+    let mut plain = Db::open_with(&plain_dir, opts()).unwrap();
+    for db in [&mut indexed, &mut plain] {
+        db.run("fk invoices.cust_id -> customers.id").unwrap();
+        assert!(db.store.is_disk_backed("invoices"));
+        assert!(db.store.is_disk_backed("customers"));
+    }
+    // Non-vacuity: the databases differ in exactly the declared index, and only the indexed one
+    // carries it on disk, which is what the seek route reads.
+    assert!(indexed
+        .catalog
+        .indexes_on("invoices")
+        .iter()
+        .any(|i| i.fields == ["cust_id"]));
+    assert!(plain.catalog.indexes_on("invoices").is_empty());
+    assert!(has_segment_index(&indexed_dir, "cust_id"));
+    assert!(!has_segment_index(&plain_dir, "cust_id"));
+
+    let queries = [
+        r#"invoices | cust_id == "c-42" | { id, cust_id, total } | take all"#,
+        r#"invoices | cust_id == "c-zzzz" | { id, cust_id, total } | take all"#,
+        r#"invoices | cust_id == "c-42" | join customers on cust_id | { id, customers.email, total } | take all"#,
+        r#"invoices | join customers on cust_id | { id, customers.email, total } | take all"#,
+        r#"invoices | total > 150 | join customers on cust_id | { id, customers.email, total } | take all"#,
+        r#"invoices | cust_id == "c-42" | join left customers on cust_id | { id, customers.email } | take all"#,
+    ];
+    for phase in ["segments only", "with overlay"] {
+        if phase == "with overlay" {
+            for db in [&mut indexed, &mut plain] {
+                db.run(
+                    r#"insert invoices [
+                        { id: "ix1", cust_id: "c-42", total: 5 },
+                        { id: "ix2", cust_id: "c-7", total: 6 }
+                    ]"#,
+                )
+                .unwrap();
+                db.run(r#"update invoices[id == "i-30"] cas each { cust_id: "c-7", total: 999 }"#)
+                    .unwrap();
+                db.run(r#"delete invoices[id == "i-45"] cas each"#).unwrap();
+            }
+            for db in [&mut indexed, &mut plain] {
+                assert!(
+                    db.store.is_disk_backed("invoices"),
+                    "overlay DML promoted invoices"
+                );
+            }
+        }
+        for q in queries {
+            let a = norm(&mut indexed, q);
+            let b = norm(&mut plain, q);
+            assert_eq!(a.len(), b.len(), "row count for {q} ({phase})");
+            assert_eq!(a, b, "{q} ({phase})");
+        }
+        assert!(
+            !norm(&mut indexed, queries[0]).is_empty(),
+            "seek answer must not be empty ({phase})"
+        );
+    }
+    for db in [&mut indexed, &mut plain] {
+        assert!(db.store.is_disk_backed("invoices"), "join promoted invoices");
+    }
+}
+
+#[test]
+fn cold_preloaded_join_mixed_numeric_equality_matches_unindexed() {
+    let indexed_dir = tmp();
+    let plain_dir = tmp();
+    let opts = || lin::OpenOpts {
+        sync: lin::SyncMode::Normal,
+        cold: true,
+    };
+    for (dir, indexed) in [(&indexed_dir, true), (&plain_dir, false)] {
+        let mut db = Db::open_with(dir, opts()).unwrap();
+        db.run(
+            "col devices { id: text, label: text }\n\
+             col measurements { id: text, device_id: text, units: i64, amount: f64 }",
+        )
+        .unwrap();
+        if indexed {
+            db.run("index measurements [units]\nindex measurements [amount]").unwrap();
+        }
+        insert_all(&mut db, "devices", 32, |i| {
+            format!(r#"{{ id: "d-{i}", label: "D{i}" }}"#)
+        });
+        insert_all(&mut db, "measurements", 32, |i| {
+            format!(r#"{{ id: "m-{i}", device_id: "d-{i}", units: {i}, amount: {i}.0 }}"#)
+        });
+        db.run("fk measurements.device_id -> devices.id").unwrap();
+        db.checkpoint().unwrap();
+        db.close().unwrap();
+    }
+    let mut indexed = Db::open_with(&indexed_dir, opts()).unwrap();
+    let mut plain = Db::open_with(&plain_dir, opts()).unwrap();
+    for db in [&mut indexed, &mut plain] {
+        db.run("fk measurements.device_id -> devices.id").unwrap();
+        assert!(db.store.is_disk_backed("measurements"));
+        assert!(db.store.is_disk_backed("devices"));
+    }
+    for field in ["units", "amount"] {
+        assert!(has_segment_index(&indexed_dir, field), "{field}");
+        assert!(!has_segment_index(&plain_dir, field), "{field}");
+    }
+    let expected = vec![lin::Row::from([
+        ("id", lin::Cell::from("m-5")),
+        ("units", lin::Cell::Int(5)),
+        ("amount", lin::Cell::Float(5.0)),
+        ("devices.label", lin::Cell::from("D5")),
+    ])];
+    for pred in ["units == 5.0", "amount == 5"] {
+        let q = format!(
+            "measurements | {pred} | join devices on device_id | \
+             {{ id, units, amount, devices.label }} | take all"
+        );
+        let plain_rows = plain.run_batch(&q).unwrap().into_rows();
+        let indexed_rows = indexed.run_batch(&q).unwrap().into_rows();
+        assert_eq!(plain_rows, expected, "{q}");
+        assert_eq!(indexed_rows, plain_rows, "{q}");
+    }
+    for db in [&mut indexed, &mut plain] {
+        assert!(db.store.is_disk_backed("measurements"));
+        assert!(db.store.is_disk_backed("devices"));
+    }
+}

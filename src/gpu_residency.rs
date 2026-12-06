@@ -1385,6 +1385,7 @@ pub struct GpuResidentCsr {
     epoch: u64,
     num_vertices: usize,
     edge_count: usize,
+    out_deg_host: Vec<u32>,
     fwd_offsets_buf: wgpu::Buffer,
     fwd_targets_buf: wgpu::Buffer,
     rev_offsets_buf: wgpu::Buffer,
@@ -1402,8 +1403,27 @@ impl GpuResidentCsr {
         rel: &str,
         epoch: u64,
     ) -> Result<Self, Error> {
+        Self::upload_from_csr_directed(gpu, csr, rel, false, epoch)
+    }
+
+    /// Upload a [`crate::store::graph_csr::CsrGraph`] relation slice with optional reverse direction
+    /// (`reverse = true` swaps CSR/CSC buffers for `RelReverse` backlinks).
+    pub fn upload_from_csr_directed(
+        gpu: Arc<GpuCompute>,
+        csr: &crate::store::graph_csr::CsrGraph,
+        rel: &str,
+        reverse: bool,
+        epoch: u64,
+    ) -> Result<Self, Error> {
         let nv = csr.num_vertices();
         let (fwd_off, fwd_tgt, rev_off, rev_src, edge_count) = match csr.rel_by_name(rel) {
+            Some(rc) if reverse => (
+                rc.rev_offsets.to_vec(),
+                rc.rev_sources.to_vec(),
+                rc.fwd_offsets.to_vec(),
+                rc.fwd_targets.to_vec(),
+                rc.edge_count,
+            ),
             Some(rc) => (
                 rc.fwd_offsets.to_vec(),
                 rc.fwd_targets.to_vec(),
@@ -1417,6 +1437,7 @@ impl GpuResidentCsr {
         for u in 0..nv {
             out_deg.push(fwd_off[u + 1] - fwd_off[u]);
         }
+        let out_deg_host = out_deg.clone();
         if out_deg.is_empty() {
             out_deg.push(0);
         }
@@ -1436,6 +1457,7 @@ impl GpuResidentCsr {
             epoch,
             num_vertices: nv,
             edge_count,
+            out_deg_host,
             fwd_offsets_buf,
             fwd_targets_buf,
             rev_offsets_buf,
@@ -1465,16 +1487,21 @@ impl GpuResidentCsr {
         }
         let nv = self.num_vertices;
         let mut frontier_host = vec![0u32; nv];
-        let mut visited_host = vec![0u32; nv];
+        let mut any_seed = false;
         for &s in seed_vids {
             if (s as usize) < nv {
                 frontier_host[s as usize] = 1;
-                visited_host[s as usize] = 1;
+                any_seed = true;
             }
+        }
+        if !any_seed {
+            return Ok(Vec::new());
         }
         let nv_u32 = u32::try_from(nv).map_err(|_| Error::resource_limit("CSR nv overflow"))?;
         let params_buf = self.gpu.storage_buffer(bytemuck::bytes_of(&nv_u32))?;
-        let visited_buf = self.gpu.storage_buffer(bytemuck::cast_slice(&visited_host))?;
+        // Leave `visited_buf` zeroed at step 0 so cycles returning to a seed (`s -> a -> s`)
+        // mark `s` as reached while non-cyclic seeds remain excluded, matching CPU `hop`!
+        let visited_buf = self.gpu.zeroed_storage_buffer((nv as u64) * 4)?;
         let mut cur_frontier = self.gpu.storage_buffer(bytemuck::cast_slice(&frontier_host))?;
         let layout = self.gpu.bind_group_layout(&self.bfs_kernel, 0)?;
         let wg = workgroups_2d_for_rows(nv);
@@ -1531,7 +1558,7 @@ impl GpuResidentCsr {
         let vis_slice: &[u32] = &bytemuck::cast_slice(&vis_bytes)[..nv];
         let mut out = Vec::new();
         for (vid, &flag) in vis_slice.iter().enumerate() {
-            if flag != 0 && !seed_vids.contains(&(vid as u32)) {
+            if flag != 0 {
                 out.push(vid as u32);
             }
         }
@@ -1544,21 +1571,37 @@ impl GpuResidentCsr {
             return Ok(Vec::new());
         }
         let nv = self.num_vertices;
+        let d = damping.clamp(0.0, 0.999);
         let inv_n = 1.0f32 / (nv as f32);
         let init_ranks = vec![inv_n; nv];
+        if iters == 0 {
+            return Ok(init_ranks);
+        }
+        let dangling_vids: Vec<usize> = self
+            .out_deg_host
+            .iter()
+            .enumerate()
+            .filter_map(|(u, &deg)| (deg == 0).then_some(u))
+            .collect();
         let nv_u32 = u32::try_from(nv).map_err(|_| Error::resource_limit("CSR nv overflow"))?;
         let params_u32_buf = self.gpu.storage_buffer(bytemuck::bytes_of(&nv_u32))?;
-        let base_rank = (1.0f32 - damping) * inv_n;
-        let params_f32_arr = [base_rank, damping];
-        let params_f32_buf = self
-            .gpu
-            .storage_buffer(bytemuck::cast_slice(&params_f32_arr))?;
-        let mut ranks_a = self.gpu.storage_buffer(bytemuck::cast_slice(&init_ranks))?;
+        let base_teleport = (1.0f32 - d) * inv_n;
+        let mut host_ranks = init_ranks;
+        let mut ranks_a = self.gpu.storage_buffer(bytemuck::cast_slice(&host_ranks))?;
         let mut ranks_b = self.gpu.zeroed_storage_buffer((nv as u64) * 4)?;
         let layout = self.gpu.bind_group_layout(&self.pr_kernel, 0)?;
         let wg = workgroups_2d_for_rows(nv);
 
-        for _ in 0..iters.max(1) {
+        for iter_idx in 0..iters {
+            let mut dangling_sum = 0.0f32;
+            for &u in &dangling_vids {
+                dangling_sum += host_ranks[u];
+            }
+            let base_rank = base_teleport + d * dangling_sum * inv_n;
+            let params_f32_arr = [base_rank, d];
+            let params_f32_buf = self
+                .gpu
+                .storage_buffer(bytemuck::cast_slice(&params_f32_arr))?;
             let group = self.gpu.checked(|device, _| {
                 device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("resident csr pagerank"),
@@ -1597,6 +1640,10 @@ impl GpuResidentCsr {
             })?;
             self.gpu.dispatch(&self.pr_kernel, &[&group], wg)?;
             std::mem::swap(&mut ranks_a, &mut ranks_b);
+            if !dangling_vids.is_empty() && iter_idx + 1 < iters {
+                let raw = self.gpu.read_buffer(&ranks_a)?;
+                host_ranks.copy_from_slice(&bytemuck::cast_slice(&raw)[..nv]);
+            }
         }
 
         let raw = self.gpu.read_buffer(&ranks_a)?;

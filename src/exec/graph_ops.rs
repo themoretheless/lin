@@ -297,21 +297,30 @@ impl Db {
         rel: &str,
         depth: i64,
     ) -> Result<Vec<Row>, Error> {
-        if let Some(policy) = &self.capability_policy {
-            let col_opt = (!primary.is_empty()).then_some(primary);
-            policy.check_stmt_allowed("hop", col_opt)?;
-        }
-        let target_primary = self
-            .catalog
-            .rel(rel)
-            .and_then(|r| r.to_col.as_deref())
-            .filter(|&c| c != "any")
-            .unwrap_or(primary);
         let (edge_rel, reverse) = match self.catalog.rel(rel).and_then(|r| r.reverse_of.as_deref())
         {
             Some(of) => (of, true),
             _ => (rel, false),
         };
+        let target_primary = self
+            .catalog
+            .rel(edge_rel)
+            .and_then(|r| {
+                if reverse {
+                    r.from_col.as_deref()
+                } else {
+                    r.to_col.as_deref()
+                }
+            })
+            .filter(|&c| c != "any")
+            .unwrap_or(primary);
+        if let Some(policy) = &self.capability_policy {
+            let col_opt = (!primary.is_empty()).then_some(primary);
+            policy.check_stmt_allowed("hop", col_opt)?;
+            if !target_primary.is_empty() && target_primary != primary {
+                policy.check_stmt_allowed("hop", Some(target_primary))?;
+            }
+        }
         #[cfg(feature = "gpu")]
         if self.gpu.is_some() && depth <= 3 {
             return self.gpu_walk_rows(target_primary, rows, edge_rel, reverse, depth, false);
@@ -911,6 +920,27 @@ impl Db {
         if let Some(policy) = &self.capability_policy {
             let col_opt = (!primary.is_empty()).then_some(primary);
             policy.check_stmt_allowed("match", col_opt)?;
+            for h in hops {
+                for rname in h.effective_rels() {
+                    let (er, rev_cat) = match self
+                        .catalog
+                        .rel(rname)
+                        .and_then(|r| r.reverse_of.as_deref())
+                    {
+                        Some(of) => (of, true),
+                        None => (rname, false),
+                    };
+                    if let Some(rd) = self.catalog.rel(er) {
+                        let _ = rev_cat;
+                        if let Some(fc) = rd.from_col.as_deref().filter(|&c| c != "any") {
+                            policy.check_stmt_allowed("match", Some(fc))?;
+                        }
+                        if let Some(tc) = rd.to_col.as_deref().filter(|&c| c != "any") {
+                            policy.check_stmt_allowed("match", Some(tc))?;
+                        }
+                    }
+                }
+            }
         }
         if rows.is_empty() || hops.is_empty() {
             return Ok(rows);
@@ -936,9 +966,19 @@ impl Db {
                 }
                 let expanded = self.match_path_inner(primary, vec![row], start, hops, None)?;
                 if expanded.is_empty() {
+                    let mut filled_binds: SmallVec<[&str; 8]> = SmallVec::new();
+                    if let Some(alias) = start {
+                        filled_binds.push(alias);
+                    }
                     for h in hops {
-                        super::join::insert_prefixed(&mut base, &h.bind, "id", Cell::Null);
-                        if let Some(ref eb) = h.edge {
+                        if !filled_binds.contains(&h.bind.as_str()) {
+                            filled_binds.push(h.bind.as_str());
+                            super::join::insert_prefixed(&mut base, &h.bind, "id", Cell::Null);
+                        }
+                        if let Some(ref eb) = h.edge
+                            && !filled_binds.contains(&eb.as_str())
+                        {
+                            filled_binds.push(eb.as_str());
                             super::join::insert_prefixed(&mut base, eb, "rel", Cell::Null);
                             super::join::insert_prefixed(&mut base, eb, "from", Cell::Null);
                             super::join::insert_prefixed(&mut base, eb, "to", Cell::Null);
@@ -994,9 +1034,16 @@ impl Db {
         });
 
         // Fast WCOJ sorted-slice triangle cycle: `match a -r1-> b -r2-> c -r3-> a` (or `<-r3- a` closing cycle)
-        if hops.len() == 3
+        // Skip WCOJ when start collection has `docs_by_uri` dual keys (since `c -> a` may target `a.uri` while `a -> b` leaves `a.id`).
+        let start_has_dual_uri = (primary == "docs" || primary.is_empty())
+            && (!self.store.docs_by_uri.is_empty() || self.store.is_disk_backed("docs"));
+        if !start_has_dual_uri
+            && hops.len() == 3
             && let Some(s_alias) = start
             && hops[2].bind == s_alias
+            && hops[0].bind != s_alias
+            && hops[1].bind != s_alias
+            && hops[0].bind != hops[1].bind
             && hops.iter().all(|h| {
                 h.min_depth == 1
                     && h.max_depth == 1
@@ -1029,7 +1076,9 @@ impl Db {
                     if let Some(id) = a_id_slot.get(row).and_then(Cell::text) {
                         a_keys.push(id);
                     }
-                    if let Some(uri) = a_uri_slot.get(row).and_then(Cell::text) {
+                    if let Some(uri) = a_uri_slot.get(row).and_then(Cell::text)
+                        && !a_keys.contains(&uri)
+                    {
                         a_keys.push(uri);
                     }
                     for &ak in &a_keys {
@@ -1142,13 +1191,16 @@ impl Db {
             let mut id_slot = FieldSlot::new(id_key);
             let mut uri_slot = FieldSlot::new(uri_key);
             let mut next_rows = Vec::new();
-            let can_use_gpu = !has_extended && !already_bound && hop.edge.is_none();
+            let has_edge_props = self.store.get_col_count(crate::graph_analytics::EDGE_PROPS_COLLECTION) > 0;
+            let can_use_gpu = !has_extended && !already_bound && (hop.edge.is_none() || !has_edge_props);
             for row in &cur {
                 let mut keys: SmallVec<[&str; 2]> = SmallVec::new();
                 if let Some(id) = id_slot.get(row).and_then(Cell::text) {
                     keys.push(id);
                 }
-                if let Some(uri) = uri_slot.get(row).and_then(Cell::text) {
+                if let Some(uri) = uri_slot.get(row).and_then(Cell::text)
+                    && !keys.contains(&uri)
+                {
                     keys.push(uri);
                 }
                 if keys.is_empty() {
@@ -1420,7 +1472,7 @@ impl Db {
         Ok(())
     }
 
-    fn resolve_node_for_rel(
+    pub(super) fn resolve_node_for_rel(
         &self,
         primary: &str,
         rel: &str,
@@ -1566,11 +1618,28 @@ impl Db {
             Some(of) => (of, true),
             _ => (rel, false),
         };
-        self.require_read_col("docs")?;
-        let active_rls = self.has_active_graph_rls("docs");
-        let now = if active_rls { super::now_ms() } else { 0 };
+        let rel_def = self.catalog.rel(edge_rel);
+        let from_col = rel_def
+            .and_then(|r| r.from_col.as_deref())
+            .filter(|&c| c != "any")
+            .unwrap_or("docs");
+        let to_col = rel_def
+            .and_then(|r| r.to_col.as_deref())
+            .filter(|&c| c != "any")
+            .unwrap_or("docs");
+        if let Some(policy) = &self.capability_policy {
+            policy.check_stmt_allowed("query", Some(from_col))?;
+            if to_col != from_col {
+                policy.check_stmt_allowed("query", Some(to_col))?;
+            }
+        }
+        let from_rls = self.has_active_graph_rls(from_col);
+        let to_rls = to_col != from_col && self.has_active_graph_rls(to_col);
+        let now = if from_rls || to_rls { super::now_ms() } else { 0 };
         let combined_allow = |k: &str| -> bool {
-            allow_node(k) && (!active_rls || self.vertex_passes_rls("docs", k, now))
+            allow_node(k)
+                && (!from_rls || self.vertex_passes_rls(from_col, k, now))
+                && (!to_rls || self.vertex_passes_rls(to_col, k, now))
         };
         shortest_unweighted_path(
             &self.store,

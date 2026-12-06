@@ -882,8 +882,16 @@ impl FtsEngineV3 {
             return Vec::new();
         }
 
-        let boosts: SmallVec<[f32; 4]> = self.fields.iter().map(|f| cfg.boost_for(f)).collect();
-        let use_default = self.is_default_cfg(cfg);
+        let boosts: SmallVec<[f32; 4]> = self
+            .fields
+            .iter()
+            .enumerate()
+            .map(|(i, f)| match allowed_field {
+                Some(fo) if i != fo as usize => 0.0,
+                _ => cfg.boost_for(f),
+            })
+            .collect();
+        let use_default = self.is_default_cfg(cfg) && allowed_field.is_none();
 
         // Single-term phrase: just filter by `allowed_field` and rank via BM25F
         if q_tids.len() == 1 {
@@ -1916,15 +1924,36 @@ impl MmapFtsSegment {
         (1.0 + (n - df + 0.5) / (df + 0.5)).ln()
     }
 
+    #[inline]
+    pub fn live_docs(&self) -> u32 {
+        self.primary_layout.live_docs
+    }
+
+    #[inline]
+    fn idf_with_corpus(total_live_docs: u32, doc_freq: u32) -> f32 {
+        let n = total_live_docs.max(1) as f32;
+        let df = (doc_freq as f32).min(n);
+        (1.0 + (n - df + 0.5) / (df + 0.5)).ln()
+    }
+
     /// Execute Block-Max WAND `BM25F` top-`k` search directly over the cold `mmap` segment
     /// (with per-block `CRC32C` verification & automatic `.seg.bak` block failover)!
     pub fn search_bm25f_wand(&self, query: &str, k: usize) -> Result<Vec<FtsScoredHit>, Error> {
+        self.search_bm25f_wand_global(query, k, None)
+    }
+
+    fn search_bm25f_wand_global(
+        &self,
+        query: &str,
+        k: usize,
+        global_stats: Option<(u32, &FxHashMap<String, u32>)>,
+    ) -> Result<Vec<FtsScoredHit>, Error> {
         if k == 0 || self.primary_layout.nterms == 0 {
             return Ok(Vec::new());
         }
         let mut scratch = String::new();
         let lowered = lowercased(query, &mut scratch);
-        let mut terms: Vec<(u32, u32, u32, f32)> = Vec::new(); // (df, first_blk, blk_cnt, q_weight)
+        let mut terms: Vec<(u32, u32, u32, f32)> = Vec::new(); // (eff_df, first_blk, blk_cnt, q_weight)
 
         for_each_word(lowered, |tok| {
             if let Some(prefix) = tok.strip_suffix('*') {
@@ -1946,14 +1975,22 @@ impl MmapFtsSegment {
                             break;
                         }
                         let (df, fb, bc) = self.dict_entry_meta(lo);
+                        let eff_df = global_stats
+                            .and_then(|(_, m)| m.get(s).copied())
+                            .unwrap_or(df)
+                            .max(df);
                         let w = if s == prefix { 1.0 } else { 0.85 };
-                        terms.push((df, fb, bc, w));
+                        terms.push((eff_df, fb, bc, w));
                         lo += 1;
                         taken += 1;
                     }
                 }
             } else if let Some((df, fb, bc)) = self.lookup_term(tok) {
-                terms.push((df, fb, bc, 1.0));
+                let eff_df = global_stats
+                    .and_then(|(_, m)| m.get(tok).copied())
+                    .unwrap_or(df)
+                    .max(df);
+                terms.push((eff_df, fb, bc, 1.0));
             }
         });
 
@@ -1961,12 +1998,15 @@ impl MmapFtsSegment {
             return Ok(Vec::new());
         }
 
+        let total_live = global_stats
+            .map(|(n, _)| n)
+            .unwrap_or(self.primary_layout.live_docs);
         let mut heap: BinaryHeap<MinHeapHit> = BinaryHeap::with_capacity(k + 1);
         let mut threshold = 0.0f32;
 
         if terms.len() == 1 {
             let (df, first_blk, blk_cnt, qw) = terms[0];
-            let idf_w = self.idf(df) * qw;
+            let idf_w = Self::idf_with_corpus(total_live, df) * qw;
             for bi in 0..blk_cnt {
                 let desc = self.read_verified_desc(first_blk + bi)?;
                 if heap.len() == k && idf_w * desc.max_default_impact < threshold {
@@ -1980,10 +2020,10 @@ impl MmapFtsSegment {
             return Ok(drain_sorted_hits(heap));
         }
 
-        // Multi-term cold mmap evaluation with block-descriptor pruning:
+        // Multi-term cold mmap evaluation:
         let mut doc_scores: FxHashMap<u32, f32> = FxHashMap::default();
         for (df, first_blk, blk_cnt, qw) in terms {
-            let idf_w = self.idf(df) * qw;
+            let idf_w = Self::idf_with_corpus(total_live, df) * qw;
             for bi in 0..blk_cnt {
                 let (_, entries) = self.read_verified_block(first_blk + bi)?;
                 for e in entries {
@@ -2014,26 +2054,43 @@ impl MmapFtsSegment {
         if term_metas.is_empty() || term_metas.iter().any(Option::is_none) {
             return Ok(Vec::new());
         }
-        let mut decoded_lists: Vec<(f32, Vec<DocPostingV3>)> = Vec::with_capacity(term_metas.len());
-        for meta in term_metas.into_iter().flatten() {
-            let (df, fb, bc) = meta;
+        // Sort query terms by ascending `df` so the rarest term drives intersection (`O-09.1`),
+        // while preserving original query position `q_pos` for `verify_positions_in_doc`!
+        let mut ordered_metas: Vec<(usize, u32, u32, u32)> = term_metas
+            .into_iter()
+            .enumerate()
+            .map(|(q_pos, m)| {
+                let (df, fb, bc) = m.unwrap();
+                (q_pos, df, fb, bc)
+            })
+            .collect();
+        ordered_metas.sort_unstable_by_key(|&(_, df, _, _)| df);
+
+        let mut decoded_by_order: Vec<(usize, f32, Vec<DocPostingV3>)> =
+            Vec::with_capacity(ordered_metas.len());
+        for (q_pos, df, fb, bc) in ordered_metas {
             let mut all = Vec::with_capacity(df as usize);
             for bi in 0..bc {
                 let (_, mut entries) = self.read_verified_block(fb + bi)?;
                 all.append(&mut entries);
             }
-            decoded_lists.push((self.idf(df), all));
+            decoded_by_order.push((q_pos, self.idf(df), all));
         }
 
-        let m = decoded_lists.len();
+        let m = decoded_by_order.len();
         let mut matched: SmallVec<[Option<&DocPostingV3>; 8]> = smallvec::smallvec![None; m];
+        let mut idfs_by_qpos: SmallVec<[f32; 8]> = smallvec::smallvec![0.0; m];
+        for &(q_pos, idf, _) in &decoded_by_order {
+            idfs_by_qpos[q_pos] = idf;
+        }
         let mut heap = BinaryHeap::with_capacity(k + 1);
 
-        'doc: for seed in &decoded_lists[0].1 {
-            matched[0] = Some(seed);
-            for (qi, (_, list)) in decoded_lists[1..].iter().enumerate() {
+        let seed_q_pos = decoded_by_order[0].0;
+        'doc: for seed in &decoded_by_order[0].2 {
+            matched[seed_q_pos] = Some(seed);
+            for &(q_pos, _, ref list) in &decoded_by_order[1..] {
                 match list.binary_search_by_key(&seed.doc_id, |e| e.doc_id) {
-                    Ok(pos) => matched[qi + 1] = Some(&list[pos]),
+                    Ok(pos) => matched[q_pos] = Some(&list[pos]),
                     Err(_) => continue 'doc,
                 }
             }
@@ -2041,7 +2098,7 @@ impl MmapFtsSegment {
             if cnt > 0 {
                 let mut base = 0.0f32;
                 for (qi, p) in matched.iter().enumerate() {
-                    base += decoded_lists[qi].0 * p.unwrap().default_norm_impact;
+                    base += idfs_by_qpos[qi] * p.unwrap().default_norm_impact;
                 }
                 let score = base * (1.0 + (cnt as f32).ln_1p().max(0.5) * 2.0);
                 push_top_k(&mut heap, k, seed.doc_id, score);
@@ -2368,8 +2425,13 @@ impl FtsEngineV3 {
                         } else {
                             self.term_lookup.get(low).copied().into_iter().collect()
                         };
-                        let boosts: SmallVec<[f32; 4]> =
-                            self.fields.iter().map(|f| cfg.boost_for(f)).collect();
+                        // Zero out boosts on all non-target fields so `field:term` scores only `f_ord`!
+                        let boosts: SmallVec<[f32; 4]> = self
+                            .fields
+                            .iter()
+                            .enumerate()
+                            .map(|(i, f)| if i == f_ord { cfg.boost_for(f) } else { 0.0 })
+                            .collect();
                         for tid in tids {
                             let tp = &self.term_postings[tid as usize];
                             let idf = self.idf(tp.doc_freq);
@@ -2724,7 +2786,7 @@ enum OpenHook {
     Pause(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>),
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 struct LsmState {
     next_doc_id: u32,
     runs: Vec<StoredRun>,
@@ -2734,22 +2796,80 @@ struct LsmState {
 #[derive(Debug, Clone)]
 struct StoredRun {
     info: LsmFtsRun,
-    rows: Arc<[Row]>,
+    /// Optional dense local->global `doc_id` mapping for compacted sparse runs (eliminates gap-padding RAM blowup!).
+    /// When `None`, global `doc_id` is `info.base_doc_id + local_doc_id`.
+    doc_ids: Option<Arc<[u32]>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedLsmRun {
+    level: u8,
+    run_seq: u64,
+    base_doc_id: u32,
+    num_docs: u32,
+    seg_stem: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    doc_ids: Option<Vec<u32>>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct PersistedLsmManifest {
+    next_doc_id: u32,
+    next_seq: u64,
+    fields: Vec<String>,
+    runs: Vec<PersistedLsmRun>,
+    tombstones: Vec<u32>,
 }
 
 impl LsmCore {
+    fn manifest_path(data_dir: &Path, collection: &str) -> PathBuf {
+        let safe = collection.replace(['/', '\\', '\0'], "_");
+        data_dir.join(FTS_DIR).join(format!("{safe}_lsm_manifest.json"))
+    }
+
+    fn save_manifest(&self, state: &LsmState) -> Result<(), Error> {
+        let mut tombstones: Vec<u32> = state.tombstones.iter().copied().collect();
+        tombstones.sort_unstable();
+        let persisted = PersistedLsmManifest {
+            next_doc_id: state.next_doc_id,
+            next_seq: self.next_seq.load(std::sync::atomic::Ordering::Relaxed),
+            fields: self.fields.clone(),
+            runs: state
+                .runs
+                .iter()
+                .map(|r| PersistedLsmRun {
+                    level: r.info.level,
+                    run_seq: r.info.run_seq,
+                    base_doc_id: r.info.base_doc_id,
+                    num_docs: r.info.num_docs,
+                    seg_stem: r.info.seg_stem.clone(),
+                    doc_ids: r.doc_ids.as_ref().map(|ids| ids.to_vec()),
+                })
+                .collect(),
+            tombstones,
+        };
+        let bytes = serde_json::to_vec(&persisted).map_err(io_err)?;
+        let dst = Self::manifest_path(&self.data_dir, &self.collection);
+        let tmp = dst.with_extension("json.tmp");
+        write_through_tmp(&dst, &tmp, &bytes)
+    }
+
     fn remove_files(&self, stem: &str) {
         let _ = fs::remove_file(fts_seg_path(&self.data_dir, stem));
         let _ = fs::remove_file(fts_seg_bak_path(&self.data_dir, stem));
     }
 
     fn build_run(&self, level: u8, rows: &[Row]) -> Result<LsmFtsRun, Error> {
+        let engine = FtsEngineV3::build(rows, &self.fields);
+        self.write_and_open_engine_run(level, &engine)
+    }
+
+    fn write_and_open_engine_run(&self, level: u8, engine: &FtsEngineV3) -> Result<LsmFtsRun, Error> {
         let seq = self
             .next_seq
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let stem = format!("{}_lsm_L{level}_{seq:06}", self.collection);
-        let engine = FtsEngineV3::build(rows, &self.fields);
-        let segment = write_fts_v3_redundant(&self.data_dir, &stem, seq, &engine).and_then(|()| {
+        let segment = write_fts_v3_redundant(&self.data_dir, &stem, seq, engine).and_then(|()| {
             #[cfg(test)]
             if level > 0
                 && let Some(hook) = self.before_compacted_open.lock().unwrap().take()
@@ -2769,7 +2889,7 @@ impl LsmCore {
                 level,
                 run_seq: seq,
                 base_doc_id: 0,
-                num_docs: rows.len() as u32,
+                num_docs: engine.num_docs,
                 seg_stem: stem,
                 segment: Arc::new(segment),
             }),
@@ -2778,6 +2898,154 @@ impl LsmCore {
                 Err(err)
             }
         }
+    }
+
+    /// Merge victim `MmapFtsSegment`s directly from `mmap` posting blocks without holding `Arc<[Row]>` in RAM
+    /// and without allocating gap-padding dummy rows!
+    fn merge_victim_segments_dense(
+        &self,
+        victims: &[StoredRun],
+        deleted: &FxHashSet<u32>,
+    ) -> Result<Option<(FtsEngineV3, u32, Option<Arc<[u32]>>)>, Error> {
+        let mut actual_fields = self.fields.clone();
+        if !actual_fields.iter().any(|f| f == "snippet") {
+            actual_fields.push("snippet".to_string());
+        }
+        let mut global_to_local: FxHashMap<u32, u32> = FxHashMap::default();
+        let mut dense_global_ids: Vec<u32> = Vec::new();
+        for v in victims {
+            let n_local = v.info.segment.num_docs();
+            for local_id in 0..n_local {
+                let global_id = match &v.doc_ids {
+                    Some(map) => match map.get(local_id as usize) {
+                        Some(&gid) => gid,
+                        None => continue,
+                    },
+                    None => v.info.base_doc_id + local_id,
+                };
+                if !deleted.contains(&global_id) && !global_to_local.contains_key(&global_id) {
+                    dense_global_ids.push(global_id);
+                    global_to_local.insert(global_id, 0);
+                }
+            }
+        }
+        if dense_global_ids.is_empty() {
+            return Ok(None);
+        }
+        dense_global_ids.sort_unstable();
+        for (local_idx, &gid) in dense_global_ids.iter().enumerate() {
+            global_to_local.insert(gid, local_idx as u32);
+        }
+
+        let mut merged_terms: FxHashMap<Arc<str>, Vec<DocPostingV3>> = FxHashMap::default();
+        let mut live_doc_seen = vec![false; dense_global_ids.len()];
+
+        for v in victims {
+            let seg = &v.info.segment;
+            let nterms = seg.primary_layout.nterms;
+            for tid in 0..nterms {
+                let term_s = MmapFtsSegment::term_str_at(&seg.primary, &seg.primary_layout, tid);
+                let (_, fb, bc) = seg.dict_entry_meta(tid);
+                let term_arc: Arc<str> = Arc::from(term_s);
+                let list = merged_terms.entry(term_arc).or_default();
+                for bi in 0..bc {
+                    let (_, entries) = seg.read_verified_block(fb + bi)?;
+                    for mut e in entries {
+                        let global_id = match &v.doc_ids {
+                            Some(map) => match map.get(e.doc_id as usize) {
+                                Some(&gid) => gid,
+                                None => continue,
+                            },
+                            None => v.info.base_doc_id + e.doc_id,
+                        };
+                        if let Some(&new_local) = global_to_local.get(&global_id) {
+                            e.doc_id = new_local;
+                            live_doc_seen[new_local as usize] = true;
+                            list.push(e);
+                        }
+                    }
+                }
+            }
+        }
+
+        let num_docs = dense_global_ids.len() as u32;
+        let live_docs = live_doc_seen.iter().filter(|&&b| b).count() as u32;
+        let mut pairs: Vec<(Arc<str>, Vec<DocPostingV3>)> = merged_terms
+            .into_iter()
+            .filter(|(_, docs)| !docs.is_empty())
+            .collect();
+        pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+
+        let mut sorted_terms = Vec::with_capacity(pairs.len());
+        let mut term_postings = Vec::with_capacity(pairs.len());
+        let mut term_lookup = FxHashMap::with_capacity_and_hasher(pairs.len(), Default::default());
+
+        for (tid, (term, mut docs)) in pairs.into_iter().enumerate() {
+            docs.sort_unstable_by_key(|d| d.doc_id);
+            docs.dedup_by_key(|d| d.doc_id);
+            let doc_freq = docs.len() as u32;
+            let mut global_max_impact = 0.0f32;
+            let mut blocks = Vec::with_capacity(docs.len().div_ceil(WAND_BLOCK_SIZE));
+            for chunk in docs.chunks(WAND_BLOCK_SIZE) {
+                let last_doc = chunk.last().unwrap().doc_id;
+                let mut max_imp = 0.0f32;
+                let mut max_raw_tf = 0u32;
+                for d in chunk {
+                    if d.default_norm_impact > max_imp {
+                        max_imp = d.default_norm_impact;
+                    }
+                    let raw_tf: u32 = d.field_tfs.iter().map(|&(_, c)| c as u32).sum();
+                    if raw_tf > max_raw_tf {
+                        max_raw_tf = raw_tf;
+                    }
+                }
+                if max_imp > global_max_impact {
+                    global_max_impact = max_imp;
+                }
+                blocks.push(WandBlockV3 {
+                    last_doc,
+                    max_default_impact: max_imp,
+                    max_raw_tf,
+                    min_doc_len: 1.0,
+                    entries: chunk.to_vec(),
+                });
+            }
+            term_lookup.insert(Arc::clone(&term), tid as u32);
+            sorted_terms.push(term);
+            term_postings.push(TermPostingsV3 {
+                doc_freq,
+                global_max_default_impact: global_max_impact,
+                blocks,
+            });
+        }
+
+        let trigrams = TrigramIndex::build(&sorted_terms);
+        let nfields = actual_fields.len();
+        let avg_field_lens: SmallVec<[f32; 4]> = smallvec::smallvec![1.0; nfields];
+        let engine = FtsEngineV3 {
+            fields: actual_fields,
+            num_docs,
+            live_docs: live_docs.max(if sorted_terms.is_empty() { 0 } else { 1 }),
+            doc_field_lens: Vec::new(),
+            avg_field_lens,
+            avg_default_weighted_dl: 1.0,
+            sorted_terms,
+            term_postings,
+            term_lookup,
+            trigrams,
+        };
+
+        let base = dense_global_ids[0];
+        let is_contiguous = dense_global_ids
+            .iter()
+            .enumerate()
+            .all(|(i, &gid)| gid == base + (i as u32));
+        let doc_ids_map = if is_contiguous {
+            None
+        } else {
+            Some(Arc::<[u32]>::from(dense_global_ids))
+        };
+        Ok(Some((engine, base, doc_ids_map)))
     }
 
     fn compact_tier(&self, level: u8) -> Result<usize, Error> {
@@ -2797,36 +3065,52 @@ impl LsmCore {
             return Ok(0);
         }
         victims.sort_unstable_by_key(|r| r.info.base_doc_id);
-        let base = victims[0].info.base_doc_id;
-        let mut rows = Vec::new();
-        let mut live = false;
-        for victim in &victims {
-            let offset = (victim.info.base_doc_id - base) as usize;
-            rows.resize_with(offset, Row::new);
-            for (i, row) in victim.rows.iter().enumerate() {
-                if deleted.contains(&(victim.info.base_doc_id + i as u32)) {
-                    rows.push(Row::new());
-                } else {
-                    rows.push(row.clone());
-                    live = true;
-                }
+        let replacement = match self.merge_victim_segments_dense(&victims, &deleted)? {
+            Some((engine, base, doc_ids)) => {
+                let mut info = self.write_and_open_engine_run(level.saturating_add(1), &engine)?;
+                info.base_doc_id = base;
+                Some(StoredRun { info, doc_ids })
             }
-        }
-        let replacement = if live {
-            let mut info = self.build_run(level.saturating_add(1), &rows)?;
-            info.base_doc_id = base;
-            Some(StoredRun {
-                info,
-                rows: rows.into(),
-            })
-        } else {
-            None
+            None => None,
         };
         let ids: FxHashSet<_> = victims.iter().map(|r| r.info.run_seq).collect();
+        let replacement_stem = replacement.as_ref().map(|r| r.info.seg_stem.clone());
         {
             let mut state = self.state.write().unwrap();
-            state.runs.retain(|r| !ids.contains(&r.info.run_seq));
-            state.runs.extend(replacement);
+            let mut next_state = (*state).clone();
+            next_state.runs.retain(|r| !ids.contains(&r.info.run_seq));
+            next_state.runs.extend(replacement);
+            // Purge tombstones whose global `doc_id` fell in one of the compacted victims AND was
+            // ALREADY known to the compactor (`deleted.contains(&gid)`). Any concurrent `mark_deleted`
+            // added while `merge_victim_segments_dense` ran is NOT in `deleted` and MUST remain in
+            // `tombstones` so queries continue filtering it out of `replacement`!
+            let mut purged_ids: FxHashSet<u32> = FxHashSet::default();
+            for v in &victims {
+                let n_local = v.info.segment.num_docs();
+                for local_id in 0..n_local {
+                    let gid = match &v.doc_ids {
+                        Some(map) => match map.get(local_id as usize) {
+                            Some(&g) => g,
+                            None => continue,
+                        },
+                        None => v.info.base_doc_id + local_id,
+                    };
+                    if deleted.contains(&gid) {
+                        purged_ids.insert(gid);
+                    }
+                }
+            }
+            if !purged_ids.is_empty() {
+                Arc::make_mut(&mut next_state.tombstones).retain(|id| !purged_ids.contains(id));
+            }
+            if let Err(err) = self.save_manifest(&next_state) {
+                drop(state);
+                if let Some(stem) = replacement_stem {
+                    self.remove_files(&stem);
+                }
+                return Err(err);
+            }
+            *state = next_state;
         }
         for victim in &victims {
             self.remove_files(&victim.info.seg_stem);
@@ -2854,7 +3138,7 @@ impl LsmCore {
 }
 
 impl LsmFtsIndex {
-    /// Create a fresh index in the supplied directory.
+    /// Open or recover an LSM-FTS index in the supplied directory.
     pub fn open(
         data_dir: impl AsRef<Path>,
         collection: impl Into<String>,
@@ -2864,13 +3148,44 @@ impl LsmFtsIndex {
         validate_fts_collection_name(&collection)?;
         let data_dir = data_dir.as_ref().to_path_buf();
         fs::create_dir_all(data_dir.join(FTS_DIR)).map_err(io_err)?;
+
+        let manifest_path = LsmCore::manifest_path(&data_dir, &collection);
+        let mut init_state = LsmState::default();
+        let mut init_seq = 1u64;
+        if manifest_path.exists() {
+            let raw = fs::read(&manifest_path).map_err(io_err)?;
+            let pm: PersistedLsmManifest = serde_json::from_slice(&raw).map_err(io_err)?;
+            init_state.next_doc_id = pm.next_doc_id;
+            init_seq = pm.next_seq.max(1);
+            let mut tombs = FxHashSet::default();
+            for t in pm.tombstones {
+                tombs.insert(t);
+            }
+            init_state.tombstones = Arc::new(tombs);
+            for pr in pm.runs {
+                let seg = MmapFtsSegment::open_redundant(&data_dir, &pr.seg_stem)?;
+                init_seq = init_seq.max(pr.run_seq.saturating_add(1));
+                init_state.runs.push(StoredRun {
+                    info: LsmFtsRun {
+                        level: pr.level,
+                        run_seq: pr.run_seq,
+                        base_doc_id: pr.base_doc_id,
+                        num_docs: pr.num_docs,
+                        seg_stem: pr.seg_stem,
+                        segment: Arc::new(seg),
+                    },
+                    doc_ids: pr.doc_ids.map(Arc::from),
+                });
+            }
+        }
+
         Ok(Self {
             core: Arc::new(LsmCore {
                 data_dir,
                 collection,
                 fields,
-                state: Default::default(),
-                next_seq: 1.into(),
+                state: std::sync::RwLock::new(init_state),
+                next_seq: init_seq.into(),
                 compact: Default::default(),
                 #[cfg(test)]
                 before_compacted_open: Default::default(),
@@ -2921,7 +3236,6 @@ impl LsmFtsIndex {
             return Ok((next, next));
         }
         let mut info = self.core.build_run(0, rows)?;
-        let rows = Arc::from(rows);
         let (base, end, maintain) = {
             let mut state = self.core.state.write().unwrap();
             let base = state.next_doc_id;
@@ -2930,8 +3244,18 @@ impl LsmFtsIndex {
                 return Err(io_err("LSM-FTS global doc_id space overflow"));
             };
             info.base_doc_id = base;
-            state.runs.push(StoredRun { info, rows });
+            state.runs.push(StoredRun {
+                info,
+                doc_ids: None,
+            });
             state.next_doc_id = end;
+            if let Err(err) = self.core.save_manifest(&state) {
+                if let Some(popped) = state.runs.pop() {
+                    self.core.remove_files(&popped.info.seg_stem);
+                }
+                state.next_doc_id = base;
+                return Err(err);
+            }
             (
                 base,
                 end,
@@ -2991,7 +3315,12 @@ impl LsmFtsIndex {
     }
 
     pub fn mark_deleted(&self, doc_id: u32) -> bool {
-        Arc::make_mut(&mut self.core.state.write().unwrap().tombstones).insert(doc_id)
+        let mut state = self.core.state.write().unwrap();
+        let inserted = Arc::make_mut(&mut state.tombstones).insert(doc_id);
+        if inserted {
+            let _ = self.core.save_manifest(&state);
+        }
+        inserted
     }
 
     /// Force compaction and return its outcome. Searches and flushes can use the same index meanwhile.
@@ -2999,10 +3328,137 @@ impl LsmFtsIndex {
         self.core.compact_tier(level)
     }
 
-    /// Execute ranked `BM25F` Block-Max WAND search across all active `mmap` runs, filtering
-    /// tombstoned `doc_id`s and merging global top-`k` hits.
+    /// Execute ranked `BM25F` Block-Max WAND search across all active `mmap` runs, aggregating
+    /// global corpus `N` and `df` across runs, filtering tombstoned `doc_id`s, and merging top-`k` hits.
     pub fn search_bm25f(&self, query: &str, k: usize) -> Result<Vec<FtsScoredHit>, Error> {
-        self.search_runs(query, k, MmapFtsSegment::search_bm25f_wand)
+        if k == 0 {
+            return Ok(Vec::new());
+        }
+        let (runs, deleted) = {
+            let state = self.core.state.read().unwrap();
+            let runs: Vec<_> = state
+                .runs
+                .iter()
+                .map(|r| {
+                    (
+                        r.info.base_doc_id,
+                        r.doc_ids.clone(),
+                        Arc::clone(&r.info.segment),
+                    )
+                })
+                .collect();
+            (runs, Arc::clone(&state.tombstones))
+        };
+        if runs.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Aggregate global `live_docs` and per-term `df` across runs so rare-in-L0 / common-in-L1 terms
+        // receive globally consistent BM25 IDF weights! Subtract only tombstones that actually match
+        // a document still physically present in one of `runs` (never double-subtracting purged or
+        // out-of-range tombstones).
+        let mut total_live_docs = 0u32;
+        let mut unpurged_tombstones_in_runs = 0u32;
+        for (base, doc_ids_map, seg) in &runs {
+            total_live_docs = total_live_docs.saturating_add(seg.live_docs());
+            if !deleted.is_empty() {
+                let n_local = seg.num_docs();
+                match doc_ids_map {
+                    Some(map) => {
+                        for &gid in map.iter() {
+                            if deleted.contains(&gid) {
+                                unpurged_tombstones_in_runs += 1;
+                            }
+                        }
+                    }
+                    None => {
+                        let end = base.saturating_add(n_local);
+                        for &tid in deleted.iter() {
+                            if tid >= *base && tid < end {
+                                unpurged_tombstones_in_runs += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        total_live_docs = total_live_docs
+            .saturating_sub(unpurged_tombstones_in_runs)
+            .max(1);
+
+        let mut scratch = String::new();
+        let lowered = lowercased(query, &mut scratch);
+        let mut global_dfs: FxHashMap<String, u32> = FxHashMap::default();
+        for_each_word(lowered, |tok| {
+            if let Some(prefix) = tok.strip_suffix('*') {
+                if !prefix.is_empty() {
+                    for (_, _, seg) in &runs {
+                        let mut lo = 0u32;
+                        let mut hi = seg.primary_layout.nterms;
+                        while lo < hi {
+                            let mid = lo + (hi - lo) / 2;
+                            if MmapFtsSegment::term_str_at(&seg.primary, &seg.primary_layout, mid)
+                                < prefix
+                            {
+                                lo = mid + 1;
+                            } else {
+                                hi = mid;
+                            }
+                        }
+                        let mut taken = 0usize;
+                        while lo < seg.primary_layout.nterms && taken < 64 {
+                            let s =
+                                MmapFtsSegment::term_str_at(&seg.primary, &seg.primary_layout, lo);
+                            if !s.starts_with(prefix) {
+                                break;
+                            }
+                            let (df, _, _) = seg.dict_entry_meta(lo);
+                            *global_dfs.entry(s.to_string()).or_insert(0) += df;
+                            lo += 1;
+                            taken += 1;
+                        }
+                    }
+                }
+            } else if !global_dfs.contains_key(tok) {
+                let mut sum_df = 0u32;
+                for (_, _, seg) in &runs {
+                    if let Some((df, _, _)) = seg.lookup_term(tok) {
+                        sum_df = sum_df.saturating_add(df);
+                    }
+                }
+                if sum_df > 0 {
+                    global_dfs.insert(tok.to_string(), sum_df);
+                }
+            }
+        });
+
+        let per_run_k = k.saturating_add(deleted.len()).max(32);
+        let mut heap: BinaryHeap<MinHeapHit> = BinaryHeap::with_capacity(k + 1);
+        let mut seen: FxHashSet<u32> = FxHashSet::default();
+
+        for (base, doc_ids_opt, segment) in runs.into_iter().rev() {
+            let hits = segment.search_bm25f_wand_global(
+                query,
+                per_run_k,
+                Some((total_live_docs, &global_dfs)),
+            )?;
+            for h in hits {
+                let global_doc = match &doc_ids_opt {
+                    Some(map) => match map.get(h.doc_id as usize) {
+                        Some(&gid) => gid,
+                        None => continue,
+                    },
+                    None => base + h.doc_id,
+                };
+                if deleted.contains(&global_doc) {
+                    continue;
+                }
+                if seen.insert(global_doc) {
+                    push_top_k(&mut heap, k, global_doc, h.score);
+                }
+            }
+        }
+        Ok(drain_sorted_hits(heap))
     }
 
     /// Execute exact positional phrase search (`"..."`) across all active `mmap` runs.
@@ -3024,7 +3480,13 @@ impl LsmFtsIndex {
             let runs: Vec<_> = state
                 .runs
                 .iter()
-                .map(|r| (r.info.base_doc_id, Arc::clone(&r.info.segment)))
+                .map(|r| {
+                    (
+                        r.info.base_doc_id,
+                        r.doc_ids.clone(),
+                        Arc::clone(&r.info.segment),
+                    )
+                })
                 .collect();
             (runs, Arc::clone(&state.tombstones))
         };
@@ -3032,10 +3494,16 @@ impl LsmFtsIndex {
         let mut heap: BinaryHeap<MinHeapHit> = BinaryHeap::with_capacity(k + 1);
         let mut seen: FxHashSet<u32> = FxHashSet::default();
 
-        for (base, segment) in runs.into_iter().rev() {
+        for (base, doc_ids_opt, segment) in runs.into_iter().rev() {
             let hits = search(&segment, query, per_run_k)?;
             for h in hits {
-                let global_doc = base + h.doc_id;
+                let global_doc = match &doc_ids_opt {
+                    Some(map) => match map.get(h.doc_id as usize) {
+                        Some(&gid) => gid,
+                        None => continue,
+                    },
+                    None => base + h.doc_id,
+                };
                 if deleted.contains(&global_doc) {
                     continue;
                 }

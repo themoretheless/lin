@@ -179,7 +179,23 @@ impl LinMcpServer {
     }
 
     fn validate_mcp_file_path(&self, db: &Db, raw_path: &str) -> Result<PathBuf, String> {
-        let policy = db.capability_policy().cloned().unwrap_or_default();
+        let mut policy = db.capability_policy().cloned().unwrap_or_default();
+        if policy.allowed_import_root.is_none() {
+            let Some(ref dir) = self.data_dir else {
+                return Err(
+                    "file path operations require a durable `--data` directory or explicit `CapabilityPolicy::allowed_import_root`"
+                        .to_owned(),
+                );
+            };
+            let sandbox_root = dir
+                .parent()
+                .filter(|p| {
+                    !p.as_os_str().is_empty() && *p != Path::new("/") && *p != Path::new(".")
+                })
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| dir.clone());
+            policy.allowed_import_root = Some(sandbox_root);
+        }
         policy
             .validate_sandboxed_path(Path::new(raw_path))
             .map_err(format_lin_err)
@@ -801,59 +817,115 @@ impl LinMcpServer {
         let limit = opt_usize(args, "limit", 200, 1, 5000)?;
 
         self.with_db(|db| {
+            let (base_rel, is_rev, from_col, to_col) = if let Some(r) = rel_filter {
+                match db.catalog.rel(r) {
+                    Some(def) => {
+                        let fc = def
+                            .from_col
+                            .as_deref()
+                            .filter(|&c| c != "any")
+                            .unwrap_or("docs")
+                            .to_owned();
+                        let tc = def
+                            .to_col
+                            .as_deref()
+                            .filter(|&c| c != "any")
+                            .unwrap_or("docs")
+                            .to_owned();
+                        match def.reverse_of.as_deref() {
+                            Some(of) => (Some(of.to_owned()), true, fc, tc),
+                            None => (Some(r.to_owned()), false, fc, tc),
+                        }
+                    }
+                    None => (Some(r.to_owned()), false, "docs".to_owned(), "docs".to_owned()),
+                }
+            } else {
+                (None, false, "docs".to_owned(), "docs".to_owned())
+            };
+            db.require_read_col(&from_col).map_err(format_lin_err)?;
+            if to_col != from_col {
+                db.require_read_col(&to_col).map_err(format_lin_err)?;
+            }
+            let rls_now = crate::store::now_ms();
+            let check_edge = |edge: &crate::store::Edge| -> Option<Value> {
+                if let Some(ref want_rel) = base_rel
+                    && edge.rel != *want_rel
+                {
+                    return None;
+                }
+                let (eff_from, eff_to, eff_rel) = if is_rev {
+                    (
+                        edge.to.as_str(),
+                        edge.from.as_str(),
+                        rel_filter.unwrap_or(edge.rel.as_str()),
+                    )
+                } else {
+                    (edge.from.as_str(), edge.to.as_str(), edge.rel.as_str())
+                };
+                if let Some(f) = from_filter
+                    && eff_from != f
+                {
+                    return None;
+                }
+                if let Some(t) = to_filter
+                    && eff_to != t
+                {
+                    return None;
+                }
+                let (e_from_col, e_to_col) = if rel_filter.is_some() {
+                    (from_col.as_str(), to_col.as_str())
+                } else if let Some(def) = db.catalog.rel(eff_rel) {
+                    (
+                        def.from_col
+                            .as_deref()
+                            .filter(|&c| c != "any")
+                            .unwrap_or("docs"),
+                        def.to_col
+                            .as_deref()
+                            .filter(|&c| c != "any")
+                            .unwrap_or("docs"),
+                    )
+                } else {
+                    ("docs", "docs")
+                };
+                if db.require_read_col(e_from_col).is_err()
+                    || db.require_read_col(e_to_col).is_err()
+                {
+                    return None;
+                }
+                if (db.has_active_graph_rls(e_from_col)
+                    && !db.vertex_passes_rls(e_from_col, eff_from, rls_now))
+                    || (db.has_active_graph_rls(e_to_col)
+                        && !db.vertex_passes_rls(e_to_col, eff_to, rls_now))
+                {
+                    return None;
+                }
+                Some(json!({
+                    "from": eff_from,
+                    "rel": eff_rel,
+                    "to": eff_to,
+                }))
+            };
+
             let total_edges = db.store.total_edge_count();
             let mut matched = Vec::new();
             for edge in db.store.edges.iter() {
-                if let Some(r) = rel_filter
-                    && edge.rel != r
-                {
-                    continue;
-                }
-                if let Some(f) = from_filter
-                    && edge.from != f
-                {
-                    continue;
-                }
-                if let Some(t) = to_filter
-                    && edge.to != t
-                {
-                    continue;
-                }
-                matched.push(json!({
-                    "from": edge.from,
-                    "rel": edge.rel,
-                    "to": edge.to,
-                }));
-                if matched.len() >= limit {
-                    break;
+                if let Some(v) = check_edge(edge) {
+                    matched.push(v);
+                    if matched.len() >= limit {
+                        break;
+                    }
                 }
             }
             if matched.len() < limit
                 && let Some(ref cg) = db.store.cold_graph
             {
                 for edge in cg.materialize_edges() {
-                    if let Some(r) = rel_filter
-                        && edge.rel != r
-                    {
-                        continue;
-                    }
-                    if let Some(f) = from_filter
-                        && edge.from != f
-                    {
-                        continue;
-                    }
-                    if let Some(t) = to_filter
-                        && edge.to != t
-                    {
-                        continue;
-                    }
-                    matched.push(json!({
-                        "from": edge.from,
-                        "rel": edge.rel,
-                        "to": edge.to,
-                    }));
-                    if matched.len() >= limit {
-                        break;
+                    if let Some(v) = check_edge(&edge) {
+                        matched.push(v);
+                        if matched.len() >= limit {
+                            break;
+                        }
                     }
                 }
             }
@@ -1557,6 +1629,11 @@ impl LinMcpServer {
         let action = req_str(args, "action")?;
         match action {
             "verify_chain" => self.with_db(|db| {
+                if let Some(policy) = db.capability_policy() {
+                    policy
+                        .check_stmt_allowed("query", Some("docs"))
+                        .map_err(format_lin_err)?;
+                }
                 let rep = db.verify_wal_chain().map_err(format_lin_err)?;
                 serde_json::to_value(rep).map_err(|e| e.to_string())
             }),
@@ -1570,8 +1647,33 @@ impl LinMcpServer {
                     .ok_or_else(|| "`query_at_gen` requires integer `target_gen`".to_owned())?;
                 let query = req_str(args, "query")?;
                 let limit = opt_usize(args, "limit", 200, 1, 5000)?;
-                let base_policy = self.with_db(|db| Ok(db.capability_policy().cloned()))?;
+                let (base_policy, active_filters) = self.with_db(|db| {
+                    let filters: Vec<(String, crate::ast::Pred, Option<String>)> = db
+                        .catalog
+                        .collections
+                        .iter()
+                        .filter_map(|(cname, col)| {
+                            col.filter
+                                .as_ref()
+                                .map(|f| (cname.clone(), f.clone(), col.filter_src.clone()))
+                        })
+                        .collect();
+                    Ok((db.capability_policy().cloned(), filters))
+                })?;
                 let mut hist_db = Db::open_at_gen(&dir, target_gen).map_err(format_lin_err)?;
+                // Propagate live RLS filters from the active catalog unless the caller holds
+                // explicit `allow_bypass_rls`, preventing time-travel bypass of newer RLS policies!
+                let can_bypass_rls = base_policy
+                    .as_ref()
+                    .is_some_and(|p| p.allow_bypass_rls);
+                if !can_bypass_rls {
+                    for (cname, pred, src) in active_filters {
+                        if let Some(col) = hist_db.catalog.collections.get_mut(&cname) {
+                            col.filter = Some(pred);
+                            col.filter_src = src;
+                        }
+                    }
+                }
                 hist_db.set_capability_policy(base_policy);
                 let rdb = hist_db.reader();
                 let prep = rdb.prepare(query).map_err(format_lin_err)?;
@@ -1595,7 +1697,34 @@ impl LinMcpServer {
                     .and_then(Value::as_u64)
                     .ok_or_else(|| "`clone_at_gen` requires integer `target_gen`".to_owned())?;
                 let dst_raw = req_str(args, "dst_dir")?;
-                let safe_dst = self.with_db(|db| self.validate_mcp_file_path(db, dst_raw))?;
+                let safe_dst = self.with_db(|db| {
+                    if let Some(policy) = db.capability_policy() {
+                        policy
+                            .check_stmt_allowed("backup", None)
+                            .map_err(format_lin_err)?;
+                        if !policy.per_collection.is_empty() {
+                            return Err(
+                                "permission denied: `clone_at_gen` forbidden under scoped per-collection policy"
+                                    .to_owned(),
+                            );
+                        }
+                    }
+                    let has_active_rls = db
+                        .catalog
+                        .collections
+                        .values()
+                        .any(|c| c.filter.is_some());
+                    let can_bypass_rls = db
+                        .capability_policy()
+                        .is_some_and(|p| p.allow_bypass_rls);
+                    if has_active_rls && !can_bypass_rls {
+                        return Err(
+                            "permission denied: `clone_at_gen` forbidden while Row-Level Security filters are active"
+                                .to_owned(),
+                        );
+                    }
+                    self.validate_mcp_file_path(db, dst_raw)
+                })?;
                 let mut cloned =
                     Db::clone_at_gen(&dir, &safe_dst, target_gen).map_err(format_lin_err)?;
                 let cloned_gen = cloned.r#gen();

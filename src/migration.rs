@@ -39,6 +39,9 @@ pub struct RelationIntrospection {
     pub name: String,
     pub stub: bool,
     pub reverse_of: Option<String>,
+    pub from_col: Option<String>,
+    pub to_col: Option<String>,
+    pub fields: BTreeMap<String, Type>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,12 +121,20 @@ pub fn inspect_catalog(cat: &Catalog) -> CatalogIntrospection {
 
     let mut relations = BTreeMap::new();
     for (rname, rel) in &cat.rels {
+        let rfields = rel
+            .fields
+            .iter()
+            .map(|(fk, finfo)| (fk.clone(), finfo.ty))
+            .collect();
         relations.insert(
             rname.clone(),
             RelationIntrospection {
                 name: rname.clone(),
                 stub: rel.stub,
                 reverse_of: rel.reverse_of.clone(),
+                from_col: rel.from_col.clone(),
+                to_col: rel.to_col.clone(),
+                fields: rfields,
             },
         );
     }
@@ -358,7 +369,11 @@ pub fn diff_catalogs(from: &Catalog, to: &Catalog) -> SchemaDiffReport {
                 affected_relations.insert(rname.clone());
             }
             Some(to_rel)
-                if from_rel.stub != to_rel.stub || from_rel.reverse_of != to_rel.reverse_of =>
+                if from_rel.stub != to_rel.stub
+                    || from_rel.reverse_of != to_rel.reverse_of
+                    || from_rel.from_col != to_rel.from_col
+                    || from_rel.to_col != to_rel.to_col
+                    || from_rel.fields != to_rel.fields =>
             {
                 changes.push((
                     SchemaChangeKind::RemoveRelation,
@@ -989,6 +1004,20 @@ pub fn dry_run_migration(db: &Db, plan: &[MigrationPlan]) -> Result<MigrationDry
                         g.collection = to.clone();
                     }
                 }
+                for rel in staged_cat.rels.values_mut() {
+                    let mut touched = false;
+                    if rel.from_col.as_deref() == Some(from.as_str()) {
+                        rel.from_col = Some(to.clone());
+                        touched = true;
+                    }
+                    if rel.to_col.as_deref() == Some(from.as_str()) {
+                        rel.to_col = Some(to.clone());
+                        touched = true;
+                    }
+                    if touched {
+                        updated_relations.insert(rel.name.clone());
+                    }
+                }
                 rename_collection_in_constraints(&mut staged_cat.constraints, from, to);
                 if let Some(rows) = staged_rows.remove(from) {
                     affected_rows += rows.len();
@@ -1274,6 +1303,40 @@ fn sync_store_extras_from_catalog(db: &mut Db) {
     for (cname, col) in &db.catalog.collections {
         if let Some(ref fsrc) = col.filter_src {
             db.store.extra_filters.insert(cname.clone(), fsrc.clone());
+        }
+    }
+
+    db.store.extra_rels.clear();
+    for (rname, rel) in &db.catalog.rels {
+        let is_same_builtin = base.rels.get(rname).is_some_and(|b| {
+            b.stub == rel.stub
+                && b.reverse_of == rel.reverse_of
+                && b.from_col == rel.from_col
+                && b.to_col == rel.to_col
+                && b.fields == rel.fields
+        });
+        if !is_same_builtin {
+            let fields = rel
+                .fields
+                .iter()
+                .map(|(fk, finfo)| {
+                    (
+                        fk.clone(),
+                        crate::catalog::field_info_to_snap_str(finfo, &db.catalog.embed_id),
+                    )
+                })
+                .collect();
+            db.store.extra_rels.insert(
+                rname.clone(),
+                crate::persist::RelSnap {
+                    name: rname.clone(),
+                    stub: rel.stub,
+                    reverse_of: rel.reverse_of.clone(),
+                    from_col: rel.from_col.clone(),
+                    to_col: rel.to_col.clone(),
+                    fields,
+                },
+            );
         }
     }
 }
@@ -1601,6 +1664,14 @@ pub fn apply_migration(
                     for g in &mut db.catalog.guards {
                         if &g.collection == from {
                             g.collection = to.clone();
+                        }
+                    }
+                    for rel in db.catalog.rels.values_mut() {
+                        if rel.from_col.as_deref() == Some(from.as_str()) {
+                            rel.from_col = Some(to.clone());
+                        }
+                        if rel.to_col.as_deref() == Some(from.as_str()) {
+                            rel.to_col = Some(to.clone());
                         }
                     }
                     rename_collection_in_constraints(&mut db.catalog.constraints, from, to);

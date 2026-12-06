@@ -399,12 +399,15 @@ impl Db {
             .ok_or_else(|| Error::runtime("corrupt or unsupported bootstrap snapshot payload"))?;
         let new_gen = snap.r#gen;
         let has_cold = !cold_manifest_json.is_empty();
-        let persist_info = self.persist.as_ref().map(|p| (p.dir.clone(), p.sync));
+        let persist_info = self
+            .persist
+            .as_ref()
+            .map(|p| (p.dir.clone(), p.sync, p.encryption.clone()));
         let quotas = self.quotas;
         let capability_policy = self.capability_policy.clone();
         let embedder = self.embedder.clone();
 
-        if let Some((dir, sync)) = persist_info {
+        if let Some((dir, sync, enc)) = persist_info {
             let staging_dir = if has_cold {
                 let _: crate::disk::DiskManifest = serde_json::from_slice(cold_manifest_json)
                     .map_err(|e| Error::corrupt(format!("corrupt bootstrap cold manifest: {e}")))?;
@@ -464,7 +467,9 @@ impl Db {
                 .map_err(crate::persist::io_err)?;
                 let _ = std::fs::remove_dir_all(&stg);
             }
-            crate::persist::write_snapshot(&dir, &snap)?;
+            crate::persist::with_wal_encryption_scope(enc.as_ref(), || {
+                crate::persist::write_snapshot(&dir, &snap)
+            })?;
             crate::persist::write_head(
                 &dir,
                 &crate::persist::Head {
@@ -475,13 +480,14 @@ impl Db {
             )?;
             std::fs::write(dir.join(crate::persist::LOG_NAME), [])
                 .map_err(crate::persist::io_err)?;
-            let mut reopened = Self::open_follower_with(
-                &dir,
-                crate::exec::OpenOpts {
-                    sync,
-                    cold: has_cold,
-                },
-            )?;
+            let mut open_cfg = crate::exec::OpenConfig::from(crate::exec::OpenOpts {
+                sync,
+                cold: has_cold,
+            });
+            if let Some(enc_cfg) = enc {
+                open_cfg = open_cfg.with_wal_encryption(enc_cfg);
+            }
+            let mut reopened = Self::open_follower_with(&dir, open_cfg)?;
             reopened.quotas = quotas;
             reopened.capability_policy = capability_policy;
             reopened.embedder = embedder;

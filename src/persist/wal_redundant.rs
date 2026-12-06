@@ -479,6 +479,11 @@ pub fn check_raw_wal_frame(frame: &[u8]) -> Result<(u32, u32), Error> {
 
 /// Audit the hash chain, monotonic LSNs, and dual checksums across an entire WAL file.
 pub fn verify_wal_chain(dir: &Path) -> Result<WalChainAuditReport, Error> {
+    let dir_enc = super::wal_crypto::lookup_dir_wal_encryption(dir);
+    super::wal_crypto::with_wal_encryption_scope(dir_enc.as_ref(), || verify_wal_chain_inner(dir))
+}
+
+fn verify_wal_chain_inner(dir: &Path) -> Result<WalChainAuditReport, Error> {
     let lp = log_path(dir);
     let bytes = match fs::read(&lp) {
         Ok(b) => b,

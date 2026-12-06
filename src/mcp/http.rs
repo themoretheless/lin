@@ -860,16 +860,14 @@ fn handle_post<H: McpHandler + 'static>(
             self.0.sse_connections.fetch_sub(1, Ordering::Relaxed);
         }
     }
-    // Only an SSE-capable request can turn into a stream; a plain JSON-RPC POST must not
-    // consume the SSE budget (16 concurrent tool calls otherwise starve the 17th).
+    let has_progress = obj
+        .get("params")
+        .and_then(|p| p.get("_meta"))
+        .and_then(|m| m.get("progressToken"))
+        .is_some();
     let mut _sse_guard: Option<SseCountGuard<'_, H>> = None;
-    if accepts_sse {
-        if state.sse_connections.load(Ordering::Relaxed) >= MAX_SSE_CONNECTIONS
-            || session
-                .subscribers
-                .lock()
-                .is_ok_and(|s| s.len() >= MAX_SSE_PER_SESSION)
-        {
+    if accepts_sse && (prefers_sse || has_progress) {
+        if state.sse_connections.load(Ordering::Relaxed) >= MAX_SSE_CONNECTIONS {
             let _ = write_simple_response(
                 stream,
                 "503 Service Unavailable",
@@ -918,16 +916,9 @@ fn handle_post_batch<H: McpHandler + 'static>(
             self.0.sse_connections.fetch_sub(1, Ordering::Relaxed);
         }
     }
-    // Only an SSE-capable request can turn into a stream; a plain JSON-RPC POST must not
-    // consume the SSE budget (16 concurrent tool calls otherwise starve the 17th).
     let mut _sse_guard: Option<SseCountGuard<'_, H>> = None;
-    if accepts_sse {
-        if state.sse_connections.load(Ordering::Relaxed) >= MAX_SSE_CONNECTIONS
-            || session
-                .subscribers
-                .lock()
-                .is_ok_and(|s| s.len() >= MAX_SSE_PER_SESSION)
-        {
+    if accepts_sse && prefers_sse {
+        if state.sse_connections.load(Ordering::Relaxed) >= MAX_SSE_CONNECTIONS {
             let _ = write_simple_response(
                 stream,
                 "503 Service Unavailable",

@@ -542,10 +542,14 @@ pub fn schema_to_opencli_options(schema: &Value) -> Vec<OpenCliOption> {
         .map(|a| a.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
 
+    // Map iteration order depends on serde_json's `preserve_order` feature.
+    let mut names: Vec<&str> = props.keys().map(String::as_str).collect();
+    names.sort_unstable();
     let mut out = Vec::with_capacity(props.len());
-    for (prop_name, prop_schema) in props {
+    for prop_name in names {
+        let prop_schema = &props[prop_name];
         let flag = prop_name.replace('_', "-");
-        let is_req = required.contains(&prop_name.as_str());
+        let is_req = required.contains(&prop_name);
         let accepted_types = extract_accepted_types(prop_schema);
         let is_bool = accepted_types.len() == 1 && accepted_types[0] == "boolean";
         let choices = extract_choices(prop_schema);
@@ -723,14 +727,22 @@ const CLI_BOOL_FLAGS: &[&str] = &[
     "linql",
     "schemas",
     "read-only",
+    "read-only-only",
     "empty",
     "codemode",
     "code-mode",
+    "no-codemode",
     "clear",
     "returning",
     "explain",
     "reverse",
     "dry-run",
+    "forward-attachments",
+    "include-schemas",
+    "include-typescript",
+    "include-linql-guide",
+    "stop-on-error",
+    "include-trace",
 ];
 
 #[derive(Clone, Debug, Default)]
@@ -887,7 +899,35 @@ pub fn expand_value_token(raw: &str) -> Result<Value, String> {
     Ok(Value::String(raw.to_owned()))
 }
 
+fn expand_value_token_for_schema(raw: &str, schema_prop: Option<&Value>) -> Result<Value, String> {
+    if raw.starts_with("@json:") || raw.starts_with("@base64:") || (raw.starts_with('@') && raw.len() > 1) {
+        return expand_value_token(raw);
+    }
+    if let Some(prop) = schema_prop
+        && prop.get("type").and_then(Value::as_str) == Some("string")
+    {
+        return Ok(Value::String(raw.to_owned()));
+    }
+    expand_value_token(raw)
+}
+
+fn schema_prop_at_path<'a>(schema: &'a Value, path: &[&str]) -> Option<&'a Value> {
+    let mut cur = schema;
+    for seg in path {
+        cur = cur.get("properties")?.get(*seg)?;
+    }
+    Some(cur)
+}
+
 pub fn apply_dot_set(root: &mut Map<String, Value>, expr: &str) -> Result<(), String> {
+    apply_dot_set_typed(root, expr, None)
+}
+
+fn apply_dot_set_typed(
+    root: &mut Map<String, Value>,
+    expr: &str,
+    input_schema: Option<&Value>,
+) -> Result<(), String> {
     let (raw_key, raw_val) = expr
         .split_once('=')
         .ok_or_else(|| format!("`--set` expects `path=value`, got `{expr}`"))?;
@@ -899,7 +939,8 @@ pub fn apply_dot_set(root: &mut Map<String, Value>, expr: &str) -> Result<(), St
     if path.is_empty() {
         return Err(format!("empty key path in `--set {expr}`"));
     }
-    let val = expand_value_token(raw_val)?;
+    let prop_schema = input_schema.and_then(|s| schema_prop_at_path(s, &path));
+    let val = expand_value_token_for_schema(raw_val, prop_schema)?;
     insert_at_path(root, &path, val)
 }
 
@@ -1100,16 +1141,19 @@ fn run_call_cmd(flags: &ParsedFlags, base_opts: LinMcpOptions) -> Result<Value, 
     let server = open_cli_server(flags, base_opts)?;
     let normalized = raw_name.replace('-', "_");
     let prefixed = format!("lin_{normalized}");
-    let tool_name = server
+    let tool_def = server
         .list_tools()
         .into_iter()
-        .find(|t| t.name == *raw_name || t.name == normalized || t.name == prefixed)
-        .map(|t| t.name)
+        .find(|t| t.name == *raw_name || t.name == normalized || t.name == prefixed);
+    let tool_name = tool_def
+        .as_ref()
+        .map(|t| t.name.clone())
         .unwrap_or_else(|| raw_name.clone());
+    let tool_schema = tool_def.as_ref().map(|t| &t.input_schema);
 
     let mut args_map = build_base_args(flags)?;
     for expr in flags.all_opts(&["set", "s"]) {
-        apply_dot_set(&mut args_map, expr)?;
+        apply_dot_set_typed(&mut args_map, expr, tool_schema)?;
     }
     let ctx = RequestContext::standalone();
     let call_res = server.call_tool(&ctx, &tool_name, Value::Object(args_map));
@@ -1138,7 +1182,7 @@ fn run_rpc_cmd(
         let normalized = short_or_full.replace('-', "_");
         let prefixed = format!("lin_{normalized}");
         let domain_prefixed = format!("lin_{domain}_{normalized}");
-        let tool_name = server
+        let tool_def = server
             .list_tools()
             .into_iter()
             .find(|t| {
@@ -1148,8 +1192,8 @@ fn run_rpc_cmd(
                         || t.name == prefixed
                         || t.name == domain_prefixed)
             })
-            .map(|t| t.name)
             .ok_or_else(|| format!("unknown RPC tool `{short_or_full}` in domain `{domain}`"))?;
+        let tool_name = tool_def.name.clone();
 
         let mut args_map = Map::new();
         for (k, vals) in &flags.options {
@@ -1157,7 +1201,13 @@ fn run_rpc_cmd(
                 continue;
             }
             if let Some(last) = vals.last() {
-                args_map.insert(k.replace('-', "_"), expand_value_token(last)?);
+                let key_name = k.replace('-', "_");
+                let prop_schema =
+                    schema_prop_at_path(&tool_def.input_schema, &[key_name.as_str()]);
+                args_map.insert(
+                    key_name,
+                    expand_value_token_for_schema(last, prop_schema)?,
+                );
             }
         }
         for (k, v) in &flags.switches {

@@ -455,30 +455,89 @@ impl CapabilityPolicy {
 
     /// Enforce capability checks across a parsed statement program (`A-04`).
     pub fn check_stmts_allowed(&self, stmts: &[crate::ast::Stmt]) -> Result<(), Error> {
+        self.check_stmts_allowed_with_optional_catalog(stmts, None)
+    }
+
+    pub(crate) fn check_stmts_allowed_with_catalog(
+        &self,
+        stmts: &[crate::ast::Stmt],
+        catalog: &crate::catalog::Catalog,
+    ) -> Result<(), Error> {
+        self.check_stmts_allowed_with_optional_catalog(stmts, Some(catalog))
+    }
+
+    fn check_stmts_allowed_with_optional_catalog(
+        &self,
+        stmts: &[crate::ast::Stmt],
+        catalog: Option<&crate::catalog::Catalog>,
+    ) -> Result<(), Error> {
         for stmt in stmts {
-            self.check_ast_stmt_allowed(stmt)?;
+            self.check_ast_stmt_allowed(stmt, catalog)?;
         }
         Ok(())
     }
 
-    fn check_ast_stmt_allowed(&self, stmt: &crate::ast::Stmt) -> Result<(), Error> {
+    fn check_relation_allowed(
+        &self,
+        stmt_kind: &str,
+        rel: &str,
+        catalog: Option<&crate::catalog::Catalog>,
+    ) -> Result<(), Error> {
+        let Some(catalog) = catalog else {
+            return self.check_stmt_allowed(stmt_kind, Some("docs"));
+        };
+        let rel_def = catalog
+            .rel(rel)
+            .and_then(|r| r.reverse_of.as_deref())
+            .and_then(|base| catalog.rel(base))
+            .or_else(|| catalog.rel(rel));
+        let from_col = rel_def
+            .and_then(|r| r.from_col.as_deref())
+            .filter(|&c| c != "any")
+            .unwrap_or("docs");
+        let to_col = rel_def
+            .and_then(|r| r.to_col.as_deref())
+            .filter(|&c| c != "any")
+            .unwrap_or("docs");
+        self.check_stmt_allowed(stmt_kind, Some(from_col))?;
+        if to_col != from_col {
+            self.check_stmt_allowed(stmt_kind, Some(to_col))?;
+        }
+        Ok(())
+    }
+
+    fn check_ast_stmt_allowed(
+        &self,
+        stmt: &crate::ast::Stmt,
+        catalog: Option<&crate::catalog::Catalog>,
+    ) -> Result<(), Error> {
         use crate::ast::{Decl, Stmt};
         match stmt {
-            Stmt::Query(q) => self.check_query_allowed(q),
-            Stmt::Let { query, .. } | Stmt::IdbSlice { query } => self.check_query_allowed(query),
+            Stmt::Query(q) => self.check_query_allowed(q, catalog),
+            Stmt::Let { query, .. } | Stmt::IdbSlice { query } => {
+                self.check_query_allowed(query, catalog)
+            }
             Stmt::Insert { collection, .. } | Stmt::InsertRows { collection, .. } => {
                 self.check_stmt_allowed("insert", Some(collection.as_str()))
             }
             Stmt::AppendFacts { .. } => self.check_stmt_allowed("insert", Some("facts")),
-            Stmt::AppendEdges { .. } => self.check_stmt_allowed("insert", None),
+            Stmt::AppendEdges { edges } => {
+                if edges.is_empty() {
+                    self.check_stmt_allowed("insert", Some("docs"))?;
+                }
+                for edge in edges {
+                    self.check_relation_allowed("insert", &edge.rel, catalog)?;
+                }
+                Ok(())
+            }
             Stmt::Update { collection, .. } => {
                 self.check_stmt_allowed("update", Some(collection.as_str()))
             }
             Stmt::Delete { collection, .. } => {
                 self.check_stmt_allowed("delete", Some(collection.as_str()))
             }
-            Stmt::DeleteEdge { .. } => self.check_stmt_allowed("delete", None),
-            Stmt::UpdateEdge { .. } => self.check_stmt_allowed("update", None),
+            Stmt::DeleteEdge { rel, .. } => self.check_relation_allowed("delete", rel, catalog),
+            Stmt::UpdateEdge { rel, .. } => self.check_relation_allowed("update", rel, catalog),
             Stmt::Reembed { collection, .. } => {
                 self.check_stmt_allowed("ddl", Some(collection.as_str()))
             }
@@ -511,7 +570,11 @@ impl CapabilityPolicy {
         }
     }
 
-    fn check_query_allowed(&self, q: &crate::ast::Query) -> Result<(), Error> {
+    fn check_query_allowed(
+        &self,
+        q: &crate::ast::Query,
+        catalog: Option<&crate::catalog::Catalog>,
+    ) -> Result<(), Error> {
         use crate::ast::{Source, Step};
         let src_col = match &q.source {
             Source::Collection(c) => Some(c.as_str()),
@@ -534,16 +597,48 @@ impl CapabilityPolicy {
                 Step::Join { collection, .. } => {
                     self.check_stmt_allowed("query", Some(collection.as_str()))?;
                 }
-                Step::Hop { .. }
-                | Step::Match { .. }
-                | Step::Graph { .. }
-                | Step::ShortestPath { .. }
-                | Step::GraphAlgo(_)
-                | Step::GraphRag { .. } => {
-                    self.check_stmt_allowed("query", Some("docs"))?;
+                Step::Hop { rel, .. }
+                | Step::Graph { rel, .. }
+                | Step::ShortestPath { rel, .. } => {
+                    self.check_relation_allowed("query", rel, catalog)?;
+                }
+                Step::Match { hops, .. } => {
+                    for hop in hops {
+                        for rel in hop.effective_rels() {
+                            self.check_relation_allowed("query", rel, catalog)?;
+                        }
+                    }
+                }
+                Step::GraphAlgo(op) => match op {
+                    crate::ast::GraphAlgoOp::PageRank { rel, .. } => {
+                        self.check_relation_allowed("query", rel, catalog)?;
+                    }
+                    crate::ast::GraphAlgoOp::ConnectedComponents { rel } => {
+                        if let Some(rel) = rel {
+                            self.check_relation_allowed("query", rel, catalog)?;
+                        } else {
+                            self.check_stmt_allowed("query", Some("docs"))?;
+                        }
+                    }
+                    crate::ast::GraphAlgoOp::WcojTriangles {
+                        rel_ab,
+                        rel_bc,
+                        rel_ac,
+                    } => {
+                        for rel in [rel_ab, rel_bc, rel_ac] {
+                            self.check_relation_allowed("query", rel, catalog)?;
+                        }
+                    }
+                },
+                Step::GraphRag { rel, .. } => {
+                    self.check_relation_allowed(
+                        "query",
+                        rel.as_deref().unwrap_or("wikilink"),
+                        catalog,
+                    )?;
                 }
                 Step::Union(rhs) => {
-                    self.check_query_allowed(rhs)?;
+                    self.check_query_allowed(rhs, catalog)?;
                 }
                 _ => {}
             }

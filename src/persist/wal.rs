@@ -832,6 +832,19 @@ pub(super) fn write_in_place_frame_buf(
     sync: SyncMode,
     log_bytes: &mut u64,
 ) -> Result<(), Error> {
+    if let Some(cfg) = super::wal_crypto::current_tls_wal_encryption()
+        && let Some(sealed) = super::wal_crypto::seal_wal_frame_slice_if_needed(&cfg, framed)?
+    {
+        if sealed.len() >= 64 * 1024 + 13 {
+            reserve_wal_space_at(log, *log_bytes, sealed.len());
+        }
+        super::fault_fs::write_wal_slice(log, &sealed, *log_bytes).map_err(io_err_from_os)?;
+        if sync == SyncMode::Full {
+            durable_sync(log).map_err(io_err_from_os)?;
+        }
+        *log_bytes += sealed.len() as u64;
+        return Ok(());
+    }
     if framed.len() >= 64 * 1024 + 13 {
         reserve_wal_space_at(log, *log_bytes, framed.len());
     }
@@ -871,6 +884,18 @@ pub(crate) fn write_frame_precomputed(
     sync: SyncMode,
     log_bytes: &mut u64,
 ) -> Result<(), Error> {
+    if let Some(cfg) = super::wal_crypto::current_tls_wal_encryption() {
+        let sealed = super::wal_crypto::encode_encrypted_wal_frame(&cfg, magic[3], payload)?;
+        if sealed.len() >= 64 * 1024 + 13 {
+            reserve_wal_space_at(log, *log_bytes, sealed.len());
+        }
+        super::fault_fs::write_wal_slice(log, &sealed, *log_bytes).map_err(io_err_from_os)?;
+        if sync == SyncMode::Full {
+            durable_sync(log).map_err(io_err_from_os)?;
+        }
+        *log_bytes += sealed.len() as u64;
+        return Ok(());
+    }
     let Some(len) = payload
         .len()
         .checked_add(5)
@@ -1360,6 +1385,17 @@ pub fn export_wal_since_indexed(
 
 /// Export raw WAL frames with `gen > since_gen` (network / follower shipping).
 pub fn export_wal_since(dir: &Path, since_gen: u64) -> Result<Vec<u8>, Error> {
+    let dir_enc = super::wal_crypto::lookup_dir_wal_encryption(dir);
+    super::wal_crypto::with_wal_encryption_scope(dir_enc.as_ref(), || {
+        export_wal_since_inner(dir, since_gen, dir_enc.as_ref())
+    })
+}
+
+fn export_wal_since_inner(
+    dir: &Path,
+    since_gen: u64,
+    dir_enc: Option<&super::wal_crypto::WalEncryptionConfig>,
+) -> Result<Vec<u8>, Error> {
     let log = match open_log_read(dir)? {
         Some(f) => f,
         None => return Ok(Vec::new()),
@@ -1393,20 +1429,39 @@ pub fn export_wal_since(dir: &Path, since_gen: u64) -> Result<Vec<u8>, Error> {
                             next_id: rec.next_id,
                             pack: expanded_pack,
                         };
-                        let start = out.len();
-                        out.extend_from_slice(&[0u8; 9]);
-                        rmp_serde::encode::write_named(&mut out, &expanded_rec).map_err(io_err)?;
-                        let payload_len = out.len() - start - 9;
-                        let len = payload_len
-                            .checked_add(5)
-                            .and_then(|n| u32::try_from(n).ok())
-                            .filter(|&n| n <= MAX_RECORD)
-                            .ok_or_else(|| io_err("exported segment record exceeds 16MiB"))?;
-                        out[start..start + 4].copy_from_slice(&LOG_MAGIC_CHECKSUM);
-                        out[start + 4..start + 8].copy_from_slice(&len.to_le_bytes());
-                        out[start + 8] = LOG_MAGIC_V1[3];
-                        let crc = crate::crc::hardware_crc32c(&out[start + 8..]).to_le_bytes();
-                        out.extend_from_slice(&crc);
+                        if let Some(cfg) = dir_enc {
+                            let mut inner = Vec::with_capacity(4096);
+                            rmp_serde::encode::write_named(&mut inner, &expanded_rec)
+                                .map_err(io_err)?;
+                            let sealed = super::wal_crypto::encode_encrypted_wal_frame(
+                                cfg,
+                                LOG_MAGIC_V1[3],
+                                &inner,
+                            )?;
+                            super::wal_crypto::zeroize_bytes(&mut inner);
+                            out.extend_from_slice(&sealed);
+                        } else {
+                            let start = out.len();
+                            out.extend_from_slice(&[0u8; 9]);
+                            rmp_serde::encode::write_named(&mut out, &expanded_rec)
+                                .map_err(io_err)?;
+                            let payload_len = out.len() - start - 9;
+                            let len = payload_len
+                                .checked_add(5)
+                                .and_then(|n| u32::try_from(n).ok())
+                                .filter(|&n| n <= MAX_RECORD)
+                                .ok_or_else(|| io_err("exported segment record exceeds 16MiB"))?;
+                            out[start..start + 4].copy_from_slice(&LOG_MAGIC_CHECKSUM);
+                            out[start + 4..start + 8].copy_from_slice(&len.to_le_bytes());
+                            out[start + 8] = LOG_MAGIC_V1[3];
+                            let crc = crate::crc::hardware_crc32c(&out[start + 8..]).to_le_bytes();
+                            out.extend_from_slice(&crc);
+                        }
+                    } else if let Some(cfg) = dir_enc
+                        && let Some(sealed) =
+                            super::wal_crypto::seal_wal_frame_slice_if_needed(cfg, &buf)?
+                    {
+                        out.extend_from_slice(&sealed);
                     } else {
                         out.extend_from_slice(&buf);
                     }
@@ -1422,6 +1477,11 @@ pub fn export_wal_since(dir: &Path, since_gen: u64) -> Result<Vec<u8>, Error> {
 /// writer lock. Used by non-blocking WAL shipping to detect new commits, WAL compaction gaps,
 /// and replica lag bounds.
 pub fn peek_wal_bounds(dir: &Path) -> Result<(u64, Option<u64>, u64), Error> {
+    let dir_enc = super::wal_crypto::lookup_dir_wal_encryption(dir);
+    super::wal_crypto::with_wal_encryption_scope(dir_enc.as_ref(), || peek_wal_bounds_inner(dir))
+}
+
+fn peek_wal_bounds_inner(dir: &Path) -> Result<(u64, Option<u64>, u64), Error> {
     let head_gen = super::wal::read_head(dir)?.map(|h| h.r#gen).unwrap_or(0);
     let log = match open_log_read(dir)? {
         Some(f) => f,

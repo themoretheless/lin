@@ -84,13 +84,15 @@ pub use wal_crypto::{
     SNAPSHOT_ENCRYPTED_MAGIC, SNAPSHOT_ENCRYPTED_VERSION, WalEncryptionConfig, chacha20_block,
     chacha20_poly1305_open, chacha20_poly1305_seal, encode_encrypted_wal_frame,
     generate_aead_nonce_96, lookup_dir_wal_encryption, register_dir_wal_encryption,
-    rekey_wal_file_if_present, seal_snapshot_bytes, with_wal_encryption_scope,
+    rekey_snapshot_file_if_present, rekey_wal_file_if_present, rekey_wal_path_with_offsets,
+    seal_snapshot_bytes, seal_wal_frame_slice_if_needed, with_wal_encryption_scope, zeroize_bytes,
 };
 pub use wal_archive::{
     ArchivedFrameEntry, WAL_ARCHIVE_BASE_SNAP, WAL_ARCHIVE_DIR, WAL_ARCHIVE_INDEX_NAME,
     WalArchiveConfig, WalArchiveIndex, archive_active_log_before_compact, archive_dir,
     base_snap_path, ensure_archive_initialized, export_archived_wal_since, read_archive_index,
-    recover_store_at_gen, seg_index_path, segment_path, write_archive_index,
+    recover_store_at_gen, rekey_wal_archive_if_present, seg_index_path, segment_path,
+    write_archive_index,
 };
 pub use wal_redundant::{
     FecFrameMeta, FecStripeRecord, HEAD_BAK_NAME, V7FrameEnvelope, WAL_CHAIN_GENESIS,

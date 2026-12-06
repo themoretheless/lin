@@ -122,13 +122,39 @@ impl Db {
     // 1. ACID Property Graph 2.0 (`_edge_props` + Weighted Dijkstra)
     // ========================================================================
 
-    fn ensure_edge_props_schema(&mut self) -> Result<(), Error> {
-        if self.catalog.collection(EDGE_PROPS_COLLECTION).is_none() {
-            self.run(&format!(
-                "col {EDGE_PROPS_COLLECTION} {{ id: text, rel: text, from_key: text, to_key: text, weight: f64, props_json: text }}"
-            ))?;
-        }
-        Ok(())
+    fn is_valid_rel_ident(rel: &str) -> bool {
+        let mut chars = rel.chars();
+        let Some(first) = chars.next() else {
+            return false;
+        };
+        (first.is_ascii_alphabetic() || first == '_')
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    }
+
+    fn resolve_rel_endpoints_for_analytics<'a>(
+        &'a self,
+        rel: &'a str,
+    ) -> (&'a str, bool, &'a str, &'a str) {
+        let (edge_rel, reverse) = match self.catalog.rel(rel).and_then(|r| r.reverse_of.as_deref())
+        {
+            Some(of) => (of, true),
+            None => (rel, false),
+        };
+        let rdef = self.catalog.rel(edge_rel);
+        let raw_from = rdef
+            .and_then(|r| r.from_col.as_deref())
+            .filter(|&c| c != "any")
+            .unwrap_or("docs");
+        let raw_to = rdef
+            .and_then(|r| r.to_col.as_deref())
+            .filter(|&c| c != "any")
+            .unwrap_or("docs");
+        let (src_col, dst_col) = if reverse {
+            (raw_to, raw_from)
+        } else {
+            (raw_from, raw_to)
+        };
+        (edge_rel, reverse, src_col, dst_col)
     }
 
     /// Insert or update an ACID-durable **Property Graph** edge `(rel, from, to)` carrying a numeric
@@ -146,22 +172,100 @@ impl Db {
                 "property edge weight must be finite and non-negative",
             ));
         }
-        self.ensure_edge_props_schema()?;
-        if self.catalog.rel(rel).is_none() {
-            self.run(&format!("rel {rel}"))?;
+        if !Self::is_valid_rel_ident(rel) {
+            return Err(Error::check(format!(
+                "invalid relation identifier `{rel}`"
+            )));
         }
-        let pid = edge_prop_id(rel, from, to);
-        let props_str = serde_json::to_string(&props).map_err(|e| Error::runtime(e.to_string()))?;
+        if from.is_empty() || to.is_empty() {
+            return Err(Error::runtime(
+                "property edge `from` and `to` endpoints must be non-empty",
+            ));
+        }
+        fn json_to_dsl_lit(v: &serde_json::Value) -> Option<String> {
+            match v {
+                serde_json::Value::Null => Some("null".to_string()),
+                serde_json::Value::Bool(b) => Some(b.to_string()),
+                serde_json::Value::Number(n) => {
+                    if let Some(i) = n.as_i64() {
+                        Some(i.to_string())
+                    } else {
+                        n.as_f64()
+                            .filter(|f| f.is_finite())
+                            .map(|f| format!("{f:?}"))
+                    }
+                }
+                serde_json::Value::String(s) => Some(format!("{s:?}")),
+                serde_json::Value::Array(_) | serde_json::Value::Object(_) => None,
+            }
+        }
 
         let mut tx = self.transaction()?;
-        tx.run(&format!("append edges [ {rel} {from:?} -> {to:?} ]"))?;
-        if tx.db.store.get_by_id(EDGE_PROPS_COLLECTION, &pid).is_some() {
+        if tx.db.catalog.collection(EDGE_PROPS_COLLECTION).is_none() {
             tx.run(&format!(
-                "update {EDGE_PROPS_COLLECTION}[id == {pid:?}] cas each {{ weight: {weight}, props_json: {props_str:?} }}"
+                "col {EDGE_PROPS_COLLECTION} {{ id: text, rel: text, from_key: text, to_key: text, weight: f64, props_json: text }}"
+            ))?;
+        }
+        if tx.db.catalog.rel(rel).is_none() {
+            tx.run(&format!("rel {rel}"))?;
+        }
+        let is_typed_rel = tx
+            .db
+            .catalog
+            .rel(rel)
+            .is_some_and(|r| !r.fields.is_empty());
+        if is_typed_rel {
+            let obj = props.as_object().ok_or_else(|| {
+                Error::check(format!(
+                    "typed relation `{rel}` requires a JSON object of edge properties"
+                ))
+            })?;
+            let mut prop_entries = Vec::with_capacity(obj.len() + 1);
+            for (k, v) in obj {
+                if k == "weight" {
+                    continue;
+                }
+                if !Self::is_valid_rel_ident(k) {
+                    return Err(Error::check(format!(
+                        "invalid edge property identifier `{k}` on `{rel}`"
+                    )));
+                }
+                let dsl_v = json_to_dsl_lit(v).ok_or_else(|| {
+                    Error::check(format!(
+                        "unsupported nested JSON value for typed edge property `{rel}.{k}`"
+                    ))
+                })?;
+                prop_entries.push(format!("{k}: {dsl_v}"));
+            }
+            prop_entries.push(format!("weight: {weight:?}"));
+            tx.run(&format!(
+                "append edges [ {rel} {from:?} -> {to:?} {{ {} }} ]",
+                prop_entries.join(", ")
+            ))?;
+            let pid = edge_prop_id(rel, from, to);
+            let props_str =
+                serde_json::to_string(&props).map_err(|e| Error::runtime(e.to_string()))?;
+            tx.run(&format!(
+                "update {EDGE_PROPS_COLLECTION}[id == {pid:?}] cas each {{ weight: {weight:?}, props_json: {props_str:?} }}"
+            ))?;
+            return tx.commit();
+        }
+
+        let pid = edge_prop_id(rel, from, to);
+        let props_str = serde_json::to_string(&props).map_err(|e| Error::runtime(e.to_string()))?;
+        tx.run(&format!("append edges [ {rel} {from:?} -> {to:?} ]"))?;
+        let exists = if tx.db.store.is_disk_backed(EDGE_PROPS_COLLECTION) {
+            tx.db.store.disk_has_key(EDGE_PROPS_COLLECTION, "id", &pid)
+        } else {
+            tx.db.store.get_by_id(EDGE_PROPS_COLLECTION, &pid).is_some()
+        };
+        if exists {
+            tx.run(&format!(
+                "update {EDGE_PROPS_COLLECTION}[id == {pid:?}] cas each {{ weight: {weight:?}, props_json: {props_str:?} }}"
             ))?;
         } else {
             tx.run(&format!(
-                "insert {EDGE_PROPS_COLLECTION} {{ id: {pid:?}, rel: {rel:?}, from_key: {from:?}, to_key: {to:?}, weight: {weight}, props_json: {props_str:?} }}"
+                "insert {EDGE_PROPS_COLLECTION} {{ id: {pid:?}, rel: {rel:?}, from_key: {from:?}, to_key: {to:?}, weight: {weight:?}, props_json: {props_str:?} }}"
             ))?;
         }
         tx.commit()
@@ -221,12 +325,7 @@ impl Db {
             goal,
             reverse,
             budget,
-            &|v| {
-                self.store
-                    .get_by_id(collection, v)
-                    .or_else(|| self.store.find_doc_key(v))
-                    .is_none_or(|r| self.row_passes_col_filter(collection, r, now))
-            },
+            &|v| self.vertex_passes_rls(collection, v, now),
             &|u, v| {
                 let (f, t) = if reverse { (v, u) } else { (u, v) };
                 self.get_edge_props(edge_rel, f, t)
@@ -308,12 +407,7 @@ impl Db {
                             )));
                         }
                         let v_key = gv.vertex_str(v);
-                        let allowed = self
-                            .store
-                            .get_by_id(collection, v_key)
-                            .or_else(|| self.store.find_doc_key(v_key))
-                            .is_none_or(|r| self.row_passes_col_filter(collection, r, now));
-                        if !allowed {
+                        if !self.vertex_passes_rls(collection, v_key, now) {
                             continue;
                         }
                         next.push(v);
@@ -335,10 +429,28 @@ impl Db {
 
         reached_vids.sort_unstable();
         let mut out = Vec::with_capacity(reached_vids.len());
+        let col_cold = self.store.is_disk_backed(collection);
+        let docs_cold = self.store.is_disk_backed("docs");
         for vid in reached_vids {
             let key = gv.vertex_str(vid);
             let row = if collection == "docs" {
-                self.store.find_doc_key(key).cloned()
+                if docs_cold {
+                    self.store
+                        .disk_point_row("docs", "id", key)
+                        .or_else(|| self.store.disk_point_row("docs", "uri", key))
+                } else {
+                    self.store.find_doc_key(key).cloned()
+                }
+            } else if col_cold {
+                self.store.disk_point_row(collection, "id", key).or_else(|| {
+                    if docs_cold {
+                        self.store
+                            .disk_point_row("docs", "id", key)
+                            .or_else(|| self.store.disk_point_row("docs", "uri", key))
+                    } else {
+                        self.store.find_doc_key(key).cloned()
+                    }
+                })
             } else {
                 self.store
                     .get_by_id(collection, key)
@@ -364,17 +476,26 @@ impl Db {
         rel_ac: &str,
         limit: Option<usize>,
     ) -> Result<Vec<(Arc<str>, Arc<str>, Arc<str>)>, Error> {
+        let (er_ab, rev_ab, src_ab, dst_ab) = self.resolve_rel_endpoints_for_analytics(rel_ab);
+        let (er_bc, rev_bc, src_bc, dst_bc) = self.resolve_rel_endpoints_for_analytics(rel_bc);
+        let (er_ac, rev_ac, src_ac, dst_ac) = self.resolve_rel_endpoints_for_analytics(rel_ac);
         if let Some(policy) = &self.capability_policy {
-            policy.check_stmt_allowed("match", None)?;
+            let mut checked: SmallVec<[&str; 6]> = SmallVec::new();
+            for col in [src_ab, dst_ab, src_bc, dst_bc, src_ac, dst_ac] {
+                if !checked.contains(&col) {
+                    policy.check_stmt_allowed("match", Some(col))?;
+                    checked.push(col);
+                }
+            }
         }
         if limit == Some(0) || !self.store.has_any_edges() {
             return Ok(Vec::new());
         }
         let gv = self.store.graph_view();
         let (Some(r_ab), Some(r_bc), Some(r_ac)) = (
-            gv.lookup_rel(rel_ab),
-            gv.lookup_rel(rel_bc),
-            gv.lookup_rel(rel_ac),
+            gv.lookup_rel(er_ab),
+            gv.lookup_rel(er_bc),
+            gv.lookup_rel(er_ac),
         ) else {
             return Ok(Vec::new());
         };
@@ -382,31 +503,35 @@ impl Db {
         let cap = limit.unwrap_or(usize::MAX);
         let mut out = Vec::new();
         let nv = gv.num_vertices() as u32;
-        let rls_mask = self.graph_rls_mask("docs");
-        let visible = |i: usize| rls_mask.as_ref().is_none_or(|m| m[i]);
+        let mask_a = self.graph_rls_mask(&[src_ab, src_ac]);
+        let mask_b = self.graph_rls_mask(&[dst_ab, src_bc]);
+        let mask_c = self.graph_rls_mask(&[dst_bc, dst_ac]);
+        let vis_a = |i: usize| mask_a.as_ref().is_none_or(|m| m[i]);
+        let vis_b = |i: usize| mask_b.as_ref().is_none_or(|m| m[i]);
+        let vis_c = |i: usize| mask_c.as_ref().is_none_or(|m| m[i]);
 
         'outer: for a in 0..nv {
-            if !visible(a as usize) {
+            if !vis_a(a as usize) {
                 continue;
             }
-            let ab_list = gv.neighbors(r_ab, a, false);
+            let ab_list = gv.neighbors(r_ab, a, rev_ab);
             if ab_list.is_empty() {
                 continue;
             }
-            let ac_list = gv.neighbors(r_ac, a, false);
+            let ac_list = gv.neighbors(r_ac, a, rev_ac);
             if ac_list.is_empty() {
                 continue;
             }
             for &b in ab_list {
-                if b == a || !visible(b as usize) {
+                if b == a || !vis_b(b as usize) {
                     continue;
                 }
-                let bc_list = gv.neighbors(r_bc, b, false);
+                let bc_list = gv.neighbors(r_bc, b, rev_bc);
                 if bc_list.is_empty() {
                     continue;
                 }
                 intersect_sorted_vids(bc_list, ac_list, |c| {
-                    if c != a && c != b && visible(c as usize) && out.len() < cap {
+                    if c != a && c != b && vis_c(c as usize) && out.len() < cap {
                         out.push((
                             Arc::<str>::from(gv.vertex_str(a)),
                             Arc::<str>::from(gv.vertex_str(b)),
@@ -424,46 +549,63 @@ impl Db {
 
     /// Count directed triangles `(a -> b, b -> c, a -> c)` without materializing `Arc<str>` tuples.
     pub fn wcoj_triangle_count(&self, rel_ab: &str, rel_bc: &str, rel_ac: &str) -> usize {
-        if self.require_read_col("docs").is_err() || !self.store.has_any_edges() {
+        let (er_ab, rev_ab, src_ab, dst_ab) = self.resolve_rel_endpoints_for_analytics(rel_ab);
+        let (er_bc, rev_bc, src_bc, dst_bc) = self.resolve_rel_endpoints_for_analytics(rel_bc);
+        let (er_ac, rev_ac, src_ac, dst_ac) = self.resolve_rel_endpoints_for_analytics(rel_ac);
+        for col in [src_ab, dst_ab, src_bc, dst_bc, src_ac, dst_ac] {
+            if self.require_read_col(col).is_err() {
+                return 0;
+            }
+        }
+        if !self.store.has_any_edges() {
             return 0;
         }
-        let active_rls = self.has_active_graph_rls("docs");
-        let now = if active_rls {
+        let rls_a1 = self.has_active_graph_rls(src_ab);
+        let rls_a2 = src_ac != src_ab && self.has_active_graph_rls(src_ac);
+        let rls_b1 = self.has_active_graph_rls(dst_ab);
+        let rls_b2 = src_bc != dst_ab && self.has_active_graph_rls(src_bc);
+        let rls_c1 = self.has_active_graph_rls(dst_bc);
+        let rls_c2 = dst_ac != dst_bc && self.has_active_graph_rls(dst_ac);
+        let now = if rls_a1 || rls_a2 || rls_b1 || rls_b2 || rls_c1 || rls_c2 {
             crate::store::now_ms()
         } else {
             0
         };
         let gv = self.store.graph_view();
         let (Some(r_ab), Some(r_bc), Some(r_ac)) = (
-            gv.lookup_rel(rel_ab),
-            gv.lookup_rel(rel_bc),
-            gv.lookup_rel(rel_ac),
+            gv.lookup_rel(er_ab),
+            gv.lookup_rel(er_bc),
+            gv.lookup_rel(er_ac),
         ) else {
             return 0;
         };
         let mut count = 0usize;
         let nv = gv.num_vertices() as u32;
         for a in 0..nv {
-            if active_rls && !self.vertex_passes_rls("docs", gv.vertex_str(a), now) {
+            if (rls_a1 && !self.vertex_passes_rls(src_ab, gv.vertex_str(a), now))
+                || (rls_a2 && !self.vertex_passes_rls(src_ac, gv.vertex_str(a), now))
+            {
                 continue;
             }
-            let ab_list = gv.neighbors(r_ab, a, false);
-            let ac_list = gv.neighbors(r_ac, a, false);
+            let ab_list = gv.neighbors(r_ab, a, rev_ab);
+            let ac_list = gv.neighbors(r_ac, a, rev_ac);
             if ab_list.is_empty() || ac_list.is_empty() {
                 continue;
             }
             for &b in ab_list {
-                if b == a || (active_rls && !self.vertex_passes_rls("docs", gv.vertex_str(b), now))
+                if b == a
+                    || (rls_b1 && !self.vertex_passes_rls(dst_ab, gv.vertex_str(b), now))
+                    || (rls_b2 && !self.vertex_passes_rls(src_bc, gv.vertex_str(b), now))
                 {
                     continue;
                 }
-                let bc_list = gv.neighbors(r_bc, b, false);
+                let bc_list = gv.neighbors(r_bc, b, rev_bc);
                 if !bc_list.is_empty() {
                     intersect_sorted_vids(bc_list, ac_list, |c| {
                         if c != a
                             && c != b
-                            && (!active_rls
-                                || self.vertex_passes_rls("docs", gv.vertex_str(c), now))
+                            && (!rls_c1 || self.vertex_passes_rls(dst_bc, gv.vertex_str(c), now))
+                            && (!rls_c2 || self.vertex_passes_rls(dst_ac, gv.vertex_str(c), now))
                         {
                             count += 1;
                         }
@@ -478,21 +620,33 @@ impl Db {
     // 3. Graph Analytics (`PageRank`, `Personalized PageRank`, `WCC`)
     // ========================================================================
 
-    /// Visibility mask for graph analytics over `primary`, or `None` when no RLS filter is active.
-    ///
-    /// Analytics must run on the RLS-visible subgraph (not just filter the returned list),
-    /// otherwise hidden vertices still leak through ranks, component sizes and neighbor counts.
-    fn graph_rls_mask(&self, primary: &str) -> Option<Vec<bool>> {
-        if !self.has_active_graph_rls(primary) {
+    fn graph_rls_mask(&self, collections: &[&str]) -> Option<Vec<bool>> {
+        let filtered: SmallVec<[&str; 2]> = collections.iter().copied().filter(|col| {
+            self.catalog.collection(col).and_then(|c| c.filter.as_ref()).is_some()
+        }).collect();
+        if filtered.is_empty() {
             return None;
         }
         let gv = self.store.graph_view();
         let now = crate::store::now_ms();
-        Some(
-            (0..gv.num_vertices())
-                .map(|i| self.vertex_passes_rls(primary, gv.vertex_str(i as u32), now))
-                .collect(),
-        )
+        Some((0..gv.num_vertices()).map(|i| {
+            let key = gv.vertex_str(i as u32);
+            filtered.iter().all(|&col| {
+                if self.store.is_disk_backed(col) {
+                    let row = self.store.disk_point_row(col, "id", key).or_else(|| {
+                        (col == "docs").then(|| self.store.disk_point_row(col, "uri", key)).flatten()
+                    });
+                    row.as_ref().is_none_or(|r| self.row_passes_col_filter(col, r, now))
+                } else {
+                    let row = if col == "docs" {
+                        self.store.find_doc_key(key)
+                    } else {
+                        self.store.get_by_id(col, key)
+                    };
+                    row.is_none_or(|r| self.row_passes_col_filter(col, r, now))
+                }
+            })
+        }).collect())
     }
 
     /// Compute global **PageRank** over `rel` directly on `GraphView` (`CsrGraph` or cold `mmap`),
@@ -503,14 +657,16 @@ impl Db {
         cfg: PageRankConfig,
         top_k: usize,
     ) -> Result<Vec<RankedVertex>, Error> {
+        let (edge_rel, reverse, col_source, col_target) = self.resolve_rel_endpoints_for_analytics(rel);
         if let Some(policy) = &self.capability_policy {
-            policy.check_stmt_allowed("query", None)?;
+            policy.check_stmt_allowed("query", Some(col_source))?;
+            policy.check_stmt_allowed("query", Some(col_target))?;
         }
         if top_k == 0 || !self.store.has_any_edges() {
             return Ok(Vec::new());
         }
         let gv = self.store.graph_view();
-        let Some(rid) = gv.lookup_rel(rel) else {
+        let Some(rid) = gv.lookup_rel(edge_rel) else {
             return Ok(Vec::new());
         };
         let n = gv.num_vertices();
@@ -518,11 +674,13 @@ impl Db {
             return Ok(Vec::new());
         }
         // RLS: analytics operate on the visible subgraph, not merely on the returned list.
-        let rls_mask = self.graph_rls_mask("docs");
-        let visible = |i: usize| rls_mask.as_ref().is_none_or(|m| m[i]);
-        let visible_count = rls_mask
-            .as_ref()
-            .map_or(n, |m| m.iter().filter(|&&v| v).count());
+        let rls_mask = self.graph_rls_mask(&[col_source, col_target]);
+        let visible = |i: usize| {
+            rls_mask.as_ref().is_none_or(|m| m[i])
+                && (!gv.neighbors(rid, i as u32, false).is_empty()
+                    || !gv.neighbors(rid, i as u32, true).is_empty())
+        };
+        let visible_count = (0..n).filter(|&i| visible(i)).count();
         if visible_count == 0 {
             return Ok(Vec::new());
         }
@@ -537,13 +695,16 @@ impl Db {
                 rank[i] = inv_n;
             }
         }
+        if cfg.max_iters == 0 {
+            return Ok(top_k_vertices(&gv, &rank, top_k));
+        }
         let mut next_rank = vec![0.0f64; n];
         let out_deg: Vec<usize> = (0..n)
             .map(|u| {
                 if !visible(u) {
                     0
                 } else {
-                    gv.neighbors(rid, u as u32, false)
+                    gv.neighbors(rid, u as u32, reverse)
                         .iter()
                         .filter(|&&v| visible(v as usize))
                         .count()
@@ -551,7 +712,7 @@ impl Db {
             })
             .collect();
 
-        for _ in 0..cfg.max_iters.max(1) {
+        for _ in 0..cfg.max_iters {
             let mut dangling_sum = 0.0f64;
             for (u, &deg) in out_deg.iter().enumerate() {
                 if deg == 0 && visible(u) {
@@ -573,7 +734,7 @@ impl Db {
                 let deg = out_deg[u];
                 if deg > 0 {
                     let share = d * (rank[u] / (deg as f64));
-                    for &v in gv.neighbors(rid, u as u32, false) {
+                    for &v in gv.neighbors(rid, u as u32, reverse) {
                         if visible(v as usize) {
                             next_rank[v as usize] += share;
                         }
@@ -605,22 +766,28 @@ impl Db {
         cfg: PageRankConfig,
         top_k: usize,
     ) -> Result<Vec<RankedVertex>, Error> {
+        let (edge_rel, reverse, col_source, col_target) = self.resolve_rel_endpoints_for_analytics(rel);
         if let Some(policy) = &self.capability_policy {
-            policy.check_stmt_allowed("query", None)?;
+            policy.check_stmt_allowed("query", Some(col_source))?;
+            policy.check_stmt_allowed("query", Some(col_target))?;
         }
         if top_k == 0 || seeds.is_empty() || !self.store.has_any_edges() {
             return Ok(Vec::new());
         }
         let gv = self.store.graph_view();
-        let Some(rid) = gv.lookup_rel(rel) else {
+        let Some(rid) = gv.lookup_rel(edge_rel) else {
             return Ok(Vec::new());
         };
         let n = gv.num_vertices();
         if n == 0 {
             return Ok(Vec::new());
         }
-        let rls_mask = self.graph_rls_mask("docs");
-        let visible = |i: usize| rls_mask.as_ref().is_none_or(|m| m[i]);
+        let rls_mask = self.graph_rls_mask(&[col_source, col_target]);
+        let visible = |i: usize| {
+            rls_mask.as_ref().is_none_or(|m| m[i])
+                && (!gv.neighbors(rid, i as u32, false).is_empty()
+                    || !gv.neighbors(rid, i as u32, true).is_empty())
+        };
 
         let mut seed_vec: SmallVec<[(usize, f64); 16]> = SmallVec::new();
         let mut total_w = 0.0f64;
@@ -646,13 +813,16 @@ impl Db {
         for &(idx, w) in &seed_vec {
             rank[idx] += w;
         }
+        if cfg.max_iters == 0 {
+            return Ok(top_k_vertices(&gv, &rank, top_k));
+        }
         let mut next_rank = vec![0.0f64; n];
         let out_deg: Vec<usize> = (0..n)
             .map(|u| {
                 if !visible(u) {
                     0
                 } else {
-                    gv.neighbors(rid, u as u32, false)
+                    gv.neighbors(rid, u as u32, reverse)
                         .iter()
                         .filter(|&&v| visible(v as usize))
                         .count()
@@ -660,7 +830,7 @@ impl Db {
             })
             .collect();
 
-        for _ in 0..cfg.max_iters.max(1) {
+        for _ in 0..cfg.max_iters {
             let mut dangling_sum = 0.0f64;
             for (u, &deg) in out_deg.iter().enumerate() {
                 if deg == 0 && rank[u] > 0.0 && visible(u) {
@@ -681,7 +851,7 @@ impl Db {
                 let deg = out_deg[u];
                 if ru > 0.0 && deg > 0 {
                     let share = d * (ru / (deg as f64));
-                    for &v in gv.neighbors(rid, u as u32, false) {
+                    for &v in gv.neighbors(rid, u as u32, reverse) {
                         if visible(v as usize) {
                             next_rank[v as usize] += share;
                         }
@@ -706,8 +876,10 @@ impl Db {
 
     /// Compute **Weakly Connected Components (`WCC`)** in `O(V + E)` over `GraphView` (`out` + `in` CSR/CSC).
     pub fn connected_components(&self, rel: &str) -> Result<ConnectedComponentsReport, Error> {
+        let (edge_rel, _, col_source, col_target) = self.resolve_rel_endpoints_for_analytics(rel);
         if let Some(policy) = &self.capability_policy {
-            policy.check_stmt_allowed("query", None)?;
+            policy.check_stmt_allowed("query", Some(col_source))?;
+            policy.check_stmt_allowed("query", Some(col_target))?;
         }
         if !self.store.has_any_edges() {
             return Ok(ConnectedComponentsReport {
@@ -718,7 +890,7 @@ impl Db {
             });
         }
         let gv = self.store.graph_view();
-        let Some(rid) = gv.lookup_rel(rel) else {
+        let Some(rid) = gv.lookup_rel(edge_rel) else {
             return Ok(ConnectedComponentsReport {
                 num_vertices: gv.num_vertices(),
                 num_components: 0,
@@ -727,7 +899,7 @@ impl Db {
             });
         };
         let n = gv.num_vertices();
-        let rls_mask = self.graph_rls_mask("docs");
+        let rls_mask = self.graph_rls_mask(&[col_source, col_target]);
         let visible = |i: usize| rls_mask.as_ref().is_none_or(|m| m[i]);
         let mut comp_of = vec![u32::MAX; n];
         let mut queue = Vec::with_capacity(64);
@@ -893,6 +1065,7 @@ impl Db {
                 candidate_pool,
             )?;
             let max_ppr = ppr_hits.first().map_or(1.0, |h| h.score.max(1e-9));
+            let mut key_to_idx: Option<FxHashMap<&str, usize>> = None;
             for h in ppr_hits {
                 let key = h.vertex.as_ref();
                 let resolved_idx = if collection == "docs" {
@@ -901,11 +1074,44 @@ impl Db {
                         .get("docs")
                         .and_then(|m| m.get(key).copied())
                         .or_else(|| self.store.docs_by_uri.get(key).copied())
+                        .or_else(|| {
+                            let map = key_to_idx.get_or_insert_with(|| {
+                                let mut m = FxHashMap::with_capacity_and_hasher(
+                                    rows.len() * 2,
+                                    Default::default(),
+                                );
+                                for (i, r) in rows.iter().enumerate() {
+                                    if let Some(id) = row_text(r, "id") {
+                                        m.insert(id, i);
+                                    }
+                                    if let Some(uri) = row_text(r, "uri") {
+                                        m.insert(uri, i);
+                                    }
+                                }
+                                m
+                            });
+                            map.get(key).copied()
+                        })
                 } else {
                     self.store
                         .by_id
                         .get(collection)
                         .and_then(|m| m.get(key).copied())
+                        .or_else(|| {
+                            let map = key_to_idx.get_or_insert_with(|| {
+                                let mut m = FxHashMap::with_capacity_and_hasher(
+                                    rows.len(),
+                                    Default::default(),
+                                );
+                                for (i, r) in rows.iter().enumerate() {
+                                    if let Some(id) = row_text(r, "id") {
+                                        m.insert(id, i);
+                                    }
+                                }
+                                m
+                            });
+                            map.get(key).copied()
+                        })
                 };
                 if let Some(idx) = resolved_idx
                     && let Some(r) = rows.get(idx)

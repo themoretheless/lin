@@ -1098,6 +1098,10 @@ impl Db {
         }
         if self.store.is_disk_backed(&pg.collection)
             || (pg.is_hop && self.store.is_disk_backed("docs"))
+            || pg
+                .hop_target
+                .as_deref()
+                .is_some_and(|tc| self.store.is_disk_backed(tc))
             || ((pg.collection == "docs" || pg.is_hop) && self.store.has_deferred_doc_ops())
             || (pg.collection == "facts" && self.store.facts_rows_stale)
         {

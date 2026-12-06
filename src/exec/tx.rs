@@ -1310,6 +1310,9 @@ impl<'a> Transaction<'a> {
             self.db.store.next_id = self.base_next_id;
             self.db.store.r#gen = self.base_gen;
             self.db.reader_cache = None;
+            if let Ok(mut cbm) = self.db.cold_bm25_cache.write() {
+                cbm.clear();
+            }
             self.disk_savepoint = false;
         }
         self.packs.clear();
@@ -1561,6 +1564,7 @@ impl<'a> Transaction<'a> {
         }
         if writes
             && !schema
+            && self.db.catalog.constraints.is_empty()
             && self.has_cold_write_target(stmts)
             && (stmts.len() == 1 || !self.disk_savepoint)
         {

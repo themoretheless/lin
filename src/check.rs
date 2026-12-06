@@ -798,7 +798,7 @@ fn check_query(q: &Query, cat: &Catalog, env: &Bindings) -> Result<Scope, Error>
                         check_pred(ep, &edge_check_scope, cat)?;
                     }
                     let is_cycle_to_start =
-                        hops.len() >= 3 && start.as_deref() == Some(h.bind.as_str());
+                        hops.len() >= 2 && start.as_deref() == Some(h.bind.as_str());
                     if names.contains(&h.bind.as_str()) {
                         if !is_cycle_to_start {
                             return Err(Error::new(format!("duplicate match bind: {}", h.bind)));

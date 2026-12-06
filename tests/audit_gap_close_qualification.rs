@@ -67,6 +67,77 @@ fn rls_filters_graph_analytics_not_only_traversals() {
 }
 
 #[test]
+fn typed_analytics_respects_both_endpoint_filters() {
+    use lin::graph_analytics::PageRankConfig;
+
+    for source in ["docs", "writers"] {
+        let mut db = Db::empty();
+        db.run("col writers { id: text, uri: text, title: text, layer: text }\ncol authors { id: text, layer: text }").unwrap();
+        db.run(&format!("rel authored_by: {source} -> authors\nrel authored_rev = reverse authored_by")).unwrap();
+        db.run(&format!(r#"insert {source} [
+            {{ id: "a", uri: "raw://a", title: "A", layer: "public" }},
+            {{ id: "h", uri: "raw://h", title: "H", layer: "secret" }}
+        ]"#)).unwrap();
+        db.run(r#"insert authors [ { id: "b", layer: "public" }, { id: "j", layer: "secret" } ]"#).unwrap();
+        db.run(r#"insert docs { id: "j", uri: "raw://j", title: "Collision", layer: "public" }"#).unwrap();
+        db.run(r#"append edges [ authored_by "a" -> "b", authored_by "a" -> "j", authored_by "h" -> "b" ]"#).unwrap();
+        db.run(&format!(r#"filter {source} layer == "public""#)).unwrap();
+        db.run(r#"filter authors layer == "public""#).unwrap();
+        for rel in ["authored_by", "authored_rev"] {
+            let ranks = db.pagerank(rel, PageRankConfig::default(), 10).unwrap();
+            assert_eq!(ranks.len(), 2, "{source}/{rel}: {ranks:?}");
+            assert!(ranks.iter().all(|r| matches!(r.vertex.as_ref(), "a" | "b")));
+            let ranks = db.personalized_pagerank(rel, &[("a", 1.0), ("b", 1.0)], PageRankConfig::default(), 10).unwrap();
+            assert_eq!(ranks.len(), 2, "{source}/{rel}: {ranks:?}");
+            assert!(ranks.iter().all(|r| matches!(r.vertex.as_ref(), "a" | "b")));
+            assert!(db.personalized_pagerank(rel, &[("h", 1.0)], PageRankConfig::default(), 10).unwrap().is_empty());
+            let components = db.connected_components(rel).unwrap();
+            assert_eq!(components.num_vertices, 2, "{source}/{rel}");
+            assert_eq!(components.largest_component_size, 2, "{source}/{rel}");
+        }
+    }
+}
+
+#[test]
+fn typed_rankings_exclude_vertices_from_unrelated_relations() {
+    use lin::graph_analytics::PageRankConfig;
+
+    let mut db = Db::empty();
+    db.run("col writers { id: text }\ncol authors { id: text }\nrel authored_by: writers -> authors").unwrap();
+    db.run(r#"insert writers { id: "a" }"#).unwrap();
+    db.run(r#"insert authors { id: "b" }"#).unwrap();
+    db.run(r#"insert docs [
+        { id: "hidden", uri: "raw://hidden", title: "Hidden", layer: "secret" },
+        { id: "public", uri: "raw://public", title: "Public", layer: "public" }
+    ]"#).unwrap();
+    db.run(r#"append edges [ authored_by "a" -> "b", wikilink "hidden" -> "public" ]"#).unwrap();
+    db.run(r#"filter docs layer == "public""#).unwrap();
+    let ranks = db.pagerank("authored_by", PageRankConfig::default(), 10).unwrap();
+    assert_eq!(ranks.len(), 2, "{ranks:?}");
+    assert!(ranks.iter().all(|r| matches!(r.vertex.as_ref(), "a" | "b")));
+    assert!(db.personalized_pagerank("authored_by", &[("hidden", 1.0)], PageRankConfig::default(), 10).unwrap().is_empty());
+}
+
+#[test]
+fn typed_analytics_requires_read_access_to_both_endpoints() {
+    use lin::graph_analytics::PageRankConfig;
+    use lin::security::{CapabilityPolicy, CollectionCapability};
+
+    for allowed in ["docs", "authors"] {
+        let mut db = Db::empty();
+        db.run("col authors { id: text }\nrel authored_by: docs -> authors\nrel authored_rev = reverse authored_by").unwrap();
+        let mut policy = CapabilityPolicy::default();
+        policy.per_collection.insert(allowed.into(), CollectionCapability::read_only());
+        db.set_capability_policy(Some(policy));
+        for rel in ["authored_by", "authored_rev"] {
+            assert!(db.pagerank(rel, PageRankConfig::default(), 10).is_err(), "{allowed}/{rel}");
+            assert!(db.personalized_pagerank(rel, &[("a", 1.0)], PageRankConfig::default(), 10).is_err(), "{allowed}/{rel}");
+            assert!(db.connected_components(rel).is_err(), "{allowed}/{rel}");
+        }
+    }
+}
+
+#[test]
 fn typed_reverse_relation_match_keeps_rows() {
     let mut db = Db::empty();
     db.run("col authors { id: text, name: text }").unwrap();
@@ -203,6 +274,86 @@ fn cold_checkpoint_snapshot_is_encrypted() {
     assert_eq!(db.scalar("docs | count").unwrap(), lin::Cell::Int(40));
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wal_rekey_rejects_corrupt_or_truncated_frames_without_replacing_source() {
+    use lin::persist::rekey_wal_path_with_offsets;
+    const LOG_MAGIC_CHECKSUM: [u8; 4] = *b"LIN\x06";
+    use lin::{SyncMode, WalEncryptionConfig};
+
+    let dir = tmp("rekey-integrity");
+    let mut db = Db::open(&dir).unwrap();
+    db.run(r#"insert docs { id: "r1", uri: "raw://r1", title: "Rekey", layer: "wiki" }"#)
+        .unwrap();
+    let original = db.export_wal_since(0).unwrap();
+    assert_eq!(&original[..4], &LOG_MAGIC_CHECKSUM);
+    let cfg = WalEncryptionConfig::new(7, [0x37; 32]);
+    let path = dir.join("rekey-input.wal");
+    let mut corrupt = original.clone();
+    *corrupt.last_mut().unwrap() ^= 1;
+    let mut truncated_header = original.clone();
+    truncated_header.extend_from_slice(&LOG_MAGIC_CHECKSUM);
+    let mut truncated_payload = original.clone();
+    truncated_payload.extend_from_slice(&LOG_MAGIC_CHECKSUM);
+    truncated_payload.extend_from_slice(&10u32.to_le_bytes());
+    truncated_payload.push(1);
+    let mut empty_frame = original.clone();
+    empty_frame.extend_from_slice(&LOG_MAGIC_CHECKSUM);
+    empty_frame.extend_from_slice(&0u32.to_le_bytes());
+    let mut short_checksum = original.clone();
+    short_checksum.extend_from_slice(&LOG_MAGIC_CHECKSUM);
+    short_checksum.extend_from_slice(&4u32.to_le_bytes());
+    short_checksum.extend_from_slice(&[1, 0, 0, 0]);
+    let mut accepted = Vec::new();
+    for (name, bytes) in [
+        ("checksum", corrupt),
+        ("header", truncated_header),
+        ("payload", truncated_payload),
+        ("empty frame", empty_frame),
+        ("short checksum", short_checksum),
+    ] {
+        std::fs::write(&path, &bytes).unwrap();
+        let result = rekey_wal_path_with_offsets(&path, &cfg, SyncMode::Normal);
+        if result.is_ok() || std::fs::read(&path).unwrap() != bytes {
+            accepted.push(name);
+        }
+    }
+    drop(db);
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(accepted.is_empty(), "rekey accepted or replaced invalid input: {accepted:?}");
+}
+
+#[test]
+fn wal_rekey_preserves_records_with_zero_padding() {
+    use lin::persist::{for_each_wal_frame, rekey_wal_path_with_offsets, with_wal_encryption_scope};
+    use lin::{SyncMode, WalEncryptionConfig};
+
+    let dir = tmp("rekey-padding");
+    let mut db = Db::open(&dir).unwrap();
+    db.run(r#"insert docs { id: "r1", uri: "raw://r1", title: "Rekey", layer: "wiki" }"#)
+        .unwrap();
+    let mut bytes = db.export_wal_since(0).unwrap();
+    bytes.extend_from_slice(&[0; 64]);
+    let path = dir.join("rekey-input.wal");
+    std::fs::write(&path, bytes).unwrap();
+    let cfg = WalEncryptionConfig::new(7, [0x37; 32]);
+    let (count, spans) = rekey_wal_path_with_offsets(&path, &cfg, SyncMode::Normal).unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(spans.len(), 1);
+    let sealed = std::fs::read(&path).unwrap();
+    assert_eq!(spans[0], (0, sealed.len() as u32));
+    let mut generations = Vec::new();
+    with_wal_encryption_scope(Some(&cfg), || {
+        for_each_wal_frame(&sealed, |record| {
+            generations.push(record.r#gen);
+            Ok(())
+        })
+    })
+    .unwrap();
+    assert_eq!(generations, vec![db.r#gen()]);
+    drop(db);
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]

@@ -10,8 +10,8 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{OnceLock, RwLock};
@@ -20,13 +20,36 @@ use rustc_hash::FxHashMap;
 
 use crate::error::{Error, ErrorCode};
 
-use super::types::{LOG_MAGIC_CHECKSUM, LOG_MAGIC_ENCRYPTED, MAX_RECORD, SyncMode};
+use super::types::{
+    LOG_MAGIC_CHAINED, LOG_MAGIC_CHECKSUM, LOG_MAGIC_ENCRYPTED, MAX_RECORD, SyncMode,
+};
 use super::wal::{durable_sync, io_err, io_err_from_os};
 
 /// Snapshot encryption envelope leading version byte (`0x05`) followed by `SNAPSHOT_ENCRYPTED_MAGIC`.
 pub const SNAPSHOT_ENCRYPTED_VERSION: u8 = 0x05;
 /// Magic bytes (`b"LENC"`) identifying an AEAD-encrypted snapshot envelope.
 pub const SNAPSHOT_ENCRYPTED_MAGIC: [u8; 4] = *b"LENC";
+
+/// Securely zeroize a byte slice in memory so compiler dead-store elimination cannot elide the wipe.
+#[inline]
+pub fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        unsafe {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(Ordering::SeqCst);
+}
+
+#[inline]
+fn zeroize_u32s(buf: &mut [u32]) {
+    for w in buf.iter_mut() {
+        unsafe {
+            std::ptr::write_volatile(w, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(Ordering::SeqCst);
+}
 
 // ============================================================================
 // Multi-Key WAL & Snapshot AEAD Keyring Configuration (`WalEncryptionConfig`)
@@ -38,6 +61,14 @@ pub const SNAPSHOT_ENCRYPTED_MAGIC: [u8; 4] = *b"LENC";
 pub struct WalEncryptionConfig {
     pub active_key_id: u16,
     pub keys: BTreeMap<u16, [u8; 32]>,
+}
+
+impl Drop for WalEncryptionConfig {
+    fn drop(&mut self) {
+        for key in self.keys.values_mut() {
+            zeroize_bytes(key);
+        }
+    }
 }
 
 impl fmt::Debug for WalEncryptionConfig {
@@ -166,17 +197,14 @@ pub fn lookup_dir_wal_encryption(path_or_dir: &Path) -> Option<WalEncryptionConf
     None
 }
 
-fn find_key_across_registries(key_id: u16) -> Option<[u8; 32]> {
-    if let Some(tls) = current_tls_wal_encryption()
-        && let Some(k) = tls.keys.get(&key_id)
-    {
-        return Some(*k);
+fn lookup_scoped_key(key_id: u16, dir_hint: Option<&Path>) -> Option<[u8; 32]> {
+    if let Some(tls) = current_tls_wal_encryption() {
+        return tls.keys.get(&key_id).copied();
     }
-    let map = dir_registry().read().ok()?;
-    for cfg in map.values() {
-        if let Some(k) = cfg.keys.get(&key_id) {
-            return Some(*k);
-        }
+    if let Some(dir) = dir_hint
+        && let Some(cfg) = lookup_dir_wal_encryption(dir)
+    {
+        return cfg.keys.get(&key_id).copied();
     }
     None
 }
@@ -282,6 +310,7 @@ pub fn chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64
         let word = state[i].wrapping_add(initial[i]).to_le_bytes();
         out[i * 4..i * 4 + 4].copy_from_slice(&word);
     }
+    zeroize_u32s(&mut state);
     out
 }
 
@@ -294,10 +323,11 @@ pub fn chacha20_apply_keystream(
 ) {
     let mut counter = initial_counter;
     for chunk in data.chunks_mut(64) {
-        let block = chacha20_block(key, counter, nonce);
+        let mut block = chacha20_block(key, counter, nonce);
         for (dst, &ks) in chunk.iter_mut().zip(block.iter()) {
             *dst ^= ks;
         }
+        zeroize_bytes(&mut block);
         counter = counter.wrapping_add(1);
     }
 }
@@ -522,10 +552,13 @@ pub fn chacha20_poly1305_encrypt_in_place(
     aad: &[u8],
     buf: &mut [u8],
 ) -> [u8; 16] {
-    let block0 = chacha20_block(key, 0, nonce);
-    let otk: [u8; 32] = block0[0..32].try_into().unwrap();
+    let mut block0 = chacha20_block(key, 0, nonce);
+    let mut otk: [u8; 32] = block0[0..32].try_into().unwrap();
+    zeroize_bytes(&mut block0);
     chacha20_apply_keystream(key, 1, nonce, buf);
-    poly1305_aead_tag(&otk, aad, buf)
+    let tag = poly1305_aead_tag(&otk, aad, buf);
+    zeroize_bytes(&mut otk);
+    tag
 }
 
 /// RFC 8439 §2.8 ChaCha20-Poly1305 AEAD seal (`plaintext -> ciphertext || 16B tag`).
@@ -560,9 +593,11 @@ pub fn chacha20_poly1305_open(
     let ct = &ciphertext_and_tag[..ct_len];
     let recv_tag: [u8; 16] = ciphertext_and_tag[ct_len..].try_into().unwrap();
 
-    let block0 = chacha20_block(key, 0, nonce);
-    let otk: [u8; 32] = block0[0..32].try_into().unwrap();
+    let mut block0 = chacha20_block(key, 0, nonce);
+    let mut otk: [u8; 32] = block0[0..32].try_into().unwrap();
+    zeroize_bytes(&mut block0);
     let calc_tag = poly1305_aead_tag(&otk, aad, ct);
+    zeroize_bytes(&mut otk);
     if !constant_time_eq_16(&recv_tag, &calc_tag) {
         return Err(
             Error::runtime("wal crypto: AEAD Poly1305 authentication tag mismatch")
@@ -646,9 +681,9 @@ pub fn decrypt_wal_frame_payload(
     let nonce: [u8; 12] = payload[2..14].try_into().unwrap();
     let ct_and_tag = &payload[14..crc_off];
 
-    let key = match explicit_cfg {
+    let mut key = match explicit_cfg {
         Some(cfg) => *cfg.key_for(key_id)?,
-        None => find_key_across_registries(key_id).ok_or_else(|| {
+        None => lookup_scoped_key(key_id, None).ok_or_else(|| {
             Error::runtime(format!(
                 "wal crypto: encrypted WAL frame (key_id={key_id}) requires WalEncryptionConfig"
             ))
@@ -657,7 +692,9 @@ pub fn decrypt_wal_frame_payload(
     };
 
     let aad = build_wal_aad(key_id, &nonce);
-    let mut inner = chacha20_poly1305_open(&key, &nonce, &aad, ct_and_tag)?;
+    let inner_res = chacha20_poly1305_open(&key, &nonce, &aad, ct_and_tag);
+    zeroize_bytes(&mut key);
+    let mut inner = inner_res?;
     if inner.is_empty() {
         return Err(io_err("empty decrypted LIN\\x08 inner frame"));
     }
@@ -665,75 +702,41 @@ pub fn decrypt_wal_frame_payload(
     Ok((key_id, inner_codec, inner))
 }
 
-/// Post-commit hook invoked when `Persist::encryption` is active: upgrades any plaintext
-/// `LIN\x06` frames appended in `[prev_log_bytes .. *log_bytes)` into `LIN\x08` AEAD frames
-/// and remaps `wal_index` offsets before `WalRedundancyState` (mirror/FEC) runs.
-pub(crate) fn seal_appended_wal_frames_in_place(
+/// Seal any plaintext `LIN\x06` / `LIN\x07` frame slice into a `LIN\x08` AEAD frame in memory
+/// (returning `None` if `frame_slice` is already `LIN\x08`).
+pub fn seal_wal_frame_slice_if_needed(
     cfg: &WalEncryptionConfig,
-    log: &mut File,
-    prev_log_bytes: u64,
-    log_bytes: &mut u64,
-    wal_index: &mut [(u64, u64)],
-) -> Result<(), Error> {
-    if *log_bytes <= prev_log_bytes {
-        return Ok(());
+    frame_slice: &[u8],
+) -> Result<Option<Vec<u8>>, Error> {
+    if frame_slice.len() < 8 {
+        return Err(io_err("short wal frame header during AEAD sealing"));
     }
-    let appended_len = (*log_bytes - prev_log_bytes) as usize;
-    let mut raw = vec![0u8; appended_len];
-    log.seek(SeekFrom::Start(prev_log_bytes)).map_err(io_err)?;
-    log.read_exact(&mut raw).map_err(io_err)?;
-
-    let mut out_bytes = Vec::with_capacity(appended_len + 64);
-    let mut offset_map: Vec<(u64, u64)> = Vec::new();
-    let mut pos = 0usize;
-    let mut cur_write_off = prev_log_bytes;
-    let mut changed = false;
-
-    while pos < raw.len() {
-        if pos + 8 > raw.len() {
-            return Err(io_err("short wal frame header during AEAD sealing"));
-        }
-        let magic: [u8; 4] = raw[pos..pos + 4].try_into().unwrap();
-        let len = u32::from_le_bytes(raw[pos + 4..pos + 8].try_into().unwrap()) as usize;
-        let end = pos + 8 + len;
-        if end > raw.len() {
-            return Err(io_err("truncated wal frame during AEAD sealing"));
-        }
-        let old_off = prev_log_bytes + pos as u64;
-        let frame_slice = &raw[pos..end];
-        let replacement = if magic == LOG_MAGIC_CHECKSUM && len >= 5 {
-            changed = true;
-            let inner_codec = frame_slice[8];
-            let inner_payload = &frame_slice[9..end - 4];
-            encode_encrypted_wal_frame(cfg, inner_codec, inner_payload)?
-        } else {
-            frame_slice.to_vec()
-        };
-        offset_map.push((old_off, cur_write_off));
-        cur_write_off += replacement.len() as u64;
-        out_bytes.extend_from_slice(&replacement);
-        pos = end;
+    let magic: [u8; 4] = frame_slice[0..4].try_into().unwrap();
+    let len = u32::from_le_bytes(frame_slice[4..8].try_into().unwrap()) as usize;
+    if frame_slice.len() != 8 + len {
+        return Err(io_err("mismatched wal frame length during AEAD sealing"));
     }
-
-    if changed {
-        log.seek(SeekFrom::Start(prev_log_bytes)).map_err(io_err)?;
-        log.write_all(&out_bytes).map_err(io_err)?;
-        *log_bytes = prev_log_bytes + out_bytes.len() as u64;
-        log.set_len(*log_bytes).map_err(io_err)?;
-        log.seek(SeekFrom::Start(*log_bytes)).map_err(io_err)?;
-        // The caller fsyncs once, after the redundancy hook, so a commit pays one barrier.
-        for (_, idx_off) in wal_index.iter_mut().rev() {
-            if *idx_off < prev_log_bytes {
-                break;
-            }
-            if let Some(&(_, mapped)) = offset_map.iter().find(|&&(o, _)| o == *idx_off) {
-                *idx_off = mapped;
-            }
-        }
-    } else {
-        log.seek(SeekFrom::Start(*log_bytes)).map_err(io_err)?;
+    if magic == LOG_MAGIC_ENCRYPTED {
+        return Ok(None);
     }
-    Ok(())
+    if magic == LOG_MAGIC_CHECKSUM && len >= 5 {
+        let inner_codec = frame_slice[8];
+        let inner_payload = &frame_slice[9..8 + len - 4];
+        return Ok(Some(encode_encrypted_wal_frame(
+            cfg,
+            inner_codec,
+            inner_payload,
+        )?));
+    }
+    if magic == LOG_MAGIC_CHAINED {
+        let env = super::wal_redundant::verify_v7_frame_payload(&frame_slice[8..])?;
+        return Ok(Some(encode_encrypted_wal_frame(
+            cfg,
+            env.codec,
+            env.inner_payload,
+        )?));
+    }
+    Ok(None)
 }
 
 // ============================================================================
@@ -774,6 +777,7 @@ pub fn seal_snapshot_bytes(
     out.extend_from_slice(&key_id.to_le_bytes());
     out.extend_from_slice(&nonce);
     out.extend_from_slice(&plaintext_snapshot);
+    zeroize_bytes(&mut plaintext_snapshot);
     out.extend_from_slice(&tag);
     let crc = crate::crc::hardware_crc32c(&out);
     out.extend_from_slice(&crc.to_le_bytes());
@@ -812,21 +816,166 @@ pub fn open_encrypted_snapshot_bytes(
     let nonce: [u8; 12] = bytes[7..19].try_into().unwrap();
     let ct_and_tag = &bytes[19..crc_off];
 
-    let key = if let Some(dir) = dir_hint
+    let mut key = if let Some(tls) = current_tls_wal_encryption() {
+        *tls.key_for(key_id)?
+    } else if let Some(dir) = dir_hint
         && let Some(cfg) = lookup_dir_wal_encryption(dir)
     {
         *cfg.key_for(key_id)?
     } else {
-        find_key_across_registries(key_id).ok_or_else(|| {
-            Error::runtime(format!(
-                "wal crypto: encrypted snapshot (key_id={key_id}) requires WalEncryptionConfig"
-            ))
-            .with_code(ErrorCode::PermissionDenied)
-        })?
+        return Err(Error::runtime(format!(
+            "wal crypto: encrypted snapshot (key_id={key_id}) requires WalEncryptionConfig"
+        ))
+        .with_code(ErrorCode::PermissionDenied));
     };
 
     let aad = build_snapshot_aad(key_id, &nonce);
-    chacha20_poly1305_open(&key, &nonce, &aad, ct_and_tag)
+    let res = chacha20_poly1305_open(&key, &nonce, &aad, ct_and_tag);
+    zeroize_bytes(&mut key);
+    res
+}
+
+/// Re-encrypt an arbitrary snapshot file (`snapshot` or `wal_archive/base.snap`) in place
+/// via atomic temp-file rename under `cfg.active_key_id`.
+pub fn rekey_snapshot_file_if_present(
+    snap_file: &Path,
+    cfg: &WalEncryptionConfig,
+    sync: SyncMode,
+) -> Result<bool, Error> {
+    let raw = match fs::read(snap_file) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(io_err(e)),
+    };
+    if raw.is_empty() {
+        return Ok(false);
+    }
+    let plain = if is_encrypted_snapshot_bytes(&raw) {
+        with_wal_encryption_scope(Some(cfg), || open_encrypted_snapshot_bytes(&raw, None))?
+    } else {
+        raw
+    };
+    let sealed = seal_snapshot_bytes(cfg, plain)?;
+    let tmp = snap_file.with_extension("rekey.tmp");
+    let mut f = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&tmp)
+        .map_err(io_err)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
+    f.write_all(&sealed).map_err(io_err)?;
+    if sync == SyncMode::Full {
+        durable_sync(&f).map_err(io_err_from_os)?;
+    }
+    drop(f);
+    fs::rename(&tmp, snap_file).map_err(io_err)?;
+    Ok(true)
+}
+
+/// Re-encrypt all WAL frames inside an arbitrary WAL/segment file (`<dir>/log` or
+/// `wal_archive/seg-*.wal`), returning `(rekeyed_frame_count, new_entries_offsets_lens)`.
+pub fn rekey_wal_path_with_offsets(
+    wal_file: &Path,
+    cfg: &WalEncryptionConfig,
+    sync: SyncMode,
+) -> Result<(usize, Vec<(u64, u32)>), Error> {
+    let raw = match fs::read(wal_file) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((0, Vec::new())),
+        Err(e) => return Err(io_err(e)),
+    };
+    if raw.is_empty() || raw.iter().all(|&b| b == 0) {
+        return Ok((0, Vec::new()));
+    }
+    let mut rekeyed = Vec::with_capacity(raw.len() + 64);
+    let mut frame_spans = Vec::new();
+    let mut count = 0usize;
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        if raw[pos..].iter().all(|&b| b == 0) {
+            break;
+        }
+        if raw.len() - pos < 8 {
+            return Err(io_err("truncated wal frame header"));
+        }
+        let magic: [u8; 4] = raw[pos..pos + 4].try_into().unwrap();
+        let len = u32::from_le_bytes(raw[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        if len == 0 || len > MAX_RECORD as usize || len > raw.len() - pos - 8 {
+            return Err(io_err("invalid or truncated wal frame payload"));
+        }
+        let new_off = rekeyed.len() as u64;
+        let payload = &raw[pos + 8..pos + 8 + len];
+        if magic == LOG_MAGIC_ENCRYPTED {
+            let (_, inner_codec, mut inner_payload) =
+                decrypt_wal_frame_payload(payload, Some(cfg))?;
+            let fresh = encode_encrypted_wal_frame(cfg, inner_codec, &inner_payload)?;
+            zeroize_bytes(&mut inner_payload);
+            rekeyed.extend_from_slice(&fresh);
+            frame_spans.push((new_off, fresh.len() as u32));
+            count += 1;
+        } else if magic == LOG_MAGIC_CHECKSUM {
+            if len < 5 {
+                return Err(io_err("short checksummed wal payload"));
+            }
+            let end = len - 4;
+            let expected = u32::from_le_bytes(payload[end..].try_into().unwrap());
+            if crate::crc::hardware_crc32c(&payload[..end]) != expected
+                && crc32fast::hash(&payload[..end]) != expected
+            {
+                return Err(io_err("wal checksum mismatch"));
+            }
+            let inner_codec = payload[0];
+            let inner_payload = &payload[1..len - 4];
+            let fresh = encode_encrypted_wal_frame(cfg, inner_codec, inner_payload)?;
+            rekeyed.extend_from_slice(&fresh);
+            frame_spans.push((new_off, fresh.len() as u32));
+            count += 1;
+        } else if magic == LOG_MAGIC_CHAINED {
+            let env = super::wal_redundant::verify_v7_frame_payload(payload)?;
+            let fresh = encode_encrypted_wal_frame(cfg, env.codec, env.inner_payload)?;
+            rekeyed.extend_from_slice(&fresh);
+            frame_spans.push((new_off, fresh.len() as u32));
+            count += 1;
+        } else {
+            let orig = &raw[pos..pos + 8 + len];
+            rekeyed.extend_from_slice(orig);
+            frame_spans.push((new_off, orig.len() as u32));
+        }
+        pos += 8 + len;
+    }
+    if count > 0 {
+        let tmp = wal_file.with_extension("wal.rekey.tmp");
+        let mut f = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp)
+            .map_err(io_err)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        }
+        f.write_all(&rekeyed).map_err(io_err)?;
+        if sync == SyncMode::Full {
+            durable_sync(&f).map_err(io_err_from_os)?;
+        }
+        drop(f);
+        fs::rename(&tmp, wal_file).map_err(io_err)?;
+        #[cfg(unix)]
+        if sync == SyncMode::Full
+            && let Some(parent) = wal_file.parent()
+            && let Ok(dir_f) = fs::File::open(parent)
+        {
+            let _ = durable_sync(&dir_f);
+        }
+    }
+    Ok((count, frame_spans))
 }
 
 /// Re-encrypt all existing `LIN\x08` / `LIN\x06` frames in `<dir>/log` under `cfg.active_key_id`
@@ -838,57 +987,7 @@ pub fn rekey_wal_file_if_present(
     sync: SyncMode,
 ) -> Result<usize, Error> {
     let lp = super::wal::log_path(dir);
-    let raw = match fs::read(&lp) {
-        Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-        Err(e) => return Err(io_err(e)),
-    };
-    if raw.is_empty() || raw.iter().all(|&b| b == 0) {
-        return Ok(0);
-    }
-    let mut rekeyed = Vec::with_capacity(raw.len() + 64);
-    let mut count = 0usize;
-    let mut pos = 0usize;
-    while pos < raw.len() {
-        if raw[pos..].iter().all(|&b| b == 0) || pos + 8 > raw.len() {
-            break;
-        }
-        let magic: [u8; 4] = raw[pos..pos + 4].try_into().unwrap();
-        let len = u32::from_le_bytes(raw[pos + 4..pos + 8].try_into().unwrap()) as usize;
-        if len == 0 || pos + 8 + len > raw.len() {
-            break;
-        }
-        let payload = &raw[pos + 8..pos + 8 + len];
-        if magic == LOG_MAGIC_ENCRYPTED {
-            let (_, inner_codec, inner_payload) = decrypt_wal_frame_payload(payload, Some(cfg))?;
-            let fresh = encode_encrypted_wal_frame(cfg, inner_codec, &inner_payload)?;
-            rekeyed.extend_from_slice(&fresh);
-            count += 1;
-        } else if magic == LOG_MAGIC_CHECKSUM && len >= 5 {
-            let inner_codec = payload[0];
-            let inner_payload = &payload[1..len - 4];
-            let fresh = encode_encrypted_wal_frame(cfg, inner_codec, inner_payload)?;
-            rekeyed.extend_from_slice(&fresh);
-            count += 1;
-        } else {
-            rekeyed.extend_from_slice(&raw[pos..pos + 8 + len]);
-        }
-        pos += 8 + len;
-    }
-    if count > 0 {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .truncate(false)
-            .open(&lp)
-            .map_err(io_err)?;
-        f.seek(SeekFrom::Start(0)).map_err(io_err)?;
-        f.write_all(&rekeyed).map_err(io_err)?;
-        f.set_len(rekeyed.len() as u64).map_err(io_err)?;
-        if sync == SyncMode::Full {
-            durable_sync(&f).map_err(io_err_from_os)?;
-        }
-    }
-    Ok(count)
+    Ok(rekey_wal_path_with_offsets(&lp, cfg, sync)?.0)
 }
 
 #[cfg(test)]
