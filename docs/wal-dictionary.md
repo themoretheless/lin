@@ -1,6 +1,6 @@
 # Dictionary WAL codec
 
-Status: **reader supported; writer available behind an explicit switch, off by default**. Default writers still use existing codecs. No durable-write speedup is claimed: the writer has correctness tests, not a benchmark acceptance.
+Status: **reader supported; writer available behind an explicit switch, off by default**. Default writers still use existing codecs. No durable-write speedup is claimed: the 2026-11-20 acceptance (two independent series of six interleaved process-pairs, `native` and `durable`, 1k and 10k, SQLite control) measured codec 5 at `0.973–1.009` of the default codec — neutral, not a gain — while shrinking the WAL on sparse/repeated vectors.
 
 ## Writer switch
 
@@ -41,4 +41,4 @@ The evidence bundle is [dictionary-wal-reader](../benches/results/2026-10-24-dic
 
 Writer coverage: `dictionary_writer_roundtrips_bits_and_is_smaller`, `dictionary_writer_keeps_existing_codecs_when_it_does_not_help`, `dictionary_writer_row_encoder_matches_column_encoder` (unit) and `tests/wal_dictionary.rs` (durable insert, crash recovery with the switch on and off, follower apply, mixed-codec log, checkpoint and reopen, smaller log than the default codecs on the default embedder's vectors).
 
-Remaining qualification gates before enabling codec 5 by default are tracked in [roadmap.md](roadmap.md) (`P4.3`).
+The default-on question is closed: the [2026-11-20 acceptance](../benches/results/2026-11-20-roadmap-acceptance/report.md) (`P4.3`) concluded that codec 5 stays opt-in — it is neutral to a few percent in wall-clock terms while saving WAL bytes on sparse/repeated vectors, and a default-on writer would make the log unreadable for releases without codec 5.
