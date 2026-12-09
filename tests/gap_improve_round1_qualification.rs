@@ -12,7 +12,7 @@
 //! - `S-04`: Atomic `Db::upsert_property_edge` with typed `rel` validation and `Cell::Float` weights,
 //!   `Step::ShortestPath` unweighted RLS enforcement, `wcoj_triangles` per-endpoint cross-collection RLS,
 //!   `optional match` cyclic start-alias preservation, WCOJ alias collision & `uri` dual-key safety,
-//!   `PointGraphPlan` cold target collection fallback, `RelReverse` lexicographic replay order,
+//!   `PointGraphPlan` cold target collection fallback, chained `RelReverse` replay order,
 //!   `native_disk` `catalog_rels` persistence, `MigrationPlan::RenameCollection` rewriting `rel` endpoints,
 //!   `Transaction` cold overlay `NamedConstraint` enforcement, and `ShardedCluster` reverse/chunked hops;
 //! - `S-05`: `LsmFtsIndex` manifest persistence across reopen + sparse gap compaction without RAM blowup +
@@ -602,6 +602,45 @@ fn s04_graph_2_atomic_typed_edge_rls_shortest_path_optional_match_wcoj_native_re
 }
 
 #[test]
+fn s04_reverse_alias_chain_survives_checkpoint_reopen() {
+    let dir = unique_temp_dir("s04-reverse-chain");
+    let expected = [
+        ("zzz", None, "sources", "targets"),
+        ("mmm", Some("zzz"), "targets", "sources"),
+        ("aaa", Some("mmm"), "sources", "targets"),
+    ];
+    {
+        let mut db = Db::open(&dir).unwrap();
+        db.run("col sources { id: text }\ncol targets { id: text }")
+            .unwrap();
+        // Each declaration is valid when issued, but replay applies the snapshot's aliases
+        // in lexical order, so `aaa` is restored before the alias it reverses (`mmm`).
+        db.run("rel zzz: sources -> targets").unwrap();
+        db.run("rel mmm = reverse zzz").unwrap();
+        db.run("rel aaa = reverse mmm").unwrap();
+        for (name, reverse_of, from, to) in expected {
+            let rel = db.catalog.rel(name).unwrap();
+            assert_eq!(rel.reverse_of.as_deref(), reverse_of);
+            assert_eq!(rel.from_col.as_deref(), Some(from));
+            assert_eq!(rel.to_col.as_deref(), Some(to));
+        }
+        db.checkpoint().unwrap();
+        db.close().unwrap();
+    }
+    {
+        let mut db = Db::open(&dir).unwrap();
+        for (name, reverse_of, from, to) in expected {
+            let rel = db.catalog.rel(name).unwrap_or_else(|| panic!("missing rel {name}"));
+            assert_eq!(rel.reverse_of.as_deref(), reverse_of);
+            assert_eq!(rel.from_col.as_deref(), Some(from));
+            assert_eq!(rel.to_col.as_deref(), Some(to));
+        }
+        db.close().unwrap();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn s05_s06_lsm_fts_persistence_cold_fts_savepoint_cache_and_columnar_optimizations() {
     // 1. `LsmFtsIndex` persists runs & tombstones across reopen, compacts sparse runs densely,
     //    and preserves accurate `total_live_docs` / IDF ranking after tombstone compaction:
@@ -624,7 +663,7 @@ fn s05_s06_lsm_fts_persistence_cold_fts_savepoint_cache_and_columnar_optimizatio
         // Automatic compaction runs on a worker thread; settle it before tombstoning.
         idx.wait_for_compaction().unwrap();
         for del_id in 5..10 {
-            assert!(idx.mark_deleted(del_id));
+            assert!(idx.mark_deleted(del_id).unwrap());
         }
         idx.compact_tier(0).unwrap();
         idx.compact_tier(1).unwrap();

@@ -679,7 +679,7 @@ fn streamvbyte_simd_codec_and_lsm_fts_tiered_compaction() {
     assert_eq!(pre_compact_readers.len(), 3);
 
     // Tombstone doc_id 0 ("d0") without rewriting any L0 segment:
-    assert!(lsm.mark_deleted(0));
+    assert!(lsm.mark_deleted(0).unwrap());
     let hits_before = lsm.search_bm25f("quorum", 10).unwrap();
     assert_eq!(hits_before.len(), 1);
     assert_eq!(hits_before[0].doc_id, 3, "deleted doc 0 must be filtered, doc 3 must match");

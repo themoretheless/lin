@@ -1316,12 +1316,24 @@ impl Store {
                 fields,
             });
         }
-        for r in self.extra_rels.values().filter(|r| r.reverse_of.is_some()) {
-            if let Some(of) = &r.reverse_of {
-                let _ = cat.apply_decl(&Decl::RelReverse {
+        // Reverse aliases may depend on other aliases that sort after them. Retry
+        // deferred declarations until resolved, stopping if no progress is possible.
+        let mut pending: Vec<_> = self
+            .extra_rels
+            .values()
+            .filter_map(|r| r.reverse_of.as_ref().map(|of| (r, of)))
+            .collect();
+        while !pending.is_empty() {
+            let before = pending.len();
+            pending.retain(|(r, of)| {
+                cat.apply_decl(&Decl::RelReverse {
                     name: r.name.clone(),
-                    of: of.clone(),
-                });
+                    of: (*of).clone(),
+                })
+                .is_err()
+            });
+            if pending.len() == before {
+                break;
             }
         }
         for idx in self.extra_indexes.values() {
