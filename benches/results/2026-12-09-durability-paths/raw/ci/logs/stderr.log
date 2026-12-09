@@ -1,0 +1,166 @@
+   Compiling lin v1.0.0 (/Users/themoretheless/Documents/Sources/lin)
+    Finished `bench` profile [optimized] target(s) in 59.72s
+warning: the following packages contain code that will be rejected by a future version of Rust: proc-macro-error2 v2.0.1
+note: to see what the problems were, use the option `--future-incompat-report`, or run `cargo report future-incompatibilities --id 1`
+     Running benches/compare.rs (target/release/build/lin/f36aec66e6f33346/out/compare-f36aec66e6f33346)
+skip postgres: no reachable server
+  tried: postgresql://lin:lin@127.0.0.1:55432/lin (error connecting to server); postgresql://postgres@127.0.0.1:5432/postgres (error connecting to server)
+  set LIN_BENCH_PG_URL or:
+  docker compose -f docker-compose.bench.yml up -d postgres
+  # brew postgresql@17 via Sources/ppduster macos-stack-postgres; start service for :5432
+skip mysql: no reachable server
+  tried: mysql://lin:lin@127.0.0.1:53306/lin (DriverError { Could not connect to address `127.0.0.1:53306': Connection refused (os error 61) }); mysql://dbill:dbill@127.0.0.1:33306/dbill_smoke (DriverError { Could not connect to address `127.0.0.1:33306': Connection refused (os error 61) })
+  set LIN_BENCH_MYSQL_URL or:
+  docker compose -f docker-compose.bench.yml up -d mysql
+  # or sibling dbill: docker compose -f ../dbill/docker-compose.yml up -d mysql
+lin compare: N=10000 warm reads (fixture), bulk insert (schema outside timing)
+engines: Lin(1.0.0) | SQLite(3.46.0) | DuckDB(v2.0.1) | HashMap(point get only) | Postgres(skipped) | MySQL(skipped)
+airbug dash: http://127.0.0.1:8790/
+Lin reads: prepare once / run many; filters use count (fair vs SQL COUNT(*));
+substring: Lin `title ~ "wal" | count` vs SQL LIKE '%wal%' COUNT(*);
+materialize: Lin `wing==rag | {id,title} | take all` vs SQL SELECT id,title;
+join: 10000 orders ⋈ 1000 users (Lin run_batch SoA / cursor vs SQL INNER JOIN);
+append_log: Lin `append facts` vs SQL INSERT INTO logs (append-only shape)
+airbug dash: http://127.0.0.1:8790/#/bench
+bench: compare/point_get/lin — validating and calibrating
+bench: compare/point_get/lin — measuring 8 samples
+bench: compare/point_get/sqlite — validating and calibrating
+bench: compare/point_get/sqlite — measuring 8 samples
+bench: compare/point_get/duckdb — validating and calibrating
+bench: compare/point_get/duckdb — measuring 8 samples
+bench: compare/point_get/hashmap — validating and calibrating
+bench: compare/point_get/hashmap — measuring 8 samples
+bench: compare/filter_eq/lin — validating and calibrating
+bench: compare/filter_eq/lin — measuring 8 samples
+bench: compare/filter_eq/sqlite — validating and calibrating
+bench: compare/filter_eq/sqlite — measuring 8 samples
+bench: compare/filter_eq/duckdb — validating and calibrating
+bench: compare/filter_eq/duckdb — measuring 8 samples
+bench: compare/filter_range/lin — validating and calibrating
+bench: compare/filter_range/lin — measuring 8 samples
+bench: compare/filter_range/sqlite — validating and calibrating
+bench: compare/filter_range/sqlite — measuring 8 samples
+bench: compare/filter_range/duckdb — validating and calibrating
+bench: compare/filter_range/duckdb — measuring 8 samples
+bench: compare/text_substr/lin — validating and calibrating
+bench: compare/text_substr/lin — measuring 8 samples
+bench: compare/fts_lex_selective/lin — validating and calibrating
+bench: compare/fts_lex_selective/lin — measuring 8 samples
+bench: compare/fts_lex_common/lin — validating and calibrating
+bench: compare/fts_lex_common/lin — measuring 8 samples
+bench: compare/fts_lex_miss/lin — validating and calibrating
+bench: compare/fts_lex_miss/lin — measuring 8 samples
+bench: compare/fts_hybrid_common/lin — validating and calibrating
+bench: compare/fts_hybrid_common/lin — measuring 8 samples
+bench: compare/text_substr/sqlite — validating and calibrating
+bench: compare/text_substr/sqlite — measuring 8 samples
+bench: compare/text_substr/duckdb — validating and calibrating
+bench: compare/text_substr/duckdb — measuring 8 samples
+bench: compare/materialize/lin — validating and calibrating
+bench: compare/materialize/lin — measuring 8 samples
+bench: compare/materialize/sqlite — validating and calibrating
+bench: compare/materialize/sqlite — measuring 8 samples
+bench: compare/materialize/duckdb — validating and calibrating
+bench: compare/materialize/duckdb — measuring 8 samples
+bench: compare/join_inner/lin — validating and calibrating
+bench: compare/join_inner/lin — measuring 8 samples
+bench: compare/join_pushdown/lin — validating and calibrating
+bench: compare/join_pushdown/lin — measuring 8 samples
+bench: compare/join_pushdown_generic/lin — validating and calibrating
+bench: compare/join_pushdown_generic/lin — measuring 8 samples
+bench: compare/join_inner/lin_cursor — validating and calibrating
+bench: compare/join_inner/lin_cursor — measuring 8 samples
+bench: compare/join_inner/lin_cursor_projected — validating and calibrating
+bench: compare/join_inner/lin_cursor_projected — measuring 8 samples
+bench: compare/join_inner/sqlite — validating and calibrating
+bench: compare/join_inner/sqlite — measuring 8 samples
+bench: compare/join_inner/duckdb — validating and calibrating
+bench: compare/join_inner/duckdb — measuring 8 samples
+bench: compare/join_filter/lin — validating and calibrating
+bench: compare/join_filter/lin — measuring 8 samples
+bench: compare/join_filter/lin_cursor — validating and calibrating
+bench: compare/join_filter/lin_cursor — measuring 8 samples
+bench: compare/join_filter/sqlite — validating and calibrating
+bench: compare/join_filter/sqlite — measuring 8 samples
+bench: compare/join_filter/duckdb — validating and calibrating
+bench: compare/join_filter/duckdb — measuring 8 samples
+bench: compare/agg_sum/lin — validating and calibrating
+bench: compare/agg_sum/lin — measuring 8 samples
+bench: compare/agg_sum/sqlite — validating and calibrating
+bench: compare/agg_sum/sqlite — measuring 8 samples
+bench: compare/agg_sum/duckdb — validating and calibrating
+bench: compare/agg_sum/duckdb — measuring 8 samples
+bench: compare/window_running_sum/lin — validating and calibrating
+bench: compare/window_running_sum/lin — measuring 8 samples
+bench: compare/window_running_sum/lin_batch — validating and calibrating
+bench: compare/window_running_sum/lin_batch — measuring 8 samples
+bench: compare/window_running_sum/sqlite — validating and calibrating
+bench: compare/window_running_sum/sqlite — measuring 8 samples
+bench: compare/window_running_sum/duckdb — validating and calibrating
+bench: compare/window_running_sum/duckdb — measuring 8 samples
+bench: compare/window_rank/lin — validating and calibrating
+bench: compare/window_rank/lin — measuring 8 samples
+bench: compare/window_rank/lin_batch — validating and calibrating
+bench: compare/window_rank/lin_batch — measuring 8 samples
+bench: compare/window_rank/sqlite — validating and calibrating
+bench: compare/window_rank/sqlite — measuring 8 samples
+bench: compare/window_rank/duckdb — validating and calibrating
+bench: compare/window_rank/duckdb — measuring 8 samples
+bench: compare/agg_sum_by/lin — validating and calibrating
+bench: compare/agg_sum_by/lin — measuring 8 samples
+bench: compare/agg_sum_by/sqlite — validating and calibrating
+bench: compare/agg_sum_by/sqlite — measuring 8 samples
+bench: compare/agg_sum_by/duckdb — validating and calibrating
+bench: compare/agg_sum_by/duckdb — measuring 8 samples
+bench: compare/agg_count_by/lin — validating and calibrating
+bench: compare/agg_count_by/lin — measuring 8 samples
+bench: compare/agg_count_by/sqlite — validating and calibrating
+bench: compare/agg_count_by/sqlite — measuring 8 samples
+bench: compare/agg_count_by/duckdb — validating and calibrating
+bench: compare/agg_count_by/duckdb — measuring 8 samples
+bench: compare/insert_bulk_1k/lin — validating and calibrating
+bench: compare/insert_bulk_1k/lin — measuring 8 samples
+bench: compare/insert_bulk_1k/sqlite — validating and calibrating
+bench: compare/insert_bulk_1k/sqlite — measuring 8 samples
+bench: compare/insert_bulk_1k/duckdb — validating and calibrating
+bench: compare/insert_bulk_1k/duckdb — measuring 8 samples
+bench: compare/insert_bulk_10k/lin — validating and calibrating
+bench: compare/insert_bulk_10k/lin — measuring 8 samples
+bench: compare/insert_bulk_10k/sqlite — validating and calibrating
+bench: compare/insert_bulk_10k/sqlite — measuring 8 samples
+bench: compare/insert_bulk_10k/duckdb — validating and calibrating
+bench: compare/insert_bulk_10k/duckdb — measuring 8 samples
+bench: compare/insert_native_1k/duckdb_appender — validating and calibrating
+bench: compare/insert_native_1k/duckdb_appender — measuring 8 samples
+bench: compare/insert_native_10k/duckdb_appender — validating and calibrating
+bench: compare/insert_native_10k/duckdb_appender — measuring 8 samples
+bench: compare/append_log_1k/lin — validating and calibrating
+bench: compare/append_log_1k/lin — measuring 8 samples
+bench: compare/append_log_1k/sqlite — validating and calibrating
+bench: compare/append_log_1k/sqlite — measuring 8 samples
+bench: compare/append_log_1k/duckdb — validating and calibrating
+bench: compare/append_log_1k/duckdb — measuring 8 samples
+bench: compare/append_log_10k/lin — validating and calibrating
+bench: compare/append_log_10k/lin — measuring 8 samples
+bench: compare/append_log_10k/sqlite — validating and calibrating
+bench: compare/append_log_10k/sqlite — measuring 8 samples
+bench: compare/append_log_10k/duckdb — validating and calibrating
+bench: compare/append_log_10k/duckdb — measuring 8 samples
+bench: compare/group_commit_16/lin_sequential_full — validating and calibrating
+bench: compare/group_commit_16/lin_sequential_full — measuring 8 samples
+bench: compare/group_commit_16/lin_grouped_full — validating and calibrating
+bench: compare/group_commit_16/lin_grouped_full — measuring 8 samples
+bench: compare/plan_dnf_6/lin — validating and calibrating
+bench: compare/plan_dnf_6/lin — measuring 8 samples
+bench: compare/plan_dnf_10/lin — validating and calibrating
+bench: compare/plan_dnf_10/lin — measuring 8 samples
+bench: compare/plan_dnf_14/lin — validating and calibrating
+bench: compare/plan_dnf_14/lin — measuring 8 samples
+bench: compare/graph_depth_1/lin — validating and calibrating
+bench: compare/graph_depth_1/lin — measuring 8 samples
+bench: compare/graph_depth_2/lin — validating and calibrating
+bench: compare/graph_depth_2/lin — measuring 8 samples
+bench: compare/graph_depth_3/lin — validating and calibrating
+bench: compare/graph_depth_3/lin — measuring 8 samples
+bench: compare/reader_snapshot/lin — validating and calibrating
+bench: compare/reader_snapshot/lin — measuring 8 samples

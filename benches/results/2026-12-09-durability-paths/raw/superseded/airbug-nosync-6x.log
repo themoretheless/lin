@@ -1,0 +1,59 @@
+bench: building lin/durability (outside measurement)
+   Compiling lin v1.0.0 (/Users/themoretheless/Documents/Sources/lin)
+    Finished `bench` profile [optimized] target(s) in 2m 48s
+warning: the following packages contain code that will be rejected by a future version of Rust: proc-macro-error2 v2.0.1
+note: to see what the problems were, use the option `--future-incompat-report`, or run `cargo report future-incompatibilities --id 1`
+warning: variant `Published` is never constructed
+    --> src/fts_engine.rs:2832:5
+     |
+2830 | enum ManifestSaveError {
+     |      ----------------- variant in this enum
+2831 |     BeforePublication(Error),
+2832 |     Published(Error),
+     |     ^^^^^^^^^
+     |
+     = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+bench: target 1/1 lin/durability
+bench: process 1/6 candidate · ETA estimating
+bench: process 1/6 · 1s elapsed · bench: durability/lsm_manifest/flush_1_docs — measuring 8 samples
+bench: process 1/6 · 2s elapsed · bench: durability/lsm_manifest/reopen_8_runs — measuring 8 samples
+bench: process 2/6 candidate · ETA ~11s
+bench: process 2/6 · 1s elapsed · bench: durability/lsm_manifest/compact_l0_8_runs — measuring 8 samples
+bench: process 3/6 candidate · ETA ~8s
+bench: process 3/6 · 1s elapsed · bench: durability/lsm_manifest/compact_l0_8_runs — measuring 8 samples
+bench: process 4/6 candidate · ETA ~5s
+bench: process 4/6 · 1s elapsed · bench: durability/lsm_manifest/reopen_8_runs — validating and calibrating
+bench: process 5/6 candidate · ETA ~3s
+bench: process 5/6 · 1s elapsed · bench: durability/lsm_manifest/reopen_8_runs — validating and calibrating
+bench: process 6/6 candidate · ETA ~2s
+bench: process 6/6 · 1s elapsed · bench: durability/lsm_manifest/compact_l0_8_runs — measuring 8 samples
+# bench 1796836196843672000-23136
+
+Status: Complete
+
+| Case | Metric | Median | Unit | Scope / statistic | Observations | Processes |
+|---|---|---:|---|---|---:|---:|
+| durability/lsm_manifest/flush_1_docs [candidate] | wall | 1362604.5000 | ns | current thread wall clock; scheduler included / batch_total | 48 | 6 |
+| durability/lsm_manifest/flush_16_docs [candidate] | wall | 1441728.5000 | ns | current thread wall clock; scheduler included / batch_total | 48 | 6 |
+| durability/lsm_manifest/flush_128_docs [candidate] | wall | 1522167.0000 | ns | current thread wall clock; scheduler included / batch_total | 48 | 6 |
+| durability/lsm_manifest/compact_l0_8_runs [candidate] | wall | 1819854.5000 | ns | current thread wall clock; scheduler included / batch_total | 48 | 6 |
+| durability/lsm_manifest/reopen_8_runs [candidate] | wall | 22335583.5000 | ns | current thread wall clock; scheduler included / batch_total | 48 | 6 |
+
+# Useful work throughput
+
+| Case | Median batch throughput | Unit |
+|---|---:|---|
+| durability/lsm_manifest/flush_1_docs [candidate] | 733.8887 | docs/s |
+| durability/lsm_manifest/flush_16_docs [candidate] | 11097.8442 | docs/s |
+| durability/lsm_manifest/flush_128_docs [candidate] | 84102.3476 | docs/s |
+
+Derived from positive wall batches and declared units per operation; zero/unavailable durations omitted.
+
+Medians above summarize observations, not pooled operation-latency percentiles. Comparisons aggregate within each process first.
+
+- Sequential processes; AB/BA order balanced. Whole-process wall includes startup and polling (1 ms). Global lease covers bench only; thermals, frequency and other applications are uncontrolled. Inherited environment is not fully captured; use explicit plan.env for relevant settings.
+
+- Raw batches are not independent process replications. Batch averages are not individual-operation latency. CPU frequency and background load are uncontrolled.
+
+Saved benches/results/2026-12-09-durability-paths/raw/airbug-nosync-6x/0-lin-durability

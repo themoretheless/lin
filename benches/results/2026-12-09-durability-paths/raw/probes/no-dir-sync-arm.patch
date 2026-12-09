@@ -1,0 +1,13 @@
+Temporary measurement arm: `src/fts_engine.rs`, `LsmCore::save_manifest`, both published-state
+directory syncs removed (everything else, including segment syncs and `retired`, unchanged).
+Produces the "before the durability hardening" commit cost; not a shipping patch.
+
+-        let dir = self.data_dir.join(FTS_DIR);
+-        // Segment contents are already synced; persist their names before referencing them.
+-        crate::persist::sync_dir_checked(&dir).map_err(ManifestSaveError::BeforePublication)?;
+-        write_through_tmp(&dst, &tmp, &bytes).map_err(ManifestSaveError::BeforePublication)?;
+-        // Victims may only be removed after the manifest rename is durable.
+-        crate::persist::sync_dir_checked(&dir).map_err(ManifestSaveError::Published)?;
++        let dir = self.data_dir.join(FTS_DIR);
++        let _ = &dir;
++        write_through_tmp(&dst, &tmp, &bytes).map_err(ManifestSaveError::BeforePublication)?;

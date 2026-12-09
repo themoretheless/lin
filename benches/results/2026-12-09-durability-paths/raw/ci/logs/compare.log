@@ -1,0 +1,142 @@
+[1/71] running compare/point_get/lin
+[1/71] done    compare/point_get/lin · median=16.97 ns
+[2/71] running compare/point_get/sqlite
+[2/71] done    compare/point_get/sqlite · median=255.32 ns
+[3/71] running compare/point_get/duckdb
+[3/71] done    compare/point_get/duckdb · median=139.54 us
+[4/71] running compare/point_get/hashmap
+[4/71] done    compare/point_get/hashmap · median=6.88 ns
+[5/71] running compare/filter_eq/lin
+[5/71] done    compare/filter_eq/lin · median=240.58 ns
+[6/71] running compare/filter_eq/sqlite
+[6/71] done    compare/filter_eq/sqlite · median=67.17 us
+[7/71] running compare/filter_eq/duckdb
+[7/71] done    compare/filter_eq/duckdb · median=175.76 us
+[8/71] running compare/filter_range/lin
+[8/71] done    compare/filter_range/lin · median=271.92 ns
+[9/71] running compare/filter_range/sqlite
+[9/71] done    compare/filter_range/sqlite · median=68.00 us
+[10/71] running compare/filter_range/duckdb
+[10/71] done    compare/filter_range/duckdb · median=185.38 us
+[11/71] running compare/text_substr/lin
+[11/71] done    compare/text_substr/lin · median=12.02 us
+[12/71] running compare/fts_lex_selective/lin
+[12/71] done    compare/fts_lex_selective/lin · median=279.32 ns
+[13/71] running compare/fts_lex_common/lin
+[13/71] done    compare/fts_lex_common/lin · median=1.24 us
+[14/71] running compare/fts_lex_miss/lin
+[14/71] done    compare/fts_lex_miss/lin · median=271.96 ns
+[15/71] running compare/fts_hybrid_common/lin
+[15/71] done    compare/fts_hybrid_common/lin · median=203.60 us
+[16/71] running compare/text_substr/sqlite
+[16/71] done    compare/text_substr/sqlite · median=328.90 us
+[17/71] running compare/text_substr/duckdb
+[17/71] done    compare/text_substr/duckdb · median=200.00 us
+[18/71] running compare/materialize/lin
+[18/71] done    compare/materialize/lin · median=17.21 us
+[19/71] running compare/materialize/sqlite
+[19/71] done    compare/materialize/sqlite · median=851.27 us
+[20/71] running compare/materialize/duckdb
+[20/71] done    compare/materialize/duckdb · median=679.71 us
+[21/71] running compare/join_inner/lin
+[21/71] done    compare/join_inner/lin · median=131.29 us · 76164779.6 rows/s
+[22/71] running compare/join_pushdown/lin
+[22/71] done    compare/join_pushdown/lin · median=2.06 us · 4856915.5 rows/s
+[23/71] running compare/join_pushdown_generic/lin
+[23/71] done    compare/join_pushdown_generic/lin · median=1.18 us · 8480770.2 rows/s
+[24/71] running compare/join_inner/lin_cursor
+[24/71] done    compare/join_inner/lin_cursor · median=225.47 us · 44352560.7 rows/s
+[25/71] running compare/join_inner/lin_cursor_projected
+[25/71] done    compare/join_inner/lin_cursor_projected · median=228.69 us · 43726790.6 rows/s
+[26/71] running compare/join_inner/sqlite
+[26/71] done    compare/join_inner/sqlite · median=2.10 ms · 4773079.5 rows/s
+[27/71] running compare/join_inner/duckdb
+[27/71] done    compare/join_inner/duckdb · median=1.37 ms · 7278240.2 rows/s
+[28/71] running compare/join_filter/lin
+[28/71] done    compare/join_filter/lin · median=68.98 us · 72489802.7 rows/s
+[29/71] running compare/join_filter/lin_cursor
+[29/71] done    compare/join_filter/lin_cursor · median=119.93 us · 41689270.1 rows/s
+[30/71] running compare/join_filter/sqlite
+[30/71] done    compare/join_filter/sqlite · median=1.23 ms · 4051112.1 rows/s
+[31/71] running compare/join_filter/duckdb
+[31/71] done    compare/join_filter/duckdb · median=797.29 us · 6271228.1 rows/s
+[32/71] running compare/agg_sum/lin
+[32/71] done    compare/agg_sum/lin · median=5.72 us · 1748384281.2 rows/s
+[33/71] running compare/agg_sum/sqlite
+[33/71] done    compare/agg_sum/sqlite · median=201.64 us · 49594456.8 rows/s
+[34/71] running compare/agg_sum/duckdb
+[34/71] done    compare/agg_sum/duckdb · median=111.90 us · 89364681.3 rows/s
+[35/71] running compare/window_running_sum/lin
+[35/71] done    compare/window_running_sum/lin · median=609.30 us · 16412222.5 rows/s
+[36/71] running compare/window_running_sum/lin_batch
+[36/71] done    compare/window_running_sum/lin_batch · median=526.69 us · 18986590.7 rows/s
+[37/71] running compare/window_running_sum/sqlite
+[37/71] done    compare/window_running_sum/sqlite · median=6.02 ms · 1660957.1 rows/s
+[38/71] running compare/window_running_sum/duckdb
+[38/71] done    compare/window_running_sum/duckdb · median=2.97 ms · 3362003.4 rows/s
+[39/71] running compare/window_rank/lin
+[39/71] done    compare/window_rank/lin · median=440.66 us · 22693162.1 rows/s
+[40/71] running compare/window_rank/lin_batch
+[40/71] done    compare/window_rank/lin_batch · median=369.24 us · 27082307.9 rows/s
+[41/71] running compare/window_rank/sqlite
+[41/71] done    compare/window_rank/sqlite · median=4.64 ms · 2153200.2 rows/s
+[42/71] running compare/window_rank/duckdb
+[42/71] done    compare/window_rank/duckdb · median=2.16 ms · 4624767.2 rows/s
+[43/71] running compare/agg_sum_by/lin
+[43/71] done    compare/agg_sum_by/lin · median=21.11 us · 473781382.5 rows/s
+[44/71] running compare/agg_sum_by/sqlite
+[44/71] done    compare/agg_sum_by/sqlite · median=1.33 ms · 7535437.3 rows/s
+[45/71] running compare/agg_sum_by/duckdb
+[45/71] done    compare/agg_sum_by/duckdb · median=307.50 us · 32520298.8 rows/s
+[46/71] running compare/agg_count_by/lin
+[46/71] done    compare/agg_count_by/lin · median=2.37 us · 4225147550.1 rows/s
+[47/71] running compare/agg_count_by/sqlite
+[47/71] done    compare/agg_count_by/sqlite · median=227.72 us · 43913312.9 rows/s
+[48/71] running compare/agg_count_by/duckdb
+[48/71] done    compare/agg_count_by/duckdb · median=233.34 us · 42856170.9 rows/s
+[49/71] running compare/insert_bulk_1k/lin
+[49/71] done    compare/insert_bulk_1k/lin · median=318.37 us · 3141000.7 rows/s
+[50/71] running compare/insert_bulk_1k/sqlite
+[50/71] done    compare/insert_bulk_1k/sqlite · median=810.17 us · 1234313.8 rows/s
+[51/71] running compare/insert_bulk_1k/duckdb
+[51/71] done    compare/insert_bulk_1k/duckdb · median=139.35 ms · 7175.9 rows/s
+[52/71] running compare/insert_bulk_10k/lin
+[52/71] done    compare/insert_bulk_10k/lin · median=2.67 ms · 3743244.8 rows/s
+[53/71] running compare/insert_bulk_10k/sqlite
+[53/71] done    compare/insert_bulk_10k/sqlite · median=10.53 ms · 949594.4 rows/s
+[54/71] running compare/insert_bulk_10k/duckdb
+[54/71] done    compare/insert_bulk_10k/duckdb · median=1439.34 ms · 6947.6 rows/s
+[55/71] running compare/insert_native_1k/duckdb_appender
+[55/71] done    compare/insert_native_1k/duckdb_appender · median=1.45 ms · 690121.1 rows/s
+[56/71] running compare/insert_native_10k/duckdb_appender
+[56/71] done    compare/insert_native_10k/duckdb_appender · median=10.18 ms · 982203.7 rows/s
+[57/71] running compare/append_log_1k/lin
+[57/71] done    compare/append_log_1k/lin · median=38.90 us · 25705402.4 rows/s
+[58/71] running compare/append_log_1k/sqlite
+[58/71] done    compare/append_log_1k/sqlite · median=402.62 us · 2483732.3 rows/s
+[59/71] running compare/append_log_1k/duckdb
+[59/71] done    compare/append_log_1k/duckdb · median=838.04 us · 1193258.0 rows/s
+[60/71] running compare/append_log_10k/lin
+[60/71] done    compare/append_log_10k/lin · median=372.92 us · 26815654.4 rows/s
+[61/71] running compare/append_log_10k/sqlite
+[61/71] done    compare/append_log_10k/sqlite · median=4.59 ms · 2176476.1 rows/s
+[62/71] running compare/append_log_10k/duckdb
+[62/71] done    compare/append_log_10k/duckdb · median=5.11 ms · 1956213.5 rows/s
+[63/71] running compare/group_commit_16/lin_sequential_full
+[63/71] done    compare/group_commit_16/lin_sequential_full · median=2.91 ms · 5494.6 commits/s
+[64/71] running compare/group_commit_16/lin_grouped_full
+[64/71] done    compare/group_commit_16/lin_grouped_full · median=210.90 us · 75865.0 statements/s
+[65/71] running compare/plan_dnf_6/lin
+[65/71] done    compare/plan_dnf_6/lin · median=4.54 us
+[66/71] running compare/plan_dnf_10/lin
+[66/71] done    compare/plan_dnf_10/lin · median=7.06 us
+[67/71] running compare/plan_dnf_14/lin
+[67/71] done    compare/plan_dnf_14/lin · median=8.61 us
+[68/71] running compare/graph_depth_1/lin
+[68/71] done    compare/graph_depth_1/lin · median=99.53 ns
+[69/71] running compare/graph_depth_2/lin
+[69/71] done    compare/graph_depth_2/lin · median=121.01 ns
+[70/71] running compare/graph_depth_3/lin
+[70/71] done    compare/graph_depth_3/lin · median=153.71 ns
+[71/71] running compare/reader_snapshot/lin
+[71/71] done    compare/reader_snapshot/lin · median=141.91 ns

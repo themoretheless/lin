@@ -1,0 +1,500 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index f8474f702..931575ed9 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -31,6 +31,8 @@
+ - An `update` on a collection with extended validation (constraints or schema rules) patched every matched row twice — once for the checks and again for the write, re-running the row clone and any re-embedding. The patched rows are now validated once and then applied as built; a failing check aborts before any row is written.
+ - Generated row ids (`id-N`) are now built in a single pre-sized allocation instead of a `format!` round.
+ - Security, durability, and engine audit hardening (`G-01`..`G-06`, `G-11`..`G-13`): `native_disk` schema migrations now promote untouched tables before dropping old segments and fail closed on corrupt `edges.seg`; deferred `docs` deletes invalidate cached `FtsEngineV3` postings immediately; cold `search bm25` and FTS v3 DSL queries evaluate ranked `BM25F` without hydrating tables; `CacheNode::meet` enforces peer-address SSRF guards; `open_from_object_store_with_snapshot` verifies `tombstones_crc`; `DiskEngine::export_portable_backup_file` preserves `catalog_collections` and `constraints`; `CapabilityPolicy::intersect` rejects traversal components; `Transaction` point-DML fast-paths honor declared constraints; `PointGraphPlan` honors trailing projections; Streamable HTTP MCP enforces loopback `Host` anti-DNS-rebinding, CSPRNG session IDs, and bounded SSE queues; and `airbug` dependencies are pinned to an immutable commit SHA.
++- The tiered LSM full-text index published its manifest before the segment names it referenced were guaranteed to survive a crash, so recovery could point at a segment the directory had never recorded. Saving now syncs the segment names first, publishes the manifest, and only then reports success; a failure after the rename (which is already visible) is reported separately so callers keep the published state and every file either manifest may need, and victims retained that way are deleted once a later save proves its rename reached the disk. Tombstone persistence no longer swallows the error, so `LsmFtsIndex::mark_deleted` returns `Result<bool, Error>` instead of `bool`, and retrying an existing tombstone retries its durability.
++- Reopening a database whose reverse relation aliases form a chain (`aaa = reverse mmm`, `mmm = reverse zzz`) failed with `catalog_hash mismatch`: replay applied each alias once, in lexical order, and ignored the error, so the alias whose base sorted after it was missing from the rebuilt catalog. Replay now retries deferred aliases until no further declaration can be applied.
+ 
+ ### Performance
+ 
+diff --git a/Cargo.toml b/Cargo.toml
+index 85d9a585e..fccd59c70 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -88,6 +88,10 @@ harness = false
+ name = "bitmap"
+ harness = false
+ 
++[[bench]]
++name = "durability"
++harness = false
++
+ [profile.release]
+ lto = "thin"
+ codegen-units = 1
+diff --git a/src/fts_engine.rs b/src/fts_engine.rs
+index 5ec525e40..75b2b3fd1 100644
+--- a/src/fts_engine.rs
++++ b/src/fts_engine.rs
+@@ -2791,6 +2791,10 @@ struct LsmState {
+     next_doc_id: u32,
+     runs: Vec<StoredRun>,
+     tombstones: Arc<FxHashSet<u32>>,
++    /// Segment stems dropped by a manifest that was published but not yet
++    /// durably synced. A crash may still restore the previous manifest, so the
++    /// files stay until a later manifest save proves its rename reached the disk.
++    retired: Vec<String>,
+ }
+ 
+ #[derive(Debug, Clone)]
+@@ -2821,13 +2825,20 @@ struct PersistedLsmManifest {
+     tombstones: Vec<u32>,
+ }
+ 
++// A rename can be visible even when its directory sync fails. Callers must retain
++// the published state and every file needed by either manifest in that case.
++enum ManifestSaveError {
++    BeforePublication(Error),
++    Published(Error),
++}
++
+ impl LsmCore {
+     fn manifest_path(data_dir: &Path, collection: &str) -> PathBuf {
+         let safe = collection.replace(['/', '\\', '\0'], "_");
+         data_dir.join(FTS_DIR).join(format!("{safe}_lsm_manifest.json"))
+     }
+ 
+-    fn save_manifest(&self, state: &LsmState) -> Result<(), Error> {
++    fn save_manifest(&self, state: &mut LsmState) -> Result<(), ManifestSaveError> {
+         let mut tombstones: Vec<u32> = state.tombstones.iter().copied().collect();
+         tombstones.sort_unstable();
+         let persisted = PersistedLsmManifest {
+@@ -2848,10 +2859,22 @@ impl LsmCore {
+                 .collect(),
+             tombstones,
+         };
+-        let bytes = serde_json::to_vec(&persisted).map_err(io_err)?;
++        let bytes = serde_json::to_vec(&persisted)
++            .map_err(|err| ManifestSaveError::BeforePublication(io_err(err)))?;
+         let dst = Self::manifest_path(&self.data_dir, &self.collection);
+         let tmp = dst.with_extension("json.tmp");
+-        write_through_tmp(&dst, &tmp, &bytes)
++        let dir = self.data_dir.join(FTS_DIR);
++        // Segment contents are already synced; persist their names before referencing them.
++        crate::persist::sync_dir_checked(&dir).map_err(ManifestSaveError::BeforePublication)?;
++        write_through_tmp(&dst, &tmp, &bytes).map_err(ManifestSaveError::BeforePublication)?;
++        // Victims may only be removed after the manifest rename is durable.
++        crate::persist::sync_dir_checked(&dir).map_err(ManifestSaveError::Published)?;
++        // A durable manifest is the one recovery reads, so segments it no longer
++        // references can go. A failed post-sync keeps them in `retired`.
++        for stem in std::mem::take(&mut state.retired) {
++            self.remove_files(&stem);
++        }
++        Ok(())
+     }
+ 
+     fn remove_files(&self, stem: &str) {
+@@ -3103,14 +3126,26 @@ impl LsmCore {
+             if !purged_ids.is_empty() {
+                 Arc::make_mut(&mut next_state.tombstones).retain(|id| !purged_ids.contains(id));
+             }
+-            if let Err(err) = self.save_manifest(&next_state) {
+-                drop(state);
+-                if let Some(stem) = replacement_stem {
+-                    self.remove_files(&stem);
++            match self.save_manifest(&mut next_state) {
++                Ok(()) => *state = next_state,
++                Err(ManifestSaveError::BeforePublication(err)) => {
++                    drop(state);
++                    if let Some(stem) = replacement_stem {
++                        self.remove_files(&stem);
++                    }
++                    return Err(err);
++                }
++                Err(ManifestSaveError::Published(err)) => {
++                    // Match the visible manifest, but retain the victims: a crash may
++                    // restore the previous manifest, which still references them. They are
++                    // deleted once a later manifest save proves its rename reached the disk.
++                    next_state
++                        .retired
++                        .extend(victims.iter().map(|v| v.info.seg_stem.clone()));
++                    *state = next_state;
++                    return Err(err);
+                 }
+-                return Err(err);
+             }
+-            *state = next_state;
+         }
+         for victim in &victims {
+             self.remove_files(&victim.info.seg_stem);
+@@ -3148,6 +3183,7 @@ impl LsmFtsIndex {
+         validate_fts_collection_name(&collection)?;
+         let data_dir = data_dir.as_ref().to_path_buf();
+         fs::create_dir_all(data_dir.join(FTS_DIR)).map_err(io_err)?;
++        crate::persist::sync_dir_checked(&data_dir)?;
+ 
+         let manifest_path = LsmCore::manifest_path(&data_dir, &collection);
+         let mut init_state = LsmState::default();
+@@ -3249,12 +3285,19 @@ impl LsmFtsIndex {
+                 doc_ids: None,
+             });
+             state.next_doc_id = end;
+-            if let Err(err) = self.core.save_manifest(&state) {
+-                if let Some(popped) = state.runs.pop() {
+-                    self.core.remove_files(&popped.info.seg_stem);
++            match self.core.save_manifest(&mut state) {
++                Ok(()) => {}
++                Err(ManifestSaveError::BeforePublication(err)) => {
++                    if let Some(popped) = state.runs.pop() {
++                        self.core.remove_files(&popped.info.seg_stem);
++                    }
++                    state.next_doc_id = base;
++                    return Err(err);
++                }
++                Err(ManifestSaveError::Published(err)) => {
++                    // The run may already be referenced on disk. Never delete it or reuse its IDs.
++                    return Err(err);
+                 }
+-                state.next_doc_id = base;
+-                return Err(err);
+             }
+             (
+                 base,
+@@ -3314,13 +3357,22 @@ impl LsmFtsIndex {
+         Ok(())
+     }
+ 
+-    pub fn mark_deleted(&self, doc_id: u32) -> bool {
++    /// Persist a tombstone, returning whether it was newly inserted.
++    /// A published tombstone is retained if its directory sync fails; retrying
++    /// an existing tombstone retries durability before returning `Ok(false)`.
++    pub fn mark_deleted(&self, doc_id: u32) -> Result<bool, Error> {
+         let mut state = self.core.state.write().unwrap();
+         let inserted = Arc::make_mut(&mut state.tombstones).insert(doc_id);
+-        if inserted {
+-            let _ = self.core.save_manifest(&state);
++        match self.core.save_manifest(&mut state) {
++            Ok(()) => Ok(inserted),
++            Err(ManifestSaveError::BeforePublication(err)) => {
++                if inserted {
++                    Arc::make_mut(&mut state.tombstones).remove(&doc_id);
++                }
++                Err(err)
++            }
++            Err(ManifestSaveError::Published(err)) => Err(err),
+         }
+-        inserted
+     }
+ 
+     /// Force compaction and return its outcome. Searches and flushes can use the same index meanwhile.
+@@ -3535,6 +3587,192 @@ mod lsm_compaction_tests {
+         row
+     }
+ 
++    #[test]
++    fn open_retries_parent_directory_sync() {
++        use crate::persist::fault_fs::{FaultErrorKind, FaultFs, FaultOp, FaultRule};
++        let dir = std::env::temp_dir().join(format!("lin-lsm-parent-sync-{}", std::process::id()));
++        fs::create_dir_all(&dir).unwrap();
++        let faults = FaultFs::new();
++        let _guard = FaultFs::attach_dir(&dir, &faults);
++        faults.add_rule(FaultRule::after(FaultOp::SyncDir, 0, 1, FaultErrorKind::DirSyncFail));
++        assert!(LsmFtsIndex::open(&dir, "docs", vec!["title".into()]).is_err());
++        faults.clear_rules();
++        let index = LsmFtsIndex::open(&dir, "docs", vec!["title".into()]).unwrap();
++        index.flush_run(&[row()]).unwrap();
++        drop(index);
++        let reopened = LsmFtsIndex::open(&dir, "docs", vec!["title".into()]).unwrap();
++        assert_ids(&reopened, &[0]);
++        drop(reopened);
++        fs::remove_dir_all(dir).unwrap();
++    }
++
++    fn assert_ids(index: &LsmFtsIndex, expected: &[u32]) {
++        for hits in [
++            index.search_bm25f("atomic", 10).unwrap(),
++            index.search_phrase("atomic segment", 10).unwrap(),
++        ] {
++            let mut ids: Vec<_> = hits.into_iter().map(|h| h.doc_id).collect();
++            ids.sort_unstable();
++            assert_eq!(ids, expected);
++        }
++    }
++
++    fn delete_dir_sync_failure(published: bool) {
++        use crate::persist::fault_fs::{FaultErrorKind, FaultFs, FaultOp, FaultRule};
++        let dir = std::env::temp_dir().join(format!(
++            "lin-lsm-delete-sync-{published}-{}-{}",
++            std::process::id(),
++            std::time::SystemTime::now()
++                .duration_since(std::time::UNIX_EPOCH)
++                .unwrap()
++                .as_nanos()
++        ));
++        let open = || LsmFtsIndex::open(&dir, "docs", vec!["title".into()]).unwrap();
++        let index = open();
++        index.flush_run(&[row()]).unwrap();
++        let manifest = LsmCore::manifest_path(&dir, "docs");
++        let previous = fs::read(&manifest).unwrap();
++        let faults = FaultFs::new();
++        let _guard = FaultFs::attach_dir(&dir, &faults);
++        faults.add_rule(FaultRule::after(
++            FaultOp::SyncDir,
++            usize::from(published),
++            1,
++            FaultErrorKind::DirSyncFail,
++        ));
++        assert!(index.mark_deleted(0).is_err());
++        let expected: &[u32] = if published { &[] } else { &[0] };
++        assert_ids(&index, expected);
++        assert_ids(&open(), expected);
++        assert_eq!(fs::read(&manifest).unwrap() == previous, !published);
++
++        // A retry must perform I/O even when the tombstone was already published.
++        // A pre-publication retry failure must not roll back that existing tombstone.
++        faults.clear_rules();
++        faults.add_rule(FaultRule::after(
++            FaultOp::SyncDir,
++            0,
++            1,
++            FaultErrorKind::DirSyncFail,
++        ));
++        assert!(index.mark_deleted(0).is_err());
++        assert_ids(&index, expected);
++        assert_ids(&open(), expected);
++        faults.clear_rules();
++        assert_eq!(index.mark_deleted(0).unwrap(), !published);
++        assert!(!index.mark_deleted(0).unwrap());
++        assert_ids(&index, &[]);
++        drop(index);
++        let reopened = open();
++        assert_ids(&reopened, &[]);
++        assert!(!reopened.mark_deleted(0).unwrap());
++        drop(reopened);
++        fs::remove_dir_all(&dir).unwrap();
++    }
++
++    #[test]
++    fn delete_pre_publication_dir_sync_failure() {
++        delete_dir_sync_failure(false);
++    }
++
++    #[test]
++    fn delete_post_publication_dir_sync_failure() {
++        delete_dir_sync_failure(true);
++    }
++
++    fn dir_sync_failure(compact: bool, published: bool) {
++        use crate::persist::fault_fs::{FaultErrorKind, FaultFs, FaultOp, FaultRule};
++        let dir = std::env::temp_dir().join(format!(
++            "lin-lsm-sync-{compact}-{published}-{}-{}",
++            std::process::id(),
++            std::time::SystemTime::now()
++                .duration_since(std::time::UNIX_EPOCH)
++                .unwrap()
++                .as_nanos()
++        ));
++        let open = || {
++            LsmFtsIndex::open(&dir, "docs", vec!["title".into()])
++                .unwrap()
++                .with_max_runs_per_level(10)
++        };
++        let index = open();
++        index.flush_run(&[row()]).unwrap();
++        let victims: Vec<_> = index.core.state.read().unwrap().runs
++            .iter()
++            .map(|r| r.info.seg_stem.clone())
++            .collect();
++        let manifest = LsmCore::manifest_path(&dir, "docs");
++        let previous = fs::read(&manifest).unwrap();
++        let faults = FaultFs::new();
++        let _guard = FaultFs::attach_dir(&dir, &faults);
++        faults.add_rule(FaultRule::after(
++            FaultOp::SyncDir,
++            usize::from(published),
++            1,
++            FaultErrorKind::DirSyncFail,
++        ));
++        let result = if compact {
++            index.compact_tier(0).map(|_| ())
++        } else {
++            index.flush_run(&[row()]).map(|_| ())
++        };
++        assert!(result.is_err(), "directory sync failure must be reported");
++        assert!(faults.operation_log().iter().any(|op| op.injected.is_some()));
++        if published {
++            assert_ne!(fs::read(&manifest).unwrap(), previous);
++        } else {
++            assert_eq!(fs::read(&manifest).unwrap(), previous);
++        }
++        // Even after publication, the old manifest may survive a crash: keep its files.
++        for stem in &victims {
++            assert!(fts_seg_path(&dir, stem).exists());
++            assert!(fts_seg_bak_path(&dir, stem).exists());
++        }
++        let expected: &[u32] = if !compact && published { &[0, 1] } else { &[0] };
++        assert_ids(&index, expected);
++        let reopened = open();
++        assert_ids(&reopened, expected);
++        assert_eq!(reopened.core.state.read().unwrap().next_doc_id, expected.len() as u32);
++        drop(reopened);
++        faults.clear_rules();
++        if compact {
++            assert_eq!(index.compact_tier(if published { 1 } else { 0 }).unwrap(), 1);
++            // The retained victims are unlinked once a later manifest is durable; only
++            // the deferred list can reclaim them after a published-but-unsynced save.
++            for stem in &victims {
++                assert!(!fts_seg_path(&dir, stem).exists());
++                assert!(!fts_seg_bak_path(&dir, stem).exists());
++            }
++        }
++        let next = expected.len() as u32;
++        assert_eq!(index.flush_run(&[row()]).unwrap(), (next, next + 1));
++        let expected: Vec<_> = (0..=next).collect();
++        assert_ids(&index, &expected);
++        drop(index);
++        assert_ids(&open(), &expected);
++        fs::remove_dir_all(&dir).unwrap();
++    }
++
++    #[test]
++    fn flush_pre_publication_dir_sync_failure() {
++        dir_sync_failure(false, false);
++    }
++
++    #[test]
++    fn flush_post_publication_dir_sync_failure() {
++        dir_sync_failure(false, true);
++    }
++
++    #[test]
++    fn compaction_pre_publication_dir_sync_failure() {
++        dir_sync_failure(true, false);
++    }
++
++    #[test]
++    fn compaction_post_publication_dir_sync_failure() {
++        dir_sync_failure(true, true);
++    }
++
+     #[test]
+     fn failed_compaction_keeps_search_results() {
+         let dir = std::env::temp_dir().join(format!("lin-lsm-fault-{}", std::process::id()));
+@@ -3621,7 +3859,7 @@ mod lsm_compaction_tests {
+             started.recv_timeout(timeout).unwrap();
+             assert_eq!(shared.search_bm25f("atomic", 10).unwrap().len(), 3);
+             assert_eq!(shared.flush_run(&[row()]).unwrap(), (3, 4));
+-            assert!(shared.mark_deleted(1));
++            assert!(shared.mark_deleted(1).unwrap());
+             let ids = |hits: Vec<FtsScoredHit>| {
+                 let mut ids: Vec<_> = hits.into_iter().map(|h| h.doc_id).collect();
+                 ids.sort_unstable();
+diff --git a/src/store/checkpoint.rs b/src/store/checkpoint.rs
+index 4c8b09973..2e18f9158 100644
+--- a/src/store/checkpoint.rs
++++ b/src/store/checkpoint.rs
+@@ -1316,12 +1316,24 @@ impl Store {
+                 fields,
+             });
+         }
+-        for r in self.extra_rels.values().filter(|r| r.reverse_of.is_some()) {
+-            if let Some(of) = &r.reverse_of {
+-                let _ = cat.apply_decl(&Decl::RelReverse {
++        // Reverse aliases may depend on other aliases that sort after them. Retry
++        // deferred declarations until resolved, stopping if no progress is possible.
++        let mut pending: Vec<_> = self
++            .extra_rels
++            .values()
++            .filter_map(|r| r.reverse_of.as_ref().map(|of| (r, of)))
++            .collect();
++        while !pending.is_empty() {
++            let before = pending.len();
++            pending.retain(|(r, of)| {
++                cat.apply_decl(&Decl::RelReverse {
+                     name: r.name.clone(),
+-                    of: of.clone(),
+-                });
++                    of: (*of).clone(),
++                })
++                .is_err()
++            });
++            if pending.len() == before {
++                break;
+             }
+         }
+         for idx in self.extra_indexes.values() {
+diff --git a/tests/gap_closure_waves_qualification.rs b/tests/gap_closure_waves_qualification.rs
+index e600baacd..1759bc86a 100644
+--- a/tests/gap_closure_waves_qualification.rs
++++ b/tests/gap_closure_waves_qualification.rs
+@@ -679,7 +679,7 @@ fn streamvbyte_simd_codec_and_lsm_fts_tiered_compaction() {
+     assert_eq!(pre_compact_readers.len(), 3);
+ 
+     // Tombstone doc_id 0 ("d0") without rewriting any L0 segment:
+-    assert!(lsm.mark_deleted(0));
++    assert!(lsm.mark_deleted(0).unwrap());
+     let hits_before = lsm.search_bm25f("quorum", 10).unwrap();
+     assert_eq!(hits_before.len(), 1);
+     assert_eq!(hits_before[0].doc_id, 3, "deleted doc 0 must be filtered, doc 3 must match");
+diff --git a/tests/gap_improve_round1_qualification.rs b/tests/gap_improve_round1_qualification.rs
+index 0b3c64c3a..0087b70d1 100644
+--- a/tests/gap_improve_round1_qualification.rs
++++ b/tests/gap_improve_round1_qualification.rs
+@@ -12,7 +12,7 @@
+ //! - `S-04`: Atomic `Db::upsert_property_edge` with typed `rel` validation and `Cell::Float` weights,
+ //!   `Step::ShortestPath` unweighted RLS enforcement, `wcoj_triangles` per-endpoint cross-collection RLS,
+ //!   `optional match` cyclic start-alias preservation, WCOJ alias collision & `uri` dual-key safety,
+-//!   `PointGraphPlan` cold target collection fallback, `RelReverse` lexicographic replay order,
++//!   `PointGraphPlan` cold target collection fallback, chained `RelReverse` replay order,
+ //!   `native_disk` `catalog_rels` persistence, `MigrationPlan::RenameCollection` rewriting `rel` endpoints,
+ //!   `Transaction` cold overlay `NamedConstraint` enforcement, and `ShardedCluster` reverse/chunked hops;
+ //! - `S-05`: `LsmFtsIndex` manifest persistence across reopen + sparse gap compaction without RAM blowup +
+@@ -601,6 +601,45 @@ fn s04_graph_2_atomic_typed_edge_rls_shortest_path_optional_match_wcoj_native_re
+     let _ = cluster.shutdown().unwrap();
+ }
+ 
++#[test]
++fn s04_reverse_alias_chain_survives_checkpoint_reopen() {
++    let dir = unique_temp_dir("s04-reverse-chain");
++    let expected = [
++        ("zzz", None, "sources", "targets"),
++        ("mmm", Some("zzz"), "targets", "sources"),
++        ("aaa", Some("mmm"), "sources", "targets"),
++    ];
++    {
++        let mut db = Db::open(&dir).unwrap();
++        db.run("col sources { id: text }\ncol targets { id: text }")
++            .unwrap();
++        // Each declaration is valid when issued, but replay applies the snapshot's aliases
++        // in lexical order, so `aaa` is restored before the alias it reverses (`mmm`).
++        db.run("rel zzz: sources -> targets").unwrap();
++        db.run("rel mmm = reverse zzz").unwrap();
++        db.run("rel aaa = reverse mmm").unwrap();
++        for (name, reverse_of, from, to) in expected {
++            let rel = db.catalog.rel(name).unwrap();
++            assert_eq!(rel.reverse_of.as_deref(), reverse_of);
++            assert_eq!(rel.from_col.as_deref(), Some(from));
++            assert_eq!(rel.to_col.as_deref(), Some(to));
++        }
++        db.checkpoint().unwrap();
++        db.close().unwrap();
++    }
++    {
++        let mut db = Db::open(&dir).unwrap();
++        for (name, reverse_of, from, to) in expected {
++            let rel = db.catalog.rel(name).unwrap_or_else(|| panic!("missing rel {name}"));
++            assert_eq!(rel.reverse_of.as_deref(), reverse_of);
++            assert_eq!(rel.from_col.as_deref(), Some(from));
++            assert_eq!(rel.to_col.as_deref(), Some(to));
++        }
++        db.close().unwrap();
++    }
++    let _ = std::fs::remove_dir_all(&dir);
++}
++
+ #[test]
+ fn s05_s06_lsm_fts_persistence_cold_fts_savepoint_cache_and_columnar_optimizations() {
+     // 1. `LsmFtsIndex` persists runs & tombstones across reopen, compacts sparse runs densely,
+@@ -624,7 +663,7 @@ fn s05_s06_lsm_fts_persistence_cold_fts_savepoint_cache_and_columnar_optimizatio
+         // Automatic compaction runs on a worker thread; settle it before tombstoning.
+         idx.wait_for_compaction().unwrap();
+         for del_id in 5..10 {
+-            assert!(idx.mark_deleted(del_id));
++            assert!(idx.mark_deleted(del_id).unwrap());
+         }
+         idx.compact_tier(0).unwrap();
+         idx.compact_tier(1).unwrap();

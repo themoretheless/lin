@@ -1,0 +1,30 @@
+date_utc: 2026-12-09T17:36:51Z
+host: macOS 27.3 arm64 | Apple M4 Max | 16 cores
+git_rev: 7fd14cf11e3917146da603fc316a43f7aeaa03e2
+git_branch: main
+cargo-airbug-bench: cargo airbug-bench 0.8.0
+worker: airbug-bench 0.11.0 (run.json provenance)
+runs:
+  suite: raw/airbug-with-sync-6x/0-lin-durability — 6 processes, 20 cases, 960 observations
+  paired: raw/ab-paired-10 — 10 pairs, 9 cases, 1440 observations
+  sweep: raw/ci — 71 cases
+binaries:
+5d5194a672afc45cc12deec63ffafa44afb2fa80519c4d866e4eed260e4e8801  benches/results/2026-12-09-durability-paths/bin-with-sync
+c4be1f1e47cb23f9b5ea703a1095c643243973d501e530a46bd62ec2d031c085  benches/results/2026-12-09-durability-paths/bin-no-sync
+sources:
+271646e4ef603116b7a1b3dfbf74667da9c7001de539f9270f1db05f2f3fd85e  benches/durability.rs
+03f9bd62dd5d25a0b74674f57a7c9bcaf4046b447708cd5af5774a3478216445  Cargo.toml
+b349fe246b23bc889bc72d2e4c382851d6028a20f5577603a74a10951171b56e  src/fts_engine.rs
+c6a8eb337e4702b78071b95e1d77ab2b68a08bbfc49293cf03cc675b14156a07  src/store/checkpoint.rs
+git_status:
+ M CHANGELOG.md
+ M Cargo.toml
+ M docs/benchmark-and-evidence-guide.md
+ M docs/benchmark-history.md
+ M docs/wal-dictionary.md
+ M src/fts_engine.rs
+ M src/store/checkpoint.rs
+ M tests/gap_closure_waves_qualification.rs
+ M tests/gap_improve_round1_qualification.rs
+?? benches/durability.rs
+?? benches/results/2026-12-09-durability-paths/

@@ -1,0 +1,14 @@
+### Bench budget (same-run peers and legacy platform limits)
+
+Run: macos/aarch64; legacy: macos/aarch64.
+Same OS/architecture does not imply identical hardware.
+
+- `compare/point_get/lin`: 17.0 ns/op; legacy 260.0, ratio 0.07x; ok 0.07x
+  - sqlite: win 15.04x (255.3 ns/op)
+  - duckdb: win 8221.30x (139541.6 ns/op)
+- `compare/filter_eq/lin`: 240.6 ns/op; legacy 1040.0, ratio 0.23x; ok 0.23x
+  - sqlite: win 279.22x (67173.2 ns/op)
+  - duckdb: win 730.58x (175760.4 ns/op)
+- `compare/join_inner/lin`: 131294.3 ns/op; legacy 153500.0, ratio 0.86x; ok 0.86x
+  - sqlite: win 15.96x (2095083.5 ns/op)
+  - duckdb: win 10.46x (1373958.5 ns/op)

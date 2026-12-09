@@ -1,0 +1,2297 @@
+{
+  "schema": 1,
+  "id": "1796835188252088000-8603",
+  "status": "complete",
+  "environment": {
+    "arch": "aarch64",
+    "os": "macos"
+  },
+  "provenance": {
+    "airbug.presentation.summary_families.v1": "{}",
+    "airbug.presentation.summary_scales.v1": "{\"durability/lsm_manifest/compact_l0_8_runs\":\"linear\",\"durability/lsm_manifest/flush_128_docs\":\"linear\",\"durability/lsm_manifest/flush_16_docs\":\"linear\",\"durability/lsm_manifest/flush_1_docs\":\"linear\",\"durability/lsm_manifest/reopen_8_runs\":\"linear\",\"durability/quorum/record_ack_5_of_5\":\"linear\",\"durability/quorum/wait_satisfied_3_of_5\":\"linear\",\"durability/reverse_alias/open_chain_32\":\"linear\",\"durability/reverse_alias/open_chain_64\":\"linear\",\"durability/reverse_alias/open_chain_8\":\"linear\",\"durability/reverse_alias/open_flat_32\":\"linear\",\"durability/wal_frame/aead_open_4kb\":\"linear\",\"durability/wal_frame/aead_open_64kb\":\"linear\",\"durability/wal_frame/aead_seal_4kb\":\"linear\",\"durability/wal_frame/aead_seal_64kb\":\"linear\",\"durability/wal_frame/plain_encode_4kb\":\"linear\"}",
+    "bench_version": "0.11.0",
+    "samples": "8",
+    "timer.clock": "os",
+    "timer.os.calibration.empty_interval_ns": "0",
+    "timer.os.calibration.loop_batch_ns": "2750",
+    "timer.os.calibration.loop_iterations": "10000",
+    "timer.os.calibration.loop_trials": "100",
+    "timer.os.calibration.observed_resolution_ns": "41",
+    "timer.os.calibration.resolution_delay_iterations": "0",
+    "timer.os.calibration.resolution_status": "observed",
+    "timer.os.calibration.resolution_trials": "256",
+    "timer.os.calibration.trials": "256",
+    "timer.overhead_policy": "raw; no subtraction",
+    "warmup_ns": "10000000"
+  },
+  "cases": [
+    {
+      "id": "durability/lsm_manifest/flush_1_docs",
+      "contract": {
+        "batch.policy": "Iterations(1)",
+        "completion": "synchronous function return",
+        "execution.mode": "benchmark",
+        "lifecycle": "fresh borrowed input; setup/input drop excluded; explicit batch policy",
+        "output.drop": "outside",
+        "param.docs": "1",
+        "sample_target_ns": "1000000",
+        "samples": "8",
+        "sampling.count_unit": "batches",
+        "sampling.iterations": "calibrated",
+        "sampling.max_time_ns": "unlimited",
+        "sampling.min_time_ns": "0",
+        "sampling.mode": "flat",
+        "sampling.requested_mode": "flat",
+        "sampling.requested_samples": "8",
+        "sampling.time_accounting": "workload_wall",
+        "tag.durability": "true",
+        "tag.lsm": "true",
+        "timer.clock": "os",
+        "timer.overhead_policy": "raw",
+        "warmup_ns": "10000000",
+        "work.count": "1",
+        "work.counter.docs": "1",
+        "work.unit": "docs"
+      },
+      "metrics": [
+        {
+          "id": "wall",
+          "unit": "ns",
+          "scope": "current thread wall clock; scheduler included",
+          "phase": "measurement",
+          "statistic": "batch_total",
+          "direction": "lower"
+        }
+      ]
+    },
+    {
+      "id": "durability/lsm_manifest/flush_16_docs",
+      "contract": {
+        "batch.policy": "Iterations(1)",
+        "completion": "synchronous function return",
+        "execution.mode": "benchmark",
+        "lifecycle": "fresh borrowed input; setup/input drop excluded; explicit batch policy",
+        "output.drop": "outside",
+        "param.docs": "16",
+        "sample_target_ns": "1000000",
+        "samples": "8",
+        "sampling.count_unit": "batches",
+        "sampling.iterations": "calibrated",
+        "sampling.max_time_ns": "unlimited",
+        "sampling.min_time_ns": "0",
+        "sampling.mode": "flat",
+        "sampling.requested_mode": "flat",
+        "sampling.requested_samples": "8",
+        "sampling.time_accounting": "workload_wall",
+        "tag.durability": "true",
+        "tag.lsm": "true",
+        "timer.clock": "os",
+        "timer.overhead_policy": "raw",
+        "warmup_ns": "10000000",
+        "work.count": "16",
+        "work.counter.docs": "16",
+        "work.unit": "docs"
+      },
+      "metrics": [
+        {
+          "id": "wall",
+          "unit": "ns",
+          "scope": "current thread wall clock; scheduler included",
+          "phase": "measurement",
+          "statistic": "batch_total",
+          "direction": "lower"
+        }
+      ]
+    },
+    {
+      "id": "durability/lsm_manifest/flush_128_docs",
+      "contract": {
+        "batch.policy": "Iterations(1)",
+        "completion": "synchronous function return",
+        "execution.mode": "benchmark",
+        "lifecycle": "fresh borrowed input; setup/input drop excluded; explicit batch policy",
+        "output.drop": "outside",
+        "param.docs": "128",
+        "sample_target_ns": "1000000",
+        "samples": "8",
+        "sampling.count_unit": "batches",
+        "sampling.iterations": "calibrated",
+        "sampling.max_time_ns": "unlimited",
+        "sampling.min_time_ns": "0",
+        "sampling.mode": "flat",
+        "sampling.requested_mode": "flat",
+        "sampling.requested_samples": "8",
+        "sampling.time_accounting": "workload_wall",
+        "tag.durability": "true",
+        "tag.lsm": "true",
+        "timer.clock": "os",
+        "timer.overhead_policy": "raw",
+        "warmup_ns": "10000000",
+        "work.count": "128",
+        "work.counter.docs": "128",
+        "work.unit": "docs"
+      },
+      "metrics": [
+        {
+          "id": "wall",
+          "unit": "ns",
+          "scope": "current thread wall clock; scheduler included",
+          "phase": "measurement",
+          "statistic": "batch_total",
+          "direction": "lower"
+        }
+      ]
+    },
+    {
+      "id": "durability/lsm_manifest/compact_l0_8_runs",
+      "contract": {
+        "batch.policy": "Iterations(1)",
+        "completion": "synchronous function return",
+        "execution.mode": "benchmark",
+        "lifecycle": "fresh borrowed input; setup/input drop excluded; explicit batch policy",
+        "output.drop": "outside",
+        "param.docs_per_run": "16",
+        "param.runs": "8",
+        "sample_target_ns": "1000000",
+        "samples": "8",
+        "sampling.count_unit": "batches",
+        "sampling.iterations": "calibrated",
+        "sampling.max_time_ns": "unlimited",
+        "sampling.min_time_ns": "0",
+        "sampling.mode": "flat",
+        "sampling.requested_mode": "flat",
+        "sampling.requested_samples": "8",
+        "sampling.time_accounting": "workload_wall",
+        "tag.durability": "true",
+        "tag.lsm": "true",
+        "timer.clock": "os",
+        "timer.overhead_policy": "raw",
+        "warmup_ns": "10000000"
+      },
+      "metrics": [
+        {
+          "id": "wall",
+          "unit": "ns",
+          "scope": "current thread wall clock; scheduler included",
+          "phase": "measurement",
+          "statistic": "batch_total",
+          "direction": "lower"
+        }
+      ]
+    },
+    {
+      "id": "durability/lsm_manifest/reopen_8_runs",
+      "contract": {
+        "batch.policy": "Iterations(1)",
+        "completion": "synchronous function return",
+        "execution.mode": "benchmark",
+        "input.ownership": "moved; setup excluded; consumed input drop inside operation",
+        "lifecycle": "fresh owned input; setup excluded; consumed input drop inside operation",
+        "output.drop": "outside",
+        "param.docs": "128",
+        "param.runs": "8",
+        "sample_target_ns": "1000000",
+        "samples": "8",
+        "sampling.count_unit": "batches",
+        "sampling.iterations": "calibrated",
+        "sampling.max_time_ns": "unlimited",
+        "sampling.min_time_ns": "0",
+        "sampling.mode": "flat",
+        "sampling.requested_mode": "flat",
+        "sampling.requested_samples": "8",
+        "sampling.time_accounting": "workload_wall",
+        "tag.durability": "true",
+        "tag.lsm": "true",
+        "timer.clock": "os",
+        "timer.overhead_policy": "raw",
+        "warmup_ns": "10000000"
+      },
+      "metrics": [
+        {
+          "id": "wall",
+          "unit": "ns",
+          "scope": "current thread wall clock; scheduler included",
+          "phase": "measurement",
+          "statistic": "batch_total",
+          "direction": "lower"
+        }
+      ]
+    },
+    {
+      "id": "durability/reverse_alias/open_flat_32",
+      "contract": {
+        "batch.policy": "Iterations(1)",
+        "completion": "synchronous function return",
+        "execution.mode": "benchmark",
+        "input.ownership": "moved; setup excluded; consumed input drop inside operation",
+        "lifecycle": "fresh owned input; setup excluded; consumed input drop inside operation",
+        "output.drop": "outside",
+        "param.aliases": "32",
+        "param.shape": "flat_32",
+        "sample_target_ns": "1000000",
+        "samples": "8",
+        "sampling.count_unit": "batches",
+        "sampling.iterations": "calibrated",
+        "sampling.max_time_ns": "unlimited",
+        "sampling.min_time_ns": "0",
+        "sampling.mode": "flat",
+        "sampling.requested_mode": "flat",
+        "sampling.requested_samples": "8",
+        "sampling.time_accounting": "workload_wall",
+        "tag.catalog": "true",
+        "tag.durability": "true",
+        "timer.clock": "os",
+        "timer.overhead_policy": "raw",
+        "warmup_ns": "10000000"
+      },
+      "metrics": [
+        {
+          "id": "wall",
+          "unit": "ns",
+          "scope": "current thread wall clock; scheduler included",
+          "phase": "measurement",
+          "statistic": "batch_total",
+          "direction": "lower"
+        }
+      ]
+    },
+    {
+      "id": "durability/reverse_alias/open_chain_8",
+      "contract": {
+        "batch.policy": "Iterations(1)",
+        "completion": "synchronous function return",
+        "execution.mode": "benchmark",
+        "input.ownership": "moved; setup excluded; consumed input drop inside operation",
+        "lifecycle": "fresh owned input; setup excluded; consumed input drop inside operation",
+        "output.drop": "outside",
+        "param.aliases": "8",
+        "param.shape": "chain_8",
+        "sample_target_ns": "1000000",
+        "samples": "8",
+        "sampling.count_unit": "batches",
+        "sampling.iterations": "calibrated",
+        "sampling.max_time_ns": "unlimited",
+        "sampling.min_time_ns": "0",
+        "sampling.mode": "flat",
+        "sampling.requested_mode": "flat",
+        "sampling.requested_samples": "8",
+        "sampling.time_accounting": "workload_wall",
+        "tag.catalog": "true",
+        "tag.durability": "true",
+        "timer.clock": "os",
+        "timer.overhead_policy": "raw",
+        "warmup_ns": "10000000"
+      },
+      "metrics": [
+        {
+          "id": "wall",
+          "unit": "ns",
+          "scope": "current thread wall clock; scheduler included",
+          "phase": "measurement",
+          "statistic": "batch_total",
+          "direction": "lower"
+        }
+      ]
+    },
+    {
+      "id": "durability/reverse_alias/open_chain_32",
+      "contract": {
+        "batch.policy": "Iterations(1)",
+        "completion": "synchronous function return",
+        "execution.mode": "benchmark",
+        "input.ownership": "moved; setup excluded; consumed input drop inside operation",
+        "lifecycle": "fresh owned input; setup excluded; consumed input drop inside operation",
+        "output.drop": "outside",
+        "param.aliases": "32",
+        "param.shape": "chain_32",
+        "sample_target_ns": "1000000",
+        "samples": "8",
+        "sampling.count_unit": "batches",
+        "sampling.iterations": "calibrated",
+        "sampling.max_time_ns": "unlimited",
+        "sampling.min_time_ns": "0",
+        "sampling.mode": "flat",
+        "sampling.requested_mode": "flat",
+        "sampling.requested_samples": "8",
+        "sampling.time_accounting": "workload_wall",
+        "tag.catalog": "true",
+        "tag.durability": "true",
+        "timer.clock": "os",
+        "timer.overhead_policy": "raw",
+        "warmup_ns": "10000000"
+      },
+      "metrics": [
+        {
+          "id": "wall",
+          "unit": "ns",
+          "scope": "current thread wall clock; scheduler included",
+          "phase": "measurement",
+          "statistic": "batch_total",
+          "direction": "lower"
+        }
+      ]
+    },
+    {
+      "id": "durability/reverse_alias/open_chain_64",
+      "contract": {
+        "batch.policy": "Iterations(1)",
+        "completion": "synchronous function return",
+        "execution.mode": "benchmark",
+        "input.ownership": "moved; setup excluded; consumed input drop inside operation",
+        "lifecycle": "fresh owned input; setup excluded; consumed input drop inside operation",
+        "output.drop": "outside",
+        "param.aliases": "64",
+        "param.shape": "chain_64",
+        "sample_target_ns": "1000000",
+        "samples": "8",
+        "sampling.count_unit": "batches",
+        "sampling.iterations": "calibrated",
+        "sampling.max_time_ns": "unlimited",
+        "sampling.min_time_ns": "0",
+        "sampling.mode": "flat",
+        "sampling.requested_mode": "flat",
+        "sampling.requested_samples": "8",
+        "sampling.time_accounting": "workload_wall",
+        "tag.catalog": "true",
+        "tag.durability": "true",
+        "timer.clock": "os",
+        "timer.overhead_policy": "raw",
+        "warmup_ns": "10000000"
+      },
+      "metrics": [
+        {
+          "id": "wall",
+          "unit": "ns",
+          "scope": "current thread wall clock; scheduler included",
+          "phase": "measurement",
+          "statistic": "batch_total",
+          "direction": "lower"
+        }
+      ]
+    },
+    {
+      "id": "durability/wal_frame/plain_encode_4kb",
+      "contract": {
+        "completion": "synchronous function return",
+        "execution.mode": "benchmark",
+        "lifecycle": "reused closure state; output drop included",
+        "sample_target_ns": "1000000",
+        "samples": "8",
+        "sampling.count_unit": "batches",
+        "sampling.iterations": "calibrated",
+        "sampling.max_time_ns": "unlimited",
+        "sampling.min_time_ns": "0",
+        "sampling.mode": "flat",
+        "sampling.requested_mode": "flat",
+        "sampling.requested_samples": "8",
+        "sampling.time_accounting": "workload_wall",
+        "tag.durability": "true",
+        "tag.wal": "true",
+        "timer.clock": "os",
+        "timer.overhead_policy": "raw",
+        "warmup_ns": "10000000"
+      },
+      "metrics": [
+        {
+          "id": "wall",
+          "unit": "ns",
+          "scope": "current thread wall clock; scheduler included",
+          "phase": "measurement",
+          "statistic": "batch_total",
+          "direction": "lower"
+        }
+      ]
+    },
+    {
+      "id": "durability/wal_frame/aead_seal_4kb",
+      "contract": {
+        "completion": "synchronous function return",
+        "execution.mode": "benchmark",
+        "lifecycle": "reused closure state; output drop included",
+        "param.bytes": "4096",
+        "sample_target_ns": "1000000",
+        "samples": "8",
+        "sampling.count_unit": "batches",
+        "sampling.iterations": "calibrated",
+        "sampling.max_time_ns": "unlimited",
+        "sampling.min_time_ns": "0",
+        "sampling.mode": "flat",
+        "sampling.requested_mode": "flat",
+        "sampling.requested_samples": "8",
+        "sampling.time_accounting": "workload_wall",
+        "tag.durability": "true",
+        "tag.wal": "true",
+        "timer.clock": "os",
+        "timer.overhead_policy": "raw",
+        "warmup_ns": "10000000",
+        "work.count": "4096",
+        "work.counter.bytes": "4096",
+        "work.unit": "bytes"
+      },
+      "metrics": [
+        {
+          "id": "wall",
+          "unit": "ns",
+          "scope": "current thread wall clock; scheduler included",
+          "phase": "measurement",
+          "statistic": "batch_total",
+          "direction": "lower"
+        }
+      ]
+    },
+    {
+      "id": "durability/wal_frame/aead_open_4kb",
+      "contract": {
+        "completion": "synchronous function return",
+        "execution.mode": "benchmark",
+        "lifecycle": "reused closure state; output drop included",
+        "param.bytes": "4096",
+        "sample_target_ns": "1000000",
+        "samples": "8",
+        "sampling.count_unit": "batches",
+        "sampling.iterations": "calibrated",
+        "sampling.max_time_ns": "unlimited",
+        "sampling.min_time_ns": "0",
+        "sampling.mode": "flat",
+        "sampling.requested_mode": "flat",
+        "sampling.requested_samples": "8",
+        "sampling.time_accounting": "workload_wall",
+        "tag.durability": "true",
+        "tag.wal": "true",
+        "timer.clock": "os",
+        "timer.overhead_policy": "raw",
+        "warmup_ns": "10000000",
+        "work.count": "4096",
+        "work.counter.bytes": "4096",
+        "work.unit": "bytes"
+      },
+      "metrics": [
+        {
+          "id": "wall",
+          "unit": "ns",
+          "scope": "current thread wall clock; scheduler included",
+          "phase": "measurement",
+          "statistic": "batch_total",
+          "direction": "lower"
+        }
+      ]
+    },
+    {
+      "id": "durability/wal_frame/aead_seal_64kb",
+      "contract": {
+        "completion": "synchronous function return",
+        "execution.mode": "benchmark",
+        "lifecycle": "reused closure state; output drop included",
+        "param.bytes": "65536",
+        "sample_target_ns": "1000000",
+        "samples": "8",
+        "sampling.count_unit": "batches",
+        "sampling.iterations": "calibrated",
+        "sampling.max_time_ns": "unlimited",
+        "sampling.min_time_ns": "0",
+        "sampling.mode": "flat",
+        "sampling.requested_mode": "flat",
+        "sampling.requested_samples": "8",
+        "sampling.time_accounting": "workload_wall",
+        "tag.durability": "true",
+        "tag.wal": "true",
+        "timer.clock": "os",
+        "timer.overhead_policy": "raw",
+        "warmup_ns": "10000000",
+        "work.count": "65536",
+        "work.counter.bytes": "65536",
+        "work.unit": "bytes"
+      },
+      "metrics": [
+        {
+          "id": "wall",
+          "unit": "ns",
+          "scope": "current thread wall clock; scheduler included",
+          "phase": "measurement",
+          "statistic": "batch_total",
+          "direction": "lower"
+        }
+      ]
+    },
+    {
+      "id": "durability/wal_frame/aead_open_64kb",
+      "contract": {
+        "completion": "synchronous function return",
+        "execution.mode": "benchmark",
+        "lifecycle": "reused closure state; output drop included",
+        "param.bytes": "65536",
+        "sample_target_ns": "1000000",
+        "samples": "8",
+        "sampling.count_unit": "batches",
+        "sampling.iterations": "calibrated",
+        "sampling.max_time_ns": "unlimited",
+        "sampling.min_time_ns": "0",
+        "sampling.mode": "flat",
+        "sampling.requested_mode": "flat",
+        "sampling.requested_samples": "8",
+        "sampling.time_accounting": "workload_wall",
+        "tag.durability": "true",
+        "tag.wal": "true",
+        "timer.clock": "os",
+        "timer.overhead_policy": "raw",
+        "warmup_ns": "10000000",
+        "work.count": "65536",
+        "work.counter.bytes": "65536",
+        "work.unit": "bytes"
+      },
+      "metrics": [
+        {
+          "id": "wall",
+          "unit": "ns",
+          "scope": "current thread wall clock; scheduler included",
+          "phase": "measurement",
+          "statistic": "batch_total",
+          "direction": "lower"
+        }
+      ]
+    },
+    {
+      "id": "durability/quorum/record_ack_5_of_5",
+      "contract": {
+        "completion": "synchronous function return",
+        "execution.mode": "benchmark",
+        "lifecycle": "reused closure state; output drop included",
+        "param.followers": "5",
+        "sample_target_ns": "1000000",
+        "samples": "8",
+        "sampling.count_unit": "batches",
+        "sampling.iterations": "calibrated",
+        "sampling.max_time_ns": "unlimited",
+        "sampling.min_time_ns": "0",
+        "sampling.mode": "flat",
+        "sampling.requested_mode": "flat",
+        "sampling.requested_samples": "8",
+        "sampling.time_accounting": "workload_wall",
+        "tag.durability": "true",
+        "tag.quorum": "true",
+        "timer.clock": "os",
+        "timer.overhead_policy": "raw",
+        "warmup_ns": "10000000",
+        "work.count": "5",
+        "work.counter.acks": "5",
+        "work.unit": "acks"
+      },
+      "metrics": [
+        {
+          "id": "wall",
+          "unit": "ns",
+          "scope": "current thread wall clock; scheduler included",
+          "phase": "measurement",
+          "statistic": "batch_total",
+          "direction": "lower"
+        }
+      ]
+    },
+    {
+      "id": "durability/quorum/wait_satisfied_3_of_5",
+      "contract": {
+        "completion": "synchronous function return",
+        "execution.mode": "benchmark",
+        "lifecycle": "reused closure state; output drop included",
+        "param.followers": "5",
+        "param.min_acks": "3",
+        "sample_target_ns": "1000000",
+        "samples": "8",
+        "sampling.count_unit": "batches",
+        "sampling.iterations": "calibrated",
+        "sampling.max_time_ns": "unlimited",
+        "sampling.min_time_ns": "0",
+        "sampling.mode": "flat",
+        "sampling.requested_mode": "flat",
+        "sampling.requested_samples": "8",
+        "sampling.time_accounting": "workload_wall",
+        "tag.durability": "true",
+        "tag.quorum": "true",
+        "timer.clock": "os",
+        "timer.overhead_policy": "raw",
+        "warmup_ns": "10000000"
+      },
+      "metrics": [
+        {
+          "id": "wall",
+          "unit": "ns",
+          "scope": "current thread wall clock; scheduler included",
+          "phase": "measurement",
+          "statistic": "batch_total",
+          "direction": "lower"
+        }
+      ]
+    }
+  ],
+  "observations": [
+    {
+      "case": "durability/lsm_manifest/flush_1_docs",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 0,
+      "value": "11652000",
+      "operations": 1,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/lsm_manifest/flush_1_docs",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 1,
+      "value": "10916750",
+      "operations": 1,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/lsm_manifest/flush_1_docs",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 2,
+      "value": "10711458",
+      "operations": 1,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/lsm_manifest/flush_1_docs",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 3,
+      "value": "10947917",
+      "operations": 1,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/lsm_manifest/flush_1_docs",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 4,
+      "value": "10738334",
+      "operations": 1,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/lsm_manifest/flush_1_docs",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 5,
+      "value": "12943083",
+      "operations": 1,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/lsm_manifest/flush_1_docs",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 6,
+      "value": "12475583",
+      "operations": 1,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/lsm_manifest/flush_1_docs",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 7,
+      "value": "11008750",
+      "operations": 1,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/lsm_manifest/flush_16_docs",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 0,
+      "value": "12376959",
+      "operations": 1,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/lsm_manifest/flush_16_docs",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 1,
+      "value": "11993584",
+      "operations": 1,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/lsm_manifest/flush_16_docs",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 2,
+      "value": "12438667",
+      "operations": 1,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/lsm_manifest/flush_16_docs",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 3,
+      "value": "11534250",
+      "operations": 1,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/lsm_manifest/flush_16_docs",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 4,
+      "value": "12946042",
+      "operations": 1,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/lsm_manifest/flush_16_docs",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 5,
+      "value": "11051750",
+      "operations": 1,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/lsm_manifest/flush_16_docs",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 6,
+      "value": "10440541",
+      "operations": 1,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/lsm_manifest/flush_16_docs",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 7,
+      "value": "15644084",
+      "operations": 1,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/lsm_manifest/flush_128_docs",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 0,
+      "value": "12634458",
+      "operations": 1,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/lsm_manifest/flush_128_docs",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 1,
+      "value": "11539041",
+      "operations": 1,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/lsm_manifest/flush_128_docs",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 2,
+      "value": "11375541",
+      "operations": 1,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/lsm_manifest/flush_128_docs",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 3,
+      "value": "11329792",
+      "operations": 1,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/lsm_manifest/flush_128_docs",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 4,
+      "value": "12441500",
+      "operations": 1,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/lsm_manifest/flush_128_docs",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 5,
+      "value": "11568041",
+      "operations": 1,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/lsm_manifest/flush_128_docs",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 6,
+      "value": "11415250",
+      "operations": 1,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/lsm_manifest/flush_128_docs",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 7,
+      "value": "14674625",
+      "operations": 1,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/lsm_manifest/compact_l0_8_runs",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 0,
+      "value": "11129708",
+      "operations": 1,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/lsm_manifest/compact_l0_8_runs",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 1,
+      "value": "12043333",
+      "operations": 1,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/lsm_manifest/compact_l0_8_runs",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 2,
+      "value": "14361083",
+      "operations": 1,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/lsm_manifest/compact_l0_8_runs",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 3,
+      "value": "13246541",
+      "operations": 1,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/lsm_manifest/compact_l0_8_runs",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 4,
+      "value": "13160000",
+      "operations": 1,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/lsm_manifest/compact_l0_8_runs",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 5,
+      "value": "13157750",
+      "operations": 1,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/lsm_manifest/compact_l0_8_runs",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 6,
+      "value": "14721292",
+      "operations": 1,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/lsm_manifest/compact_l0_8_runs",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 7,
+      "value": "11994959",
+      "operations": 1,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/lsm_manifest/reopen_8_runs",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 0,
+      "value": "4596208",
+      "operations": 1,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/lsm_manifest/reopen_8_runs",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 1,
+      "value": "462042",
+      "operations": 1,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/lsm_manifest/reopen_8_runs",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 2,
+      "value": "386917",
+      "operations": 1,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/lsm_manifest/reopen_8_runs",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 3,
+      "value": "375917",
+      "operations": 1,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/lsm_manifest/reopen_8_runs",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 4,
+      "value": "7300541",
+      "operations": 1,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/lsm_manifest/reopen_8_runs",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 5,
+      "value": "355584",
+      "operations": 1,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/lsm_manifest/reopen_8_runs",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 6,
+      "value": "464625",
+      "operations": 1,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/lsm_manifest/reopen_8_runs",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 7,
+      "value": "4561041",
+      "operations": 1,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/reverse_alias/open_flat_32",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 0,
+      "value": "3536292",
+      "operations": 4,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/reverse_alias/open_flat_32",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 1,
+      "value": "2759876",
+      "operations": 4,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/reverse_alias/open_flat_32",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 2,
+      "value": "2572166",
+      "operations": 4,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/reverse_alias/open_flat_32",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 3,
+      "value": "2896250",
+      "operations": 4,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/reverse_alias/open_flat_32",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 4,
+      "value": "4839125",
+      "operations": 4,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/reverse_alias/open_flat_32",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 5,
+      "value": "2941832",
+      "operations": 4,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/reverse_alias/open_flat_32",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 6,
+      "value": "2759166",
+      "operations": 4,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/reverse_alias/open_flat_32",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 7,
+      "value": "2831834",
+      "operations": 4,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/reverse_alias/open_chain_8",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 0,
+      "value": "1360583",
+      "operations": 2,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/reverse_alias/open_chain_8",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 1,
+      "value": "1448125",
+      "operations": 2,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/reverse_alias/open_chain_8",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 2,
+      "value": "962833",
+      "operations": 2,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/reverse_alias/open_chain_8",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 3,
+      "value": "1461667",
+      "operations": 2,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/reverse_alias/open_chain_8",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 4,
+      "value": "941708",
+      "operations": 2,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/reverse_alias/open_chain_8",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 5,
+      "value": "2063667",
+      "operations": 2,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/reverse_alias/open_chain_8",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 6,
+      "value": "950334",
+      "operations": 2,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/reverse_alias/open_chain_8",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 7,
+      "value": "1962833",
+      "operations": 2,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/reverse_alias/open_chain_32",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 0,
+      "value": "1420999",
+      "operations": 2,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/reverse_alias/open_chain_32",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 1,
+      "value": "1351041",
+      "operations": 2,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/reverse_alias/open_chain_32",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 2,
+      "value": "1319458",
+      "operations": 2,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/reverse_alias/open_chain_32",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 3,
+      "value": "1362625",
+      "operations": 2,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/reverse_alias/open_chain_32",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 4,
+      "value": "1210041",
+      "operations": 2,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/reverse_alias/open_chain_32",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 5,
+      "value": "1202667",
+      "operations": 2,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/reverse_alias/open_chain_32",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 6,
+      "value": "1476874",
+      "operations": 2,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/reverse_alias/open_chain_32",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 7,
+      "value": "1974791",
+      "operations": 2,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/reverse_alias/open_chain_64",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 0,
+      "value": "1224458",
+      "operations": 1,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/reverse_alias/open_chain_64",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 1,
+      "value": "1556000",
+      "operations": 1,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/reverse_alias/open_chain_64",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 2,
+      "value": "1912208",
+      "operations": 1,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/reverse_alias/open_chain_64",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 3,
+      "value": "1360208",
+      "operations": 1,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/reverse_alias/open_chain_64",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 4,
+      "value": "1222083",
+      "operations": 1,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/reverse_alias/open_chain_64",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 5,
+      "value": "1307292",
+      "operations": 1,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/reverse_alias/open_chain_64",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 6,
+      "value": "1741917",
+      "operations": 1,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/reverse_alias/open_chain_64",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 7,
+      "value": "1532084",
+      "operations": 1,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/wal_frame/plain_encode_4kb",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 0,
+      "value": "1334416",
+      "operations": 1024,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/wal_frame/plain_encode_4kb",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 1,
+      "value": "1140500",
+      "operations": 1024,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/wal_frame/plain_encode_4kb",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 2,
+      "value": "1143958",
+      "operations": 1024,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/wal_frame/plain_encode_4kb",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 3,
+      "value": "1144459",
+      "operations": 1024,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/wal_frame/plain_encode_4kb",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 4,
+      "value": "1149250",
+      "operations": 1024,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/wal_frame/plain_encode_4kb",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 5,
+      "value": "1844042",
+      "operations": 1024,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/wal_frame/plain_encode_4kb",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 6,
+      "value": "1992833",
+      "operations": 1024,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/wal_frame/plain_encode_4kb",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 7,
+      "value": "1572458",
+      "operations": 1024,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/wal_frame/aead_seal_4kb",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 0,
+      "value": "1269334",
+      "operations": 128,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/wal_frame/aead_seal_4kb",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 1,
+      "value": "1253417",
+      "operations": 128,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/wal_frame/aead_seal_4kb",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 2,
+      "value": "1254083",
+      "operations": 128,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/wal_frame/aead_seal_4kb",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 3,
+      "value": "1253750",
+      "operations": 128,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/wal_frame/aead_seal_4kb",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 4,
+      "value": "1254625",
+      "operations": 128,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/wal_frame/aead_seal_4kb",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 5,
+      "value": "1265500",
+      "operations": 128,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/wal_frame/aead_seal_4kb",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 6,
+      "value": "3872375",
+      "operations": 128,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/wal_frame/aead_seal_4kb",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 7,
+      "value": "2957750",
+      "operations": 128,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/wal_frame/aead_open_4kb",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 0,
+      "value": "62333",
+      "operations": 4,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/wal_frame/aead_open_4kb",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 1,
+      "value": "61833",
+      "operations": 4,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/wal_frame/aead_open_4kb",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 2,
+      "value": "61834",
+      "operations": 4,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/wal_frame/aead_open_4kb",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 3,
+      "value": "61834",
+      "operations": 4,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/wal_frame/aead_open_4kb",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 4,
+      "value": "61875",
+      "operations": 4,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/wal_frame/aead_open_4kb",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 5,
+      "value": "62000",
+      "operations": 4,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/wal_frame/aead_open_4kb",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 6,
+      "value": "62000",
+      "operations": 4,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/wal_frame/aead_open_4kb",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 7,
+      "value": "61750",
+      "operations": 4,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/wal_frame/aead_seal_64kb",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 0,
+      "value": "1683916",
+      "operations": 4,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/wal_frame/aead_seal_64kb",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 1,
+      "value": "1537542",
+      "operations": 4,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/wal_frame/aead_seal_64kb",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 2,
+      "value": "1152167",
+      "operations": 4,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/wal_frame/aead_seal_64kb",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 3,
+      "value": "1175500",
+      "operations": 4,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/wal_frame/aead_seal_64kb",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 4,
+      "value": "1202708",
+      "operations": 4,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/wal_frame/aead_seal_64kb",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 5,
+      "value": "1369041",
+      "operations": 4,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/wal_frame/aead_seal_64kb",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 6,
+      "value": "2723042",
+      "operations": 4,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/wal_frame/aead_seal_64kb",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 7,
+      "value": "1241583",
+      "operations": 4,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/wal_frame/aead_open_64kb",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 0,
+      "value": "2581375",
+      "operations": 8,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/wal_frame/aead_open_64kb",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 1,
+      "value": "2033500",
+      "operations": 8,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/wal_frame/aead_open_64kb",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 2,
+      "value": "2623667",
+      "operations": 8,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/wal_frame/aead_open_64kb",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 3,
+      "value": "2700625",
+      "operations": 8,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/wal_frame/aead_open_64kb",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 4,
+      "value": "1267167",
+      "operations": 8,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/wal_frame/aead_open_64kb",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 5,
+      "value": "858500",
+      "operations": 8,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/wal_frame/aead_open_64kb",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 6,
+      "value": "1035917",
+      "operations": 8,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/wal_frame/aead_open_64kb",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 7,
+      "value": "1078500",
+      "operations": 8,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/quorum/record_ack_5_of_5",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 0,
+      "value": "2377708",
+      "operations": 8192,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/quorum/record_ack_5_of_5",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 1,
+      "value": "5652583",
+      "operations": 8192,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/quorum/record_ack_5_of_5",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 2,
+      "value": "2409625",
+      "operations": 8192,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/quorum/record_ack_5_of_5",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 3,
+      "value": "1072625",
+      "operations": 8192,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/quorum/record_ack_5_of_5",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 4,
+      "value": "1042500",
+      "operations": 8192,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/quorum/record_ack_5_of_5",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 5,
+      "value": "1078125",
+      "operations": 8192,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/quorum/record_ack_5_of_5",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 6,
+      "value": "3091667",
+      "operations": 8192,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/quorum/record_ack_5_of_5",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 7,
+      "value": "3372541",
+      "operations": 8192,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/quorum/wait_satisfied_3_of_5",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 0,
+      "value": "1393875",
+      "operations": 65536,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/quorum/wait_satisfied_3_of_5",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 1,
+      "value": "1395875",
+      "operations": 65536,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/quorum/wait_satisfied_3_of_5",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 2,
+      "value": "1402333",
+      "operations": 65536,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/quorum/wait_satisfied_3_of_5",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 3,
+      "value": "1404584",
+      "operations": 65536,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/quorum/wait_satisfied_3_of_5",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 4,
+      "value": "1405917",
+      "operations": 65536,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/quorum/wait_satisfied_3_of_5",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 5,
+      "value": "1400667",
+      "operations": 65536,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/quorum/wait_satisfied_3_of_5",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 6,
+      "value": "1392542",
+      "operations": 65536,
+      "availability": {
+        "state": "available"
+      }
+    },
+    {
+      "case": "durability/quorum/wait_satisfied_3_of_5",
+      "metric": "wall",
+      "variant": "candidate",
+      "process": 0,
+      "pair": null,
+      "sequence": 7,
+      "value": "1397750",
+      "operations": 65536,
+      "availability": {
+        "state": "available"
+      }
+    }
+  ],
+  "notes": [
+    "Raw batches are not independent process replications. Batch averages are not individual-operation latency. CPU frequency and background load are uncontrolled.",
+    "durability/lsm_manifest/reopen_8_runs: some samples below half the requested duration; iteration cap or workload drift may limit precision",
+    "durability/wal_frame/aead_open_4kb: some samples below half the requested duration; iteration cap or workload drift may limit precision"
+  ]
+}
