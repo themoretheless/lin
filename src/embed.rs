@@ -2340,38 +2340,11 @@ impl VectorIndex {
     }
 }
 
-#[allow(dead_code)]
-#[derive(Clone, Copy, Debug)]
-struct ApproxCand {
-    approx: f32,
-    idx: usize,
-}
-
-impl PartialEq for ApproxCand {
-    #[inline]
-    fn eq(&self, other: &Self) -> bool {
-        self.approx.to_bits() == other.approx.to_bits() && self.idx == other.idx
-    }
-}
-
-impl Eq for ApproxCand {}
-
-impl PartialOrd for ApproxCand {
-    #[inline]
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for ApproxCand {
-    /// Max-heap root is the *worst* retained candidate: lower `approx` first, then larger `idx`.
-    #[inline]
-    fn cmp(&self, other: &Self) -> Ordering {
-        other
-            .approx
-            .total_cmp(&self.approx)
-            .then_with(|| self.idx.cmp(&other.idx))
-    }
+thread_local! {
+    /// Reused approximate-score scratch for [`FlatVecMatrix::search_top_k`]: one `f32` per row
+    /// and the surviving candidate indices, so a scan neither allocates nor grows per query.
+    static APPROX_SCAN: std::cell::RefCell<(Vec<f32>, Vec<u32>)> =
+        std::cell::RefCell::new((Vec::new(), Vec::new()));
 }
 
 #[allow(dead_code)]
@@ -2697,51 +2670,58 @@ impl FlatVecMatrix {
         let scales = &inner.unit_scales[..self.len];
         let sq8 = &inner.sq8[..self.len * dim];
 
-        let mut heap: BinaryHeap<ApproxCand> = BinaryHeap::with_capacity(cand_k + 1);
-        let mut min_approx: f32 = -0.02;
-
+        // Score every row in one branch-free pass, then keep the best `cand_k` by a single
+        // selection. A bounded heap inside the scan put a data-dependent branch and a sift
+        // into the dot-product loop; the retained set is identical because both keep the top
+        // `cand_k` by (higher `approx`, then lower row index), and both drop `approx <= -0.02`.
+        let (mut scores, mut cand_idxs) = APPROX_SCAN.with(|cell| {
+            let (s, i) = &mut *cell.borrow_mut();
+            (std::mem::take(s), std::mem::take(i))
+        });
+        scores.clear();
+        scores.resize(self.len, f32::NEG_INFINITY);
         for i in 0..self.len {
             if valid[i] == 0 {
                 continue;
             }
             let row_sq8 = &sq8[i * dim..(i + 1) * dim];
             let dot = dot_sq8_raw(&q_sq8, row_sq8);
-            let approx = (dot as f32) * (q_scale * scales[i]);
-            if heap.len() < cand_k {
-                if approx < -0.02 {
-                    continue;
-                }
-                heap.push(ApproxCand { approx, idx: i });
-                if heap.len() == cand_k {
-                    min_approx = heap.peek().unwrap().approx.max(-0.02);
-                }
-            } else if approx > min_approx {
-                // `i` strictly increases, so equal `approx` always loses tie-break to earlier rows.
-                if let Some(mut worst) = heap.peek_mut() {
-                    *worst = ApproxCand { approx, idx: i };
-                }
-                min_approx = heap.peek().unwrap().approx.max(-0.02);
-            }
+            scores[i] = (dot as f32) * (q_scale * scales[i]);
         }
-
-        if heap.is_empty() {
-            return Vec::new();
+        cand_idxs.clear();
+        cand_idxs.extend(
+            (0..self.len)
+                .filter(|&i| scores[i] > -0.02)
+                .map(|i| i as u32),
+        );
+        if cand_idxs.len() > cand_k {
+            cand_idxs.select_nth_unstable_by(cand_k - 1, |&a, &b| {
+                scores[b as usize]
+                    .total_cmp(&scores[a as usize])
+                    .then_with(|| a.cmp(&b))
+            });
+            cand_idxs.truncate(cand_k);
         }
-
-        // Sort candidate indices ascending so exact `get_exact(idx)` reads stream forward in memory.
-        let mut cand_idxs: smallvec::SmallVec<[usize; 512]> =
-            heap.into_iter().map(|c| c.idx).collect();
+        // Ascending order so exact `get_exact(idx)` reads stream forward in memory.
         cand_idxs.sort_unstable();
+        APPROX_SCAN.with(|cell| {
+            let (s, _) = &mut *cell.borrow_mut();
+            *s = scores;
+        });
 
         let mut refined = Vec::with_capacity(cand_idxs.len());
-        for idx in cand_idxs {
-            if let Some(exact_vec) = get_exact(idx) {
+        for &idx in &cand_idxs {
+            if let Some(exact_vec) = get_exact(idx as usize) {
                 let score = cosine_with_q_norm(query, q_norm, exact_vec);
                 if score > 0.01 {
-                    refined.push((score, idx));
+                    refined.push((score, idx as usize));
                 }
             }
         }
+        APPROX_SCAN.with(|cell| {
+            let (_, i) = &mut *cell.borrow_mut();
+            *i = cand_idxs;
+        });
         if refined.len() > k {
             refined.select_nth_unstable_by(k - 1, cmp_vec);
             refined.truncate(k);
