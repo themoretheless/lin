@@ -869,7 +869,11 @@ impl Db {
             .collect();
         let resolved: Vec<_> = keys
             .iter()
-            .map(|&key| self.resolve_node_for_rel(primary, relation, reverse, key))
+            .map(|&key| {
+                // `relation` is the resolved base edge; node endpoints must follow the declared
+                // alias with the syntax direction so a `reverse` chain mirrors its columns.
+                self.resolve_node_for_rel(primary, hop.rel.as_str(), hop.reverse, key)
+            })
             .collect();
         let eligible: Vec<u32> = resolved.iter().map(|r| u32::from(r.is_some())).collect();
         let edge_bind_keys = hop.edge.as_ref().map(|bind| {

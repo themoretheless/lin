@@ -5804,11 +5804,7 @@ impl Db {
             }
         }
         let (rel, depth) = graph_step?;
-        let (edge_rel, reverse) = match self.catalog.rel(rel).and_then(|r| r.reverse_of.as_deref())
-        {
-            Some(of) => (of, true),
-            None => (rel, false),
-        };
+        let (edge_rel, reverse) = self.catalog.resolve_reverse_chain(rel);
         let gv = self.store.graph_view();
         let crate::store::graph_csr::GraphView::Hot(csr) = gv else {
             return None;

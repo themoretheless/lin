@@ -818,8 +818,14 @@ impl LinMcpServer {
 
         self.with_db(|db| {
             let (base_rel, is_rev, from_col, to_col) = if let Some(r) = rel_filter {
-                match db.catalog.rel(r) {
-                    Some(def) => {
+                let (base, rev) = db.catalog.resolve_reverse_chain(r);
+                // Columns come from the declared name: a `reverse` alias mirrors its base once
+                // per flip, so its own definition names the collections on each logical side.
+                // The chain only decides which stored relation the edges live in.
+                let (fc, tc) = db
+                    .catalog
+                    .rel(r)
+                    .map(|def| {
                         let fc = def
                             .from_col
                             .as_deref()
@@ -832,13 +838,10 @@ impl LinMcpServer {
                             .filter(|&c| c != "any")
                             .unwrap_or("docs")
                             .to_owned();
-                        match def.reverse_of.as_deref() {
-                            Some(of) => (Some(of.to_owned()), true, fc, tc),
-                            None => (Some(r.to_owned()), false, fc, tc),
-                        }
-                    }
-                    None => (Some(r.to_owned()), false, "docs".to_owned(), "docs".to_owned()),
-                }
+                        (fc, tc)
+                    })
+                    .unwrap_or_else(|| ("docs".to_owned(), "docs".to_owned()));
+                (Some(base.to_owned()), rev, fc, tc)
             } else {
                 (None, false, "docs".to_owned(), "docs".to_owned())
             };

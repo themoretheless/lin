@@ -135,11 +135,7 @@ impl Db {
         &'a self,
         rel: &'a str,
     ) -> (&'a str, bool, &'a str, &'a str) {
-        let (edge_rel, reverse) = match self.catalog.rel(rel).and_then(|r| r.reverse_of.as_deref())
-        {
-            Some(of) => (of, true),
-            None => (rel, false),
-        };
+        let (edge_rel, reverse) = self.catalog.resolve_reverse_chain(rel);
         let rdef = self.catalog.rel(edge_rel);
         let raw_from = rdef
             .and_then(|r| r.from_col.as_deref())
@@ -312,11 +308,7 @@ impl Db {
         if let Some(policy) = &self.capability_policy {
             policy.check_stmt_allowed("hop", Some(collection))?;
         }
-        let (edge_rel, reverse) = match self.catalog.rel(rel).and_then(|r| r.reverse_of.as_deref())
-        {
-            Some(of) => (of, true),
-            _ => (rel, false),
-        };
+        let (edge_rel, reverse) = self.catalog.resolve_reverse_chain(rel);
         let now = crate::store::now_ms();
         let res = shortest_weighted_path(
             &self.store,
@@ -365,11 +357,7 @@ impl Db {
         if seeds.is_empty() || max_depth == 0 || limit == Some(0) || !self.store.has_any_edges() {
             return Ok(Vec::new());
         }
-        let (edge_rel, reverse) = match self.catalog.rel(rel).and_then(|r| r.reverse_of.as_deref())
-        {
-            Some(of) => (of, true),
-            _ => (rel, false),
-        };
+        let (edge_rel, reverse) = self.catalog.resolve_reverse_chain(rel);
         let gv = self.store.graph_view();
         let Some(rid) = gv.lookup_rel(edge_rel) else {
             return Ok(Vec::new());

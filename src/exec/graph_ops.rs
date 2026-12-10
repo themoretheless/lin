@@ -251,14 +251,10 @@ impl Db {
         goal: &str,
         max_depth: usize,
     ) -> Option<Vec<Arc<str>>> {
+        let (edge_rel, reverse) = self.catalog.resolve_reverse_chain(rel);
         if self.require_read_col("docs").is_err() {
             return None;
         }
-        let (edge_rel, reverse) = match self.catalog.rel(rel).and_then(|r| r.reverse_of.as_deref())
-        {
-            Some(of) => (of, true),
-            _ => (rel, false),
-        };
         if self.has_active_graph_rls("docs") {
             let now = super::now_ms();
             let allow_node = |k: &str| self.vertex_passes_rls("docs", k, now);
@@ -297,12 +293,8 @@ impl Db {
         rel: &str,
         depth: i64,
     ) -> Result<Vec<Row>, Error> {
-        let (edge_rel, reverse) = match self.catalog.rel(rel).and_then(|r| r.reverse_of.as_deref())
-        {
-            Some(of) => (of, true),
-            _ => (rel, false),
-        };
-        let target_primary = self
+        let (edge_rel, reverse) = self.catalog.resolve_reverse_chain(rel);
+        let target_col = self
             .catalog
             .rel(edge_rel)
             .and_then(|r| {
@@ -312,8 +304,8 @@ impl Db {
                     r.to_col.as_deref()
                 }
             })
-            .filter(|&c| c != "any")
-            .unwrap_or(primary);
+            .filter(|&c| c != "any");
+        let target_primary = target_col.unwrap_or(primary);
         if let Some(policy) = &self.capability_policy {
             let col_opt = (!primary.is_empty()).then_some(primary);
             policy.check_stmt_allowed("hop", col_opt)?;
@@ -438,7 +430,7 @@ impl Db {
         } else {
             300
         };
-        self.materialize_hop_keys_capped(primary, reached.into_iter(), row_cap)
+        self.materialize_hop_keys(primary, reached.into_iter(), row_cap)
     }
 
     fn hop_seeds_csr<'a>(
@@ -519,7 +511,7 @@ impl Db {
         }
         // `Vid` order IS UTF-8 lexicographical order — integer sort replaces string comparisons!
         reached_vids.sort_unstable();
-        self.materialize_hop_keys_capped(
+        self.materialize_hop_keys(
             primary,
             reached_vids.into_iter().map(|vid| gv.vertex_str(vid)),
             row_cap,
@@ -583,88 +575,63 @@ impl Db {
         true
     }
 
-    fn materialize_hop_keys_capped<'a>(
+    /// Reached keys are looked up in the seed collection first and in `docs` afterwards. The
+    /// seed collection is already the relation's target side (a reverse traversal passes the
+    /// source side), so a typed target resolves before the generic `docs` fallback.
+    fn materialize_hop_keys<'a>(
         &self,
         primary: &str,
         reached: impl Iterator<Item = &'a str>,
         row_cap: usize,
     ) -> Result<Vec<Row>, Error> {
         let now = crate::store::now_ms();
-        let docs_allowed = self.capability_policy.as_ref().is_none_or(|p| {
-            p.per_collection.is_empty() || p.check_stmt_allowed("hop", Some("docs")).is_ok()
-        });
-        let primary_allowed = self.capability_policy.as_ref().is_none_or(|p| {
-            primary.is_empty()
-                || p.per_collection.is_empty()
-                || p.check_stmt_allowed("hop", Some(primary)).is_ok()
-        });
+        let mut owned: SmallVec<[&str; 2]> = SmallVec::new();
+        owned.push(primary);
+        if primary != "docs" {
+            owned.push("docs");
+        }
+        let allowed = |col: &str| {
+            self.capability_policy.as_ref().is_none_or(|p| {
+                p.per_collection.is_empty() || p.check_stmt_allowed("hop", Some(col)).is_ok()
+            })
+        };
+        // Resolved once: `is_disk_backed` and the capability check must not run per reached key.
+        let lookup: SmallVec<[(bool, bool, &str); 3]> = owned
+            .iter()
+            .map(|&col| (allowed(col), self.store.is_disk_backed(col), col))
+            .collect();
         let mut out = Vec::new();
-        let docs_cold = self.store.is_disk_backed("docs");
-        let primary_cold = self.store.is_disk_backed(primary);
-        if docs_cold || primary_cold {
-            for key in reached {
-                let row = if !docs_allowed {
-                    None
-                } else if docs_cold {
+        for key in reached {
+            let mut row: Option<Row> = None;
+            for &(ok, cold, col) in &lookup {
+                if !ok {
+                    continue;
+                }
+                row = if cold {
                     self.store
-                        .disk_point_row("docs", "id", key)
-                        .or_else(|| self.store.disk_point_row("docs", "uri", key))
+                        .disk_point_row(col, "id", key)
+                        .or_else(|| self.store.disk_point_row(col, "uri", key))
+                        .filter(|r| self.row_passes_col_filter(col, r, now))
+                } else if col == "docs" {
+                    self.store
+                        .find_doc_key(key)
+                        .filter(|r| self.row_passes_col_filter(col, r, now))
+                        .cloned()
                 } else {
-                    self.store.find_doc_key(key).cloned()
+                    self.store
+                        .get_by_id(col, key)
+                        .filter(|r| self.row_passes_col_filter(col, r, now))
+                        .cloned()
                 };
-                let row = match row.filter(|r| self.row_passes_col_filter("docs", r, now)) {
-                    Some(row) => Some(row),
-                    None if primary != "docs" && primary_allowed => {
-                        let cand = if primary_cold {
-                            self.store.disk_point_row(primary, "id", key)
-                        } else {
-                            self.store.get_by_id(primary, key).cloned()
-                        };
-                        cand.filter(|r| self.row_passes_col_filter(primary, r, now))
-                    }
-                    None => None,
-                };
-                if let Some(row) = row {
-                    out.push(row);
-                    if out.len() >= row_cap {
-                        break;
-                    }
+                if row.is_some() {
+                    break;
                 }
             }
-            return Ok(out);
-        }
-
-        let primary_rows = if primary != "docs" && primary_allowed {
-            self.store.collection(primary)
-        } else {
-            &[]
-        };
-        let mut prim_id_slot = FieldSlot::new("id");
-        for key in reached {
-            if primary != "docs" && primary_allowed
-                && let Some(row) = self
-                    .store
-                    .get_by_id(primary, key)
-                    .filter(|r| self.row_passes_col_filter(primary, r, now))
-            {
-                out.push(row.clone());
-            } else if docs_allowed
-                && let Some(row) = self
-                    .store
-                    .find_doc_key(key)
-                    .filter(|r| self.row_passes_col_filter("docs", r, now))
-            {
-                out.push(row.clone());
-            } else if primary != "docs" && primary_allowed
-                && let Some(row) = primary_rows
-                    .iter()
-                    .find(|r| prim_id_slot.get(r).and_then(Cell::text) == Some(key))
-                    .filter(|r| self.row_passes_col_filter(primary, r, now))
-            {
-                out.push(row.clone());
-            }
-            if out.len() >= row_cap {
-                break;
+            if let Some(row) = row {
+                out.push(row);
+                if out.len() >= row_cap {
+                    break;
+                }
             }
         }
         Ok(out)
@@ -677,11 +644,7 @@ impl Db {
         rel: &str,
         depth: i64,
     ) -> Result<Vec<Row>, Error> {
-        let (edge_rel, reverse) = match self.catalog.rel(rel).and_then(|r| r.reverse_of.as_deref())
-        {
-            Some(of) => (of, true),
-            _ => (rel, false),
-        };
+        let (edge_rel, reverse) = self.catalog.resolve_reverse_chain(rel);
         #[cfg(feature = "gpu")]
         if self.gpu.is_some() && depth <= 3 {
             return self.gpu_walk_rows("docs", rows, edge_rel, reverse, depth, true);
@@ -922,16 +885,8 @@ impl Db {
             policy.check_stmt_allowed("match", col_opt)?;
             for h in hops {
                 for rname in h.effective_rels() {
-                    let (er, rev_cat) = match self
-                        .catalog
-                        .rel(rname)
-                        .and_then(|r| r.reverse_of.as_deref())
-                    {
-                        Some(of) => (of, true),
-                        None => (rname, false),
-                    };
-                    if let Some(rd) = self.catalog.rel(er) {
-                        let _ = rev_cat;
+                    let (er, _rev_cat) = self.catalog.resolve_reverse_chain(rname);
+                    if let Some(rd) = self.catalog.rel(&er) {
                         if let Some(fc) = rd.from_col.as_deref().filter(|&c| c != "any") {
                             policy.check_stmt_allowed("match", Some(fc))?;
                         }
@@ -948,7 +903,8 @@ impl Db {
         if kind == MatchKind::Anti {
             let mut kept = Vec::with_capacity(rows.len());
             for row in rows {
-                let probe = self.match_path_inner(primary, vec![row.clone()], start, hops, Some(1))?;
+                let probe =
+                    self.match_path_inner(primary, vec![row.clone()], start, hops, Some(1))?;
                 if probe.is_empty() {
                     kept.push(row);
                 }
@@ -1055,11 +1011,8 @@ impl Db {
             })
         {
             let resolve_rel = |rname: &str, rev_flag: bool| -> Option<(RelId, bool)> {
-                let (er, rc) = match self.catalog.rel(rname).and_then(|r| r.reverse_of.as_deref()) {
-                    Some(of) => (of, true),
-                    None => (rname, false),
-                };
-                gv.lookup_rel(er).map(|rid| (rid, rev_flag ^ rc))
+                let (er, rc) = self.catalog.resolve_reverse_chain(rname);
+                gv.lookup_rel(&er).map(|rid| (rid, rev_flag ^ rc))
             };
             if let (Some((r0, rev0)), Some((r1, rev1)), Some((r2, rev2))) = (
                 resolve_rel(&hops[0].rel, hops[0].reverse),
@@ -1191,8 +1144,12 @@ impl Db {
             let mut id_slot = FieldSlot::new(id_key);
             let mut uri_slot = FieldSlot::new(uri_key);
             let mut next_rows = Vec::new();
-            let has_edge_props = self.store.get_col_count(crate::graph_analytics::EDGE_PROPS_COLLECTION) > 0;
-            let can_use_gpu = !has_extended && !already_bound && (hop.edge.is_none() || !has_edge_props);
+            let has_edge_props = self
+                .store
+                .get_col_count(crate::graph_analytics::EDGE_PROPS_COLLECTION)
+                > 0;
+            let can_use_gpu =
+                !has_extended && !already_bound && (hop.edge.is_none() || !has_edge_props);
             for row in &cur {
                 let mut keys: SmallVec<[&str; 2]> = SmallVec::new();
                 if let Some(id) = id_slot.get(row).and_then(Cell::text) {
@@ -1208,14 +1165,7 @@ impl Db {
                 }
                 #[cfg(feature = "gpu")]
                 if can_use_gpu && self.gpu.is_some() {
-                    let (edge_rel, rev_cat) = match self
-                        .catalog
-                        .rel(&hop.rel)
-                        .and_then(|r| r.reverse_of.as_deref())
-                    {
-                        Some(of) => (of, true),
-                        _ => (hop.rel.as_str(), false),
-                    };
+                    let (edge_rel, rev_cat) = self.catalog.resolve_reverse_chain(&hop.rel);
                     let owned_keys: Vec<String> = keys.iter().map(|s| (*s).to_owned()).collect();
                     self.gpu_match_expand(
                         primary,
@@ -1269,23 +1219,31 @@ impl Db {
         out: &mut Vec<Row>,
     ) -> Result<(), Error> {
         type VisitedPath = SmallVec<[Vid; 8]>;
-        type GraphSearchFrame<'r> = (Vid, i64, VisitedPath, Option<(&'r str, Vid, Vid, bool)>);
+        /// `(vertex, depth, visited, (walked edge relation, walk direction, from, to))`. The
+        /// relation is the resolved edge, and the direction is the one the walk actually took,
+        /// so node endpoints follow the alternative `match` traversed even when the hop lists
+        /// several relations or is undirected.
+        type GraphSearchFrame<'r> = (Vid, i64, VisitedPath, Option<(&'r str, bool, Vid, Vid)>);
 
-        let mut resolved_rels: SmallVec<[(&str, RelId, bool); 4]> = SmallVec::new();
+        // Each relation the hop may walk, already resolved through any `reverse` alias chain
+        // together with the direction that resolves to it, so node resolution reads the
+        // underlying relation's endpoints rather than the alias's mirrored ones.
+        let mut walk_rels: SmallVec<[(&str, bool); 4]> = SmallVec::new();
         for rname in hop.effective_rels() {
-            let (edge_rel, rev_cat) = match self
-                .catalog
-                .rel(rname)
-                .and_then(|r| r.reverse_of.as_deref())
-            {
-                Some(of) => (of, true),
-                None => (rname, false),
-            };
-            if let Some(rid) = gv.lookup_rel(edge_rel) {
-                resolved_rels.push((edge_rel, rid, hop.reverse ^ rev_cat));
-                if hop.undirected {
-                    resolved_rels.push((edge_rel, rid, !(hop.reverse ^ rev_cat)));
-                }
+            let (edge_rel, rev_cat) = self.catalog.resolve_reverse_chain(rname);
+            let forward = hop.reverse ^ rev_cat;
+            walk_rels.push((edge_rel, forward));
+            if hop.undirected {
+                walk_rels.push((edge_rel, !forward));
+            }
+        }
+        if walk_rels.is_empty() {
+            return Ok(());
+        }
+        let mut resolved_rels: SmallVec<[(&str, RelId, bool); 4]> = SmallVec::new();
+        for &(erel, rev) in &walk_rels {
+            if let Some(rid) = gv.lookup_rel(erel) {
+                resolved_rels.push((erel, rid, rev));
             }
         }
         if resolved_rels.is_empty() {
@@ -1312,8 +1270,7 @@ impl Db {
             let Some(start_vid) = gv.lookup_vid(start_key) else {
                 continue;
             };
-            let mut stack: Vec<GraphSearchFrame<'_>> =
-                vec![(start_vid, 0, SmallVec::new(), None)];
+            let mut stack: Vec<GraphSearchFrame<'_>> = vec![(start_vid, 0, SmallVec::new(), None)];
             let mut expansions = 0usize;
             while let Some((at, depth, mut visited, last_edge)) = stack.pop() {
                 expansions += 1;
@@ -1332,8 +1289,12 @@ impl Db {
                         None => true,
                     };
                     if matches_existing {
-                        let used_rel = last_edge.map(|(r, _, _, _)| r).unwrap_or(hop.rel.as_str());
-                        let used_rev = last_edge.map(|(_, _, _, rev)| rev).unwrap_or(hop.reverse);
+                        // The frame carries the relation that produced the edge and the direction
+                        // it was walked in; resolving the node from the hop instead would pin
+                        // every alternative (and the undirected reverse leg) to the first one.
+                        let (used_rel, used_rev) = last_edge
+                            .map(|(r, rev, _, _)| (r, rev))
+                            .unwrap_or((hop.rel.as_str(), hop.reverse));
                         if let Some(node) =
                             self.resolve_node_for_rel(primary, used_rel, used_rev, at_key)
                         {
@@ -1348,7 +1309,7 @@ impl Db {
                                     );
                                 }
                             }
-                            if let Some((erel, f_vid, t_vid, _)) = last_edge
+                            if let Some((erel, _, f_vid, t_vid)) = last_edge
                                 && (edge_out_keys.is_some() || hop.edge_pred.is_some())
                             {
                                 let f_str = gv.vertex_str(f_vid);
@@ -1412,7 +1373,10 @@ impl Db {
                                                 serde_json::Value::String(s) => Cell::from_text(s),
                                                 other => Cell::from_text(&other.to_string()),
                                             };
-                                            merged.insert(format!("{eb_prefix}.{pk}"), pcell.clone_for_borrow());
+                                            merged.insert(
+                                                format!("{eb_prefix}.{pk}"),
+                                                pcell.clone_for_borrow(),
+                                            );
                                             if hop.edge.is_none() {
                                                 merged.insert(pk.as_str(), pcell);
                                             }
@@ -1463,7 +1427,7 @@ impl Db {
                             dst,
                             depth + 1,
                             visited.clone(),
-                            Some((erel, from_v, to_v, rev)),
+                            Some((erel, rev, from_v, to_v)),
                         ));
                     }
                 }
@@ -1479,8 +1443,9 @@ impl Db {
         reverse: bool,
         key: &str,
     ) -> Option<Cow<'_, Row>> {
-        if let Some(rd) = self.catalog.rel(rel) {
-            let col_opt = if reverse {
+        let (edge_rel, chain_flips) = self.catalog.resolve_reverse_chain(rel);
+        if let Some(rd) = self.catalog.rel(edge_rel) {
+            let col_opt = if reverse ^ chain_flips {
                 rd.from_col.as_deref()
             } else {
                 rd.to_col.as_deref()
@@ -1613,11 +1578,7 @@ impl Db {
         allow_node: &dyn Fn(&str) -> bool,
         allow_edge: &dyn Fn(&str, &str) -> bool,
     ) -> Result<Option<GraphTraversalExplanation>, Error> {
-        let (edge_rel, reverse) = match self.catalog.rel(rel).and_then(|r| r.reverse_of.as_deref())
-        {
-            Some(of) => (of, true),
-            _ => (rel, false),
-        };
+        let (edge_rel, reverse) = self.catalog.resolve_reverse_chain(rel);
         let rel_def = self.catalog.rel(edge_rel);
         let from_col = rel_def
             .and_then(|r| r.from_col.as_deref())
@@ -1635,7 +1596,11 @@ impl Db {
         }
         let from_rls = self.has_active_graph_rls(from_col);
         let to_rls = to_col != from_col && self.has_active_graph_rls(to_col);
-        let now = if from_rls || to_rls { super::now_ms() } else { 0 };
+        let now = if from_rls || to_rls {
+            super::now_ms()
+        } else {
+            0
+        };
         let combined_allow = |k: &str| -> bool {
             allow_node(k)
                 && (!from_rls || self.vertex_passes_rls(from_col, k, now))
@@ -1663,11 +1628,7 @@ impl Db {
         allow_node: &dyn Fn(&str) -> bool,
         edge_weight: &dyn Fn(&str, &str) -> Option<f64>,
     ) -> Result<Option<(f64, GraphTraversalExplanation)>, Error> {
-        let (edge_rel, reverse) = match self.catalog.rel(rel).and_then(|r| r.reverse_of.as_deref())
-        {
-            Some(of) => (of, true),
-            _ => (rel, false),
-        };
+        let (edge_rel, reverse) = self.catalog.resolve_reverse_chain(rel);
         self.require_read_col("docs")?;
         let active_rls = self.has_active_graph_rls("docs");
         let now = if active_rls { super::now_ms() } else { 0 };

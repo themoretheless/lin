@@ -486,11 +486,8 @@ impl CapabilityPolicy {
         let Some(catalog) = catalog else {
             return self.check_stmt_allowed(stmt_kind, Some("docs"));
         };
-        let rel_def = catalog
-            .rel(rel)
-            .and_then(|r| r.reverse_of.as_deref())
-            .and_then(|base| catalog.rel(base))
-            .or_else(|| catalog.rel(rel));
+        let (base, _rev) = catalog.resolve_reverse_chain(rel);
+        let rel_def = catalog.rel(base).or_else(|| catalog.rel(rel));
         let from_col = rel_def
             .and_then(|r| r.from_col.as_deref())
             .filter(|&c| c != "any")

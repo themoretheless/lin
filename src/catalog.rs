@@ -665,6 +665,20 @@ impl Catalog {
         self.rels.get(name)
     }
 
+    /// Underlying edge relation and how many times the traversal direction flips to reach it.
+    /// A `reverse` alias may itself point at another alias, so resolving a single level would
+    /// walk an alias that owns no edges. For a relation that is not an alias the name comes back
+    /// unchanged, which covers an unknown name so callers keep their own error.
+    pub fn resolve_reverse_chain<'a>(&'a self, rel: &'a str) -> (&'a str, bool) {
+        let mut current = rel;
+        let mut flips = false;
+        while let Some(of) = self.rels.get(current).and_then(|r| r.reverse_of.as_deref()) {
+            current = of;
+            flips = !flips;
+        }
+        (current, flips)
+    }
+
     #[inline]
     pub fn has_indexes_on(&self, collection: &str) -> bool {
         if self.indexes.is_empty() {

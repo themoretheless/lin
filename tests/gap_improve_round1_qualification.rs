@@ -13,8 +13,11 @@
 //!   `Step::ShortestPath` unweighted RLS enforcement, `wcoj_triangles` per-endpoint cross-collection RLS,
 //!   `optional match` cyclic start-alias preservation, WCOJ alias collision & `uri` dual-key safety,
 //!   `PointGraphPlan` cold target collection fallback, chained `RelReverse` replay order,
-//!   `native_disk` `catalog_rels` persistence, `MigrationPlan::RenameCollection` rewriting `rel` endpoints,
-//!   `Transaction` cold overlay `NamedConstraint` enforcement, and `ShardedCluster` reverse/chunked hops;
+//!   chained `reverse` alias traversal (`hop`/`match`/`shortest_path`/`pagerank`, typed targets,
+//!   sharded hop & shortest path, MCP edge listing under RLS), `match` alternation and undirected
+//!   legs resolving the walked endpoint, `native_disk` `catalog_rels` persistence,
+//!   `MigrationPlan::RenameCollection` rewriting `rel` endpoints, `Transaction` cold overlay
+//!   `NamedConstraint` enforcement, and `ShardedCluster` reverse/chunked hops;
 //! - `S-05`: `LsmFtsIndex` manifest persistence across reopen + sparse gap compaction without RAM blowup +
 //!   accurate `total_live_docs` after tombstone purge + global multi-run IDF, `MmapFtsSegment::search_phrase`
 //!   rare-term-first order, `field:term` isolated field boost scoring, cold out-of-core `Db::search_bm25f` /
@@ -590,12 +593,37 @@ fn s04_graph_2_atomic_typed_edge_rls_shortest_path_optional_match_wcoj_native_re
         .query_rows(r#"docs | id == "n3" | hop backlink depth=2 | { id } | take all"#)
         .unwrap();
     assert_eq!(hop_back.len(), 2);
+    // A chained alias has to reach the stored `wikilink` edges on every shard; resolving one
+    // level would scan edges named after the intermediate alias and find none. Two flips walk
+    // forward like `wikilink`, three flip back like `backlink`.
+    router
+        .execute(r#"rel backlink_chain = reverse backlink"#)
+        .unwrap();
+    let (hop_chain, _) = router
+        .query_rows(r#"docs | id == "n1" | hop backlink_chain depth=2 | { id } | take all"#)
+        .unwrap();
+    assert_eq!(hop_chain.len(), 2);
+    router
+        .execute(r#"rel backlink3 = reverse backlink_chain"#)
+        .unwrap();
+    let (hop_chain3, _) = router
+        .query_rows(r#"docs | id == "n3" | hop backlink3 depth=2 | { id } | take all"#)
+        .unwrap();
+    assert_eq!(hop_chain3.len(), 2);
     let (sp_back, _) = router
         .query_rows(r#"docs | id == "n3" | shortest_path backlink to "n1""#)
         .unwrap();
     assert_eq!(sp_back.len(), 1);
     assert_eq!(
         sp_back[0].get("path").and_then(Cell::text),
+        Some("n3 -> n2 -> n1")
+    );
+    let (sp_chain, _) = router
+        .query_rows(r#"docs | id == "n3" | shortest_path backlink3 to "n1""#)
+        .unwrap();
+    assert_eq!(sp_chain.len(), 1);
+    assert_eq!(
+        sp_chain[0].get("path").and_then(Cell::text),
         Some("n3 -> n2 -> n1")
     );
     let _ = cluster.shutdown().unwrap();
@@ -638,6 +666,250 @@ fn s04_reverse_alias_chain_survives_checkpoint_reopen() {
         db.close().unwrap();
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A `reverse` alias may point at another alias, so the chain `aaa = reverse mmm`,
+/// `mmm = reverse zzz` has to resolve all the way down to `zzz` before walking: an alias owns
+/// no edges of its own, and one level of resolution reports an empty neighbourhood.
+#[test]
+fn s04_chained_reverse_alias_traverses_the_underlying_edges() {
+    let dir = unique_temp_dir("s04-reverse-chain-traversal");
+    let mut db = Db::empty();
+    // `backlink` is the seeded `reverse wikilink`; `peer` chains onto it, so resolving
+    // `peer` requires two flips down to `wikilink`.
+    db.run("rel peer = reverse backlink").unwrap();
+    db.run(
+        r#"insert docs [
+             { id: "s1", uri: "raw://s1", title: "S1", layer: "wiki" },
+             { id: "s2", uri: "raw://s2", title: "S2", layer: "wiki" },
+             { id: "t1", uri: "raw://t1", title: "T1", layer: "wiki" }
+           ]"#,
+    )
+    .unwrap();
+    db.run(r#"append edge wikilink "s1" -> "t1""#).unwrap();
+
+    let ids = |h: lin::Handle| -> Vec<String> {
+        h.into_rows()
+            .iter()
+            .map(|r| r.get("id").and_then(Cell::text).unwrap().to_string())
+            .collect()
+    };
+
+    // One flip: `backlink` walks `wikilink` backwards, so `t1` reaches `s1`.
+    let one = db
+        .run(r#"docs | id == "t1" | hop backlink depth=1 | { id } | take all"#)
+        .unwrap();
+    assert_eq!(ids(one), vec!["s1".to_string()]);
+
+    // Two flips: `peer` reaches the sources that `t1` points at, through `backlink`.
+    let two = db
+        .run(r#"docs | id == "s1" | hop peer depth=1 | { id } | take all"#)
+        .unwrap();
+    assert_eq!(ids(two), vec!["t1".to_string()]);
+
+    let two_match = db
+        .run(r#"docs | id == "s1" | match -peer-> b | { b.id } | take all"#)
+        .unwrap();
+    assert_eq!(
+        two_match
+            .into_rows()
+            .iter()
+            .map(|r| r.get("b.id").and_then(Cell::text).unwrap().to_string())
+            .collect::<Vec<_>>(),
+        vec!["t1".to_string()]
+    );
+
+    // Two flips back: from `t1`, `<-peer-` walks `wikilink` forward, landing on `s1`.
+    let two_match_back = db
+        .run(r#"docs | id == "t1" | match <-peer- b | { b.id } | take all"#)
+        .unwrap();
+    assert_eq!(
+        two_match_back
+            .into_rows()
+            .iter()
+            .map(|r| r.get("b.id").and_then(Cell::text).unwrap().to_string())
+            .collect::<Vec<_>>(),
+        vec!["s1".to_string()]
+    );
+
+    // The resolved edge relation carries the edges, so path and analytics agree with the chain.
+    let sp = db
+        .run(r#"docs | id == "s1" | shortest_path peer to "t1""#)
+        .unwrap();
+    assert_eq!(sp.rows.len(), 1, "chained alias found no path");
+    assert_eq!(
+        sp.rows[0].get("path").and_then(Cell::text),
+        Some("s1 -> t1")
+    );
+
+    let pr = db
+        .run(r#"docs | graph_algo pagerank peer | take 5"#)
+        .unwrap();
+    assert!(!pr.rows.is_empty(), "chained alias produced no pagerank");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `match` alternation walks every listed relation, so the bound node must be resolved from
+/// the endpoint of the relation that actually produced the edge. Pinning it to the first
+/// alternative drops the nodes of the others once their target collections differ.
+#[test]
+fn s04_match_alternation_resolves_each_relation_target() {
+    let mut db = Db::empty();
+    db.run(
+        "col authors { id: text, name: text }\n\
+         col venues { id: text, name: text }\n\
+         rel wrote: docs -> authors\n\
+         rel presented_at: docs -> venues",
+    )
+    .unwrap();
+    db.run(r#"insert docs { id: "p1", uri: "raw://p1", title: "P1", layer: "wiki" }"#)
+        .unwrap();
+    db.run(r#"insert authors { id: "a1", name: "Ada" }"#)
+        .unwrap();
+    db.run(r#"insert venues { id: "v1", name: "ICML" }"#)
+        .unwrap();
+    db.run(r#"append edge wrote "p1" -> "a1""#).unwrap();
+    db.run(r#"append edge presented_at "p1" -> "v1""#).unwrap();
+
+    let mut ids: Vec<String> = db
+        .run(r#"docs | id == "p1" | match -(wrote|presented_at)-> b | { b.id } | take all"#)
+        .unwrap()
+        .into_rows()
+        .iter()
+        .map(|r| r.get("b.id").and_then(Cell::text).unwrap().to_string())
+        .collect();
+    ids.sort();
+    assert_eq!(ids, vec!["a1".to_string(), "v1".to_string()]);
+}
+
+/// An undirected hop walks both legs of the relation. The reverse leg lands on the `from`
+/// collection, so resolving the node with the hop's syntax direction alone looks it up in
+/// the `to` collection and loses the row.
+#[test]
+fn s04_match_undirected_resolves_the_walked_side() {
+    let mut db = Db::empty();
+    db.run("col authors { id: text, name: text }\nrel posted: authors -> docs")
+        .unwrap();
+    db.run(r#"insert docs { id: "d1", uri: "raw://d1", title: "D1", layer: "wiki" }"#)
+        .unwrap();
+    db.run(r#"insert authors { id: "a1", name: "Ada" }"#)
+        .unwrap();
+    db.run(r#"append edge posted "a1" -> "d1""#).unwrap();
+
+    let rows = db
+        .run(r#"docs | id == "d1" | match -posted- b | { b.id } | take all"#)
+        .unwrap()
+        .into_rows();
+    assert_eq!(
+        rows.iter()
+            .map(|r| r.get("b.id").and_then(Cell::text).unwrap().to_string())
+            .collect::<Vec<_>>(),
+        vec!["a1".to_string()]
+    );
+}
+
+/// A `reverse` alias over a typed relation walks the underlying edges backwards, so a hop
+/// from the alias's `from` side has to land in the base relation's source collection.
+#[test]
+fn s04_reverse_alias_over_typed_relation_returns_the_source_collection() {
+    let mut db = Db::empty();
+    db.run(
+        "col authors { id: text, name: text }\n\
+         rel authored_by: docs -> authors\n\
+         rel written_by = reverse authored_by",
+    )
+    .unwrap();
+    db.run(r#"insert docs { id: "d1", uri: "raw://d1", title: "D1", layer: "wiki" }"#)
+        .unwrap();
+    db.run(r#"insert authors { id: "a1", name: "Ada" }"#)
+        .unwrap();
+    db.run(r#"append edge authored_by "d1" -> "a1""#).unwrap();
+
+    let rows = db
+        .run(r#"authors | id == "a1" | hop written_by depth=1 | { id } | take all"#)
+        .unwrap()
+        .into_rows();
+    assert_eq!(
+        rows.iter()
+            .map(|r| r.get("id").and_then(Cell::text).unwrap().to_string())
+            .collect::<Vec<_>>(),
+        vec!["d1".to_string()]
+    );
+}
+
+/// A `reverse` alias over a typed relation mirrors its endpoints, so the edge listing has to
+/// evaluate each endpoint's row-level filter against the collection that node lives in.
+/// Reading the base relation's columns unmirrored hides nothing: an author filtered out by
+/// the policy is looked up in `docs`, not found there, and therefore reported as passing.
+#[test]
+fn s04_mcp_graph_edges_reverse_alias_reads_typed_endpoint_columns() {
+    let mut db = Db::empty();
+    db.run(
+        "col authors { id: text, name: text, layer: text }\n\
+         rel authored_by: docs -> authors\n\
+         rel authored_rev = reverse authored_by",
+    )
+    .unwrap();
+    db.run(
+        r#"insert docs { id: "pub1", uri: "raw://pub1", title: "Public Doc", layer: "public" }"#,
+    )
+    .unwrap();
+    db.run(
+        r#"insert authors [
+             { id: "au_pub", name: "Ada", layer: "public" },
+             { id: "au_sec", name: "Eve", layer: "secret" }
+           ]"#,
+    )
+    .unwrap();
+    db.run(r#"append edges [ authored_by "pub1" -> "au_pub", authored_by "pub1" -> "au_sec" ]"#)
+        .unwrap();
+    db.run(r#"filter docs layer == "public""#).unwrap();
+    db.run(r#"filter authors layer == "public""#).unwrap();
+
+    let mut policy = CapabilityPolicy::default();
+    policy
+        .per_collection
+        .insert("docs".to_string(), CollectionCapability::read_only());
+    policy
+        .per_collection
+        .insert("authors".to_string(), CollectionCapability::read_only());
+    policy.allow_bypass_rls = false;
+    db.set_capability_policy(Some(policy));
+
+    let server = Arc::new(LinMcpServer::from_db(db));
+    let router = Router::new(Arc::clone(&server));
+    let _ = router.dispatch_sync(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": { "name": "s04-typed-alias", "version": "1.0.0" }
+        }
+    }));
+    let _ = router.dispatch_sync(&json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/initialized"
+    }));
+
+    let resp = router
+        .dispatch_sync(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "lin_graph_edges",
+                "arguments": { "rel": "authored_rev" }
+            }
+        }))
+        .to_string();
+    assert!(
+        resp.contains("au_pub") && !resp.contains("au_sec"),
+        "reverse alias leaked a filtered author: {resp}"
+    );
+    server.close_cleanly().unwrap();
 }
 
 #[test]

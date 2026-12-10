@@ -2752,21 +2752,16 @@ impl ShardRouter {
         let mut max_gen = 0u64;
 
         const FRONTIER_CHUNK: usize = 256;
-        let resolve_cluster_rel = |rel_name: &str| -> (String, bool, Option<String>, Option<String>) {
+        type ClusterRel = (String, bool, Option<String>, Option<String>);
+        let resolve_cluster_rel = |rel_name: &str| -> ClusterRel {
             if let Ok(db) = self.coord_db.lock() {
-                let (er, rev) = match db.catalog.rel(rel_name).and_then(|r| r.reverse_of.clone()) {
-                    Some(of) => (of, true),
-                    None => (rel_name.to_string(), false),
-                };
-                let (fc, tc) = db
-                    .catalog
-                    .rel(&er)
-                    .map(|r| {
-                        let fc = r.from_col.clone().filter(|c| c != "any");
-                        let tc = r.to_col.clone().filter(|c| c != "any");
-                        if rev { (tc, fc) } else { (fc, tc) }
-                    })
-                    .unwrap_or((None, None));
+                let (base, rev) = db.catalog.resolve_reverse_chain(rel_name);
+                let er = base.to_string();
+                let (fc, tc) = db.catalog.rel(base).map_or((None, None), |r| {
+                    let fc = r.from_col.clone().filter(|c| c != "any");
+                    let tc = r.to_col.clone().filter(|c| c != "any");
+                    if rev { (tc, fc) } else { (fc, tc) }
+                });
                 (er, rev, fc, tc)
             } else {
                 (rel_name.to_string(), false, None, None)
