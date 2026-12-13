@@ -224,7 +224,7 @@ Low-level: `lin --data follower --follower apply-wal frames.bin`. API: `lin::shi
 
 ## Бенчмарки (airbug-bench): Lin vs SQLite vs DuckDB vs Postgres vs MySQL
 
-Сравнительные hot paths в `benches/compare.rs` через [airbug](https://github.com/themoretheless/airbug) (`airbug` + `airbug-bench` @ git `release`, `Suite`, `harness = false`).
+Сравнительные hot paths в `benches/compare.rs` через [airbug](https://github.com/themoretheless/airbug) (`airbug-test` + `airbug-bench` @ git `release`, `Suite`, `harness = false`).
 
 ```bash
 # список кейсов
@@ -311,7 +311,7 @@ export LIN_BENCH_MYSQL_URL='mysql://lin:lin@127.0.0.1:53306/lin'
 - MySQL smoke из **dbill**: `docker compose -f ../dbill/docker-compose.yml up -d mysql` → `mysql://dbill:dbill@127.0.0.1:33306/dbill_smoke`
 - Postgres через Homebrew: задача **ppduster** `macos-stack-postgres` (`postgresql@17`); после старта сервиса probe `postgresql://postgres@127.0.0.1:5432/postgres`
 
-Dev-deps: `airbug` (unit) и `airbug-bench` (бенчи) с ветки `release`; плюс `postgres` / `mysql`.
+Dev-deps: `airbug-test` (тестовый фреймворк) и `airbug-bench` (бенчи) с ветки `release`; плюс `postgres` / `mysql`.
 
 ## Release-сборка для Linux
 

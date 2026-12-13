@@ -38,9 +38,10 @@
 ### Changed
 
 - `airbug` and `airbug-bench` track the upstream `release` branch again instead of an immutable commit
-  SHA. `Cargo.lock` still records the resolved commit (`652132e`, `airbug` 0.12.1 and
-  `airbug-bench` 0.13.0), so `--locked` builds stay reproducible and a deliberate `cargo update`
-  advances the pair.
+  SHA (`Cargo.lock` still records the resolved commit, so `--locked` builds stay reproducible and a
+  deliberate `cargo update` advances the pair). The upstream test framework crate was renamed
+  `airbug` → `airbug-test` (`airbug_test` in code); lin follows the rename and no longer imports the
+  old crate name.
 
 ### Performance
 
