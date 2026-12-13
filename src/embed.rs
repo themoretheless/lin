@@ -2349,11 +2349,11 @@ thread_local! {
 
 #[allow(dead_code)]
 #[inline]
-fn encode_vec_sq8(vec_opt: Option<&[f32]>, out_sq8: &mut [i8]) -> (u8, f32, f32) {
+fn encode_vec_sq8(vec_opt: Option<&[f32]>, out_sq8: &mut [i8]) -> (u8, f32) {
     let dim = out_sq8.len();
     let Some(v) = vec_opt.filter(|v| dim > 0 && v.len() == dim) else {
         out_sq8.fill(0);
-        return (0, 0.0, 0.0);
+        return (0, 0.0);
     };
 
     let mut s0 = 0.0f64;
@@ -2379,7 +2379,7 @@ fn encode_vec_sq8(vec_opt: Option<&[f32]>, out_sq8: &mut [i8]) -> (u8, f32, f32)
     }
     if !s.is_finite() || s <= 1e-18 || !max_abs.is_finite() || max_abs == 0.0 {
         out_sq8.fill(0);
-        return (0, 0.0, 0.0);
+        return (0, 0.0);
     }
 
     let norm = s.sqrt();
@@ -2388,9 +2388,8 @@ fn encode_vec_sq8(vec_opt: Option<&[f32]>, out_sq8: &mut [i8]) -> (u8, f32, f32)
     let unit_scale = ((max_abs as f64) / (norm * 127.0)) as f32;
     if !unit_scale.is_finite() || unit_scale == 0.0 {
         out_sq8.fill(0);
-        return (0, 0.0, 0.0);
+        return (0, 0.0);
     }
-    let inv_norm = (1.0 / norm) as f32;
     let quant_mul = 127.0f64 / (max_abs as f64);
     if quant_mul <= (f32::MAX as f64) * 0.5 {
         let qm = quant_mul as f32;
@@ -2402,7 +2401,7 @@ fn encode_vec_sq8(vec_opt: Option<&[f32]>, out_sq8: &mut [i8]) -> (u8, f32, f32)
             *dst = ((x as f64) * quant_mul).round().clamp(-127.0, 127.0) as i8;
         }
     }
-    (1, unit_scale, inv_norm)
+    (1, unit_scale)
 }
 
 #[allow(dead_code)]
@@ -2412,10 +2411,9 @@ struct FlatVecInner {
     valid: Vec<u8>,
     sq8: Vec<i8>,
     unit_scales: Vec<f32>,
-    inv_norms: Vec<f32>,
 }
 
-/// Contiguous collection-aligned SQ8 + inverse-norm matrix for fast two-stage exact top-K
+/// Contiguous collection-aligned SQ8 matrix for fast two-stage exact top-K
 /// cosine search (`search vec` / `search hybrid`) without pointer-chasing `Row`s.
 ///
 /// Backed by `Arc<FlatVecInner>` so `FlatVecMatrix::clone()` in `Store::clone_mem()` is `O(1)`.
@@ -2448,7 +2446,6 @@ impl FlatVecMatrix {
                 valid: Vec::with_capacity(capacity),
                 sq8: Vec::with_capacity(capacity.saturating_mul(dim)),
                 unit_scales: Vec::with_capacity(capacity),
-                inv_norms: Vec::with_capacity(capacity),
             }),
         }
     }
@@ -2482,7 +2479,6 @@ impl FlatVecMatrix {
             inner.valid.clear();
             inner.sq8.clear();
             inner.unit_scales.clear();
-            inner.inv_norms.clear();
         } else {
             self.inner = Arc::new(FlatVecInner::default());
         }
@@ -2498,7 +2494,6 @@ impl FlatVecMatrix {
         inner.valid_count = inner.valid_count.saturating_sub(dropped_valid);
         inner.valid.truncate(new_len);
         inner.unit_scales.truncate(new_len);
-        inner.inv_norms.truncate(new_len);
         inner.sq8.truncate(new_len * self.dim);
         self.len = new_len;
     }
@@ -2510,16 +2505,14 @@ impl FlatVecMatrix {
         let mut valid = vec![0u8; len];
         let mut sq8 = vec![0i8; len.checked_mul(dim).expect("FlatVecMatrix size overflow")];
         let mut unit_scales = vec![0.0f32; len];
-        let mut inv_norms = vec![0.0f32; len];
         let mut valid_count = 0usize;
 
         if dim > 0 {
             for i in 0..len {
                 let row_sq8 = &mut sq8[i * dim..(i + 1) * dim];
-                let (v_flag, u_scale, inv_n) = encode_vec_sq8(get_vec(i), row_sq8);
+                let (v_flag, u_scale) = encode_vec_sq8(get_vec(i), row_sq8);
                 valid[i] = v_flag;
                 unit_scales[i] = u_scale;
-                inv_norms[i] = inv_n;
                 valid_count += v_flag as usize;
             }
         }
@@ -2532,7 +2525,6 @@ impl FlatVecMatrix {
                 valid,
                 sq8,
                 unit_scales,
-                inv_norms,
             }),
         }
     }
@@ -2543,16 +2535,14 @@ impl FlatVecMatrix {
         if dim == 0 {
             inner.valid.push(0);
             inner.unit_scales.push(0.0);
-            inner.inv_norms.push(0.0);
             self.len += 1;
             return;
         }
         let start = self.len * dim;
         inner.sq8.resize(start + dim, 0);
-        let (v_flag, u_scale, inv_n) = encode_vec_sq8(vec_opt, &mut inner.sq8[start..start + dim]);
+        let (v_flag, u_scale) = encode_vec_sq8(vec_opt, &mut inner.sq8[start..start + dim]);
         inner.valid.push(v_flag);
         inner.unit_scales.push(u_scale);
-        inner.inv_norms.push(inv_n);
         inner.valid_count += v_flag as usize;
         self.len += 1;
     }
@@ -2571,14 +2561,12 @@ impl FlatVecMatrix {
         if dim == 0 {
             inner.valid[idx] = 0;
             inner.unit_scales[idx] = 0.0;
-            inner.inv_norms[idx] = 0.0;
             return;
         }
         let start = idx * dim;
-        let (v_flag, u_scale, inv_n) = encode_vec_sq8(vec_opt, &mut inner.sq8[start..start + dim]);
+        let (v_flag, u_scale) = encode_vec_sq8(vec_opt, &mut inner.sq8[start..start + dim]);
         inner.valid[idx] = v_flag;
         inner.unit_scales[idx] = u_scale;
-        inner.inv_norms[idx] = inv_n;
         inner.valid_count += v_flag as usize;
     }
 
@@ -2593,7 +2581,6 @@ impl FlatVecMatrix {
         if idx != last {
             inner.valid[idx] = inner.valid[last];
             inner.unit_scales[idx] = inner.unit_scales[last];
-            inner.inv_norms[idx] = inner.inv_norms[last];
             if dim > 0 {
                 inner
                     .sq8
@@ -2602,7 +2589,6 @@ impl FlatVecMatrix {
         }
         inner.valid.pop();
         inner.unit_scales.pop();
-        inner.inv_norms.pop();
         if dim > 0 {
             inner.sq8.truncate(last * dim);
         }
@@ -2661,7 +2647,7 @@ impl FlatVecMatrix {
         // Normalize and quantize `query` on the stack (`SmallVec<[i8; 1024]>`).
         let mut q_sq8: smallvec::SmallVec<[i8; 1024]> = smallvec::SmallVec::with_capacity(dim);
         q_sq8.resize(dim, 0);
-        let (q_valid, q_scale, _) = encode_vec_sq8(Some(query), &mut q_sq8);
+        let (q_valid, q_scale) = encode_vec_sq8(Some(query), &mut q_sq8);
         if q_valid == 0 {
             return Vec::new();
         }
@@ -3780,5 +3766,27 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn flat_vec_approx_selection_breaks_equal_scores_by_row_index() {
+        let mut doc = vec![0.0; 8];
+        doc[0] = 1.0;
+        let docs = vec![Some(doc.clone()); 600];
+        let mat = FlatVecMatrix::build(docs.len(), 8, |i| docs[i].as_deref());
+
+        let got = mat.search_top_k(&doc, 10, |i| docs[i].as_deref());
+        assert_eq!(got.len(), 10);
+        for (expected_idx, (score, idx)) in got.into_iter().enumerate() {
+            assert_eq!(idx, expected_idx);
+            assert_eq!(score, 1.0);
+        }
+
+        let mut opposite = vec![0.0; 8];
+        opposite[0] = -1.0;
+        assert!(
+            mat.search_top_k(&opposite, 10, |i| docs[i].as_deref())
+                .is_empty()
+        );
     }
 }
